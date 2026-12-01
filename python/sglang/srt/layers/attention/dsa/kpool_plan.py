@@ -119,6 +119,7 @@ class KPoolWritePlan:
     pool_schedule_metadata: Optional[torch.Tensor] = None
     effective_n_per_batch: Optional[torch.Tensor] = None
     pool_topk_v2_plan: Optional[torch.Tensor] = None
+    pool_schedule_is_native: bool = False
 
 
 def _is_kpool_layout_enabled(kpool: int, physical_page_size: int) -> bool:
@@ -559,6 +560,208 @@ def _get_deep_gemm():
     return _DEEP_GEMM_MODULE
 
 
+import logging as _x_logging
+import os as _x_os
+import triton as _x_triton
+import triton.language as _x_tl
+
+# SGLANG_X_DSA_DEC_NATIVE_INDEXER=1 (default 0 = off): shared page-table 2D native
+# paged-MQA layout + L2-adaptive synchronized SM schedule for kpool decode verify.
+_X_DEC_NATIVE_INDEXER = _x_os.environ.get("SGLANG_X_DSA_DEC_NATIVE_INDEXER", "0") == "1"
+_X_DEC_NATIVE_MIN_ROWS = int(
+    _x_os.environ.get("SGLANG_X_DSA_DEC_NATIVE_MIN_ROWS", "12")
+)
+_X_DEC_SYNC_SCHED = _x_os.environ.get("SGLANG_X_DSA_DEC_SYNC_SCHED", "1") == "1"
+_X_DEC_SYNC_MIN_ROWS = int(_x_os.environ.get("SGLANG_X_DSA_DEC_SYNC_MIN_ROWS", "120"))
+_X_DEC_SYNC_MIN_KEYS = int(
+    _x_os.environ.get("SGLANG_X_DSA_DEC_SYNC_MIN_KEYS", "1250000")
+)
+_X_DEV_CAP_CACHE: dict[tuple[str, int], tuple[int, int]] = {}
+_X_DEC_NATIVE_LOGGED = False
+
+
+def _x_get_device_capability(device: torch.device) -> tuple[int, int]:
+    idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    key = (device.type, idx)
+    cap = _X_DEV_CAP_CACHE.get(key)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(idx)
+        _X_DEV_CAP_CACHE[key] = cap
+    return cap
+
+
+def should_use_kpool_dec_native(
+    n_rows: int, num_draft_tokens: int, device: torch.device
+) -> bool:
+    if (
+        not _X_DEC_NATIVE_INDEXER
+        or not is_cuda()
+        or num_draft_tokens < 2
+        or n_rows < _X_DEC_NATIVE_MIN_ROWS
+        or n_rows <= 0
+        or n_rows % num_draft_tokens != 0
+    ):
+        return False
+    if _get_deep_gemm() is None:
+        return False
+    major, _ = _x_get_device_capability(device)
+    return major >= 10 or num_draft_tokens <= 2
+
+
+@_x_triton.jit(do_not_specialize=["B", "sync_min_rows", "sync_min_keys"])
+def _kpool_adaptive_paged_mqa_sched_kernel(
+    ctx_2d_ptr,
+    sched_out_ptr,
+    B,
+    sync_min_rows,
+    sync_min_keys,
+    NEXT_N: _x_tl.constexpr,
+    ATOMS: _x_tl.constexpr,
+    NSM: _x_tl.constexpr,
+    SPLIT_KV: _x_tl.constexpr,
+    ALLOW_SYNC: _x_tl.constexpr,
+    BLOCK_B: _x_tl.constexpr,
+    BLOCK_SM: _x_tl.constexpr,
+):
+    offs_b = _x_tl.arange(0, BLOCK_B)
+    mask_b = offs_b < B
+    raw_ctx = _x_tl.load(
+        ctx_2d_ptr + offs_b * NEXT_N + (NEXT_N - 1), mask=mask_b, other=0
+    ).to(_x_tl.int32)
+    clamped_ctx = _x_tl.where(mask_b, _x_tl.maximum(raw_ctx, 1), 0)
+    segs = (clamped_ctx + SPLIT_KV - 1) // SPLIT_KV
+    total_keys = _x_tl.sum(clamped_ctx, axis=0)
+
+    offs_sm = _x_tl.arange(0, BLOCK_SM)
+    mask_sm = offs_sm < NSM
+
+    if ALLOW_SYNC and ((B * NEXT_N >= sync_min_rows) & (total_keys >= sync_min_keys)):
+        # L2-exceeded regime: keep all ATOMS of each request at identical KV split cuts
+        # so sibling SMs fetch the same key pages into L2 concurrently.
+        n_alloc = _x_tl.where(mask_b, 1, 0).to(_x_tl.int32)
+        units = NSM // ATOMS
+        rem = units - B
+        for _ in range(rem):
+            can_grow = mask_b & (n_alloc < segs)
+            score = _x_tl.where(
+                can_grow,
+                segs.to(_x_tl.float32) / n_alloc.to(_x_tl.float32)
+                - offs_b.to(_x_tl.float32) * 1e-7,
+                -1.0,
+            )
+            best_score = _x_tl.max(score, axis=0)
+            best_idx = _x_tl.argmax(score, axis=0)
+            n_alloc = _x_tl.where(
+                (best_score > 0.0) & (offs_b == best_idx), n_alloc + 1, n_alloc
+            )
+
+        init_x = _x_tl.where(offs_sm == NSM, B * ATOMS, 0)
+        _x_tl.store(sched_out_ptr + offs_sm * 2, init_x, mask=offs_sm <= NSM)
+        _x_tl.store(sched_out_ptr + offs_sm * 2 + 1, 0, mask=offs_sm <= NSM)
+
+        active_units = _x_tl.sum(n_alloc, axis=0)
+        cur_sm = NSM - active_units * ATOMS
+        for b in range(B):
+            sb = _x_tl.sum(_x_tl.where(offs_b == b, segs, 0), axis=0)
+            nb = _x_tl.sum(_x_tl.where(offs_b == b, n_alloc, 0), axis=0)
+            mask_j = offs_b < nb
+            cuts = (sb * offs_b) // nb
+            for at in _x_tl.static_range(0, ATOMS):
+                pos = cur_sm + at * nb + offs_b
+                _x_tl.store(sched_out_ptr + pos * 2, b * ATOMS + at, mask=mask_j)
+                _x_tl.store(sched_out_ptr + pos * 2 + 1, cuts, mask=mask_j)
+            cur_sm += nb * ATOMS
+    else:
+        # L2-resident regime: exact SM120 DeepGEMM uniform schedule (zero load imbalance).
+        total_segs = _x_tl.sum(segs, axis=0) * ATOMS
+        q_div = total_segs // NSM
+        r_rem = total_segs % NSM
+        pivot = NSM - r_rem
+        seg_starts = offs_sm * q_div + _x_tl.where(offs_sm > pivot, offs_sm - pivot, 0)
+        out_atom = _x_tl.zeros([BLOCK_SM], dtype=_x_tl.int32)
+        out_split = _x_tl.zeros([BLOCK_SM], dtype=_x_tl.int32)
+        pre_b = 0
+        for b in range(B):
+            sb = _x_tl.sum(_x_tl.where(offs_b == b, segs, 0), axis=0)
+            lo_s = pre_b * ATOMS
+            hi_s = (pre_b + sb) * ATOMS
+            hit = mask_sm & (seg_starts >= lo_s) & ((seg_starts < hi_s) | (b == B - 1))
+            off_in_q = seg_starts - lo_s
+            at_idx = off_in_q // sb
+            sp_idx = off_in_q % sb
+            out_atom = _x_tl.where(hit, b * ATOMS + at_idx, out_atom)
+            out_split = _x_tl.where(hit, sp_idx, out_split)
+            pre_b += sb
+        out_atom = _x_tl.where(offs_sm == NSM, B * ATOMS, out_atom)
+        out_split = _x_tl.where(offs_sm == NSM, 0, out_split)
+        _x_tl.store(sched_out_ptr + offs_sm * 2, out_atom, mask=offs_sm <= NSM)
+        _x_tl.store(sched_out_ptr + offs_sm * 2 + 1, out_split, mask=offs_sm <= NSM)
+
+
+def _compute_pool_schedule_metadata_2d(
+    pool_seqlens: torch.Tensor,
+    *,
+    num_draft_tokens: int,
+    index_page_size: int,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    global _X_DEC_NATIVE_LOGGED
+    if not is_cuda():
+        return None
+    deep_gemm = _get_deep_gemm()
+    if deep_gemm is None:
+        return None
+    B = int(pool_seqlens.shape[0]) // int(num_draft_tokens)
+    ctx_2d = pool_seqlens.contiguous().view(B, int(num_draft_tokens))
+    nsm = int(deep_gemm.get_num_sms())
+    atoms = (int(num_draft_tokens) + 1) // 2
+    units = nsm // atoms
+    major, _ = _x_get_device_capability(ctx_2d.device)
+
+    if not _X_DEC_NATIVE_LOGGED:
+        _X_DEC_NATIVE_LOGGED = True
+        _x_logging.getLogger(__name__).warning(
+            "SGLANG_X_DSA_DEC_NATIVE_INDEXER=1 active: B=%d next_n=%d min_rows=%d "
+            "sync_sched=%s sync_min_rows=%d sync_min_keys=%d",
+            B,
+            int(num_draft_tokens),
+            _X_DEC_NATIVE_MIN_ROWS,
+            _X_DEC_SYNC_SCHED and major == 12,
+            _X_DEC_SYNC_MIN_ROWS,
+            _X_DEC_SYNC_MIN_KEYS,
+        )
+
+    if major == 12 and index_page_size == 64 and 1 <= B <= units:
+        if out is None:
+            out = torch.empty((nsm + 1, 2), dtype=torch.int32, device=ctx_2d.device)
+        block_b = max(64, _x_triton.next_power_of_2(max(B, units)))
+        block_sm = _x_triton.next_power_of_2(nsm + 1)
+        _kpool_adaptive_paged_mqa_sched_kernel[(1,)](
+            ctx_2d,
+            out,
+            B,
+            _X_DEC_SYNC_MIN_ROWS,
+            _X_DEC_SYNC_MIN_KEYS,
+            NEXT_N=int(num_draft_tokens),
+            ATOMS=atoms,
+            NSM=nsm,
+            SPLIT_KV=128,
+            ALLOW_SYNC=bool(_X_DEC_SYNC_SCHED),
+            BLOCK_B=block_b,
+            BLOCK_SM=block_sm,
+            num_warps=1,
+        )
+        return out
+
+    sched = deep_gemm.get_paged_mqa_logits_metadata(
+        ctx_2d.clamp(min=1), index_page_size, nsm
+    )
+    if out is not None:
+        out.copy_(sched)
+        return out
+    return sched
+
+
 def _compute_pool_schedule_metadata(
     pool_seqlens: torch.Tensor,
     *,
@@ -739,11 +942,25 @@ def init_kpool_write_plan_capture(
         is_v2=is_v2,
     )
     if is_verify and build_schedule_metadata:
-        schedule = _compute_pool_schedule_metadata(
-            plan.pool_seqlens_per_q,
-            index_page_size=index_page_size,
+        use_native = not is_v2 and should_use_kpool_dec_native(
+            plan.pool_seqlens_per_q.shape[0], num_draft_tokens, device
         )
-        plan = dataclasses.replace(plan, pool_schedule_metadata=schedule)
+        if use_native:
+            schedule = _compute_pool_schedule_metadata_2d(
+                plan.pool_seqlens_per_q,
+                num_draft_tokens=num_draft_tokens,
+                index_page_size=index_page_size,
+            )
+        else:
+            schedule = _compute_pool_schedule_metadata(
+                plan.pool_seqlens_per_q,
+                index_page_size=index_page_size,
+            )
+        plan = dataclasses.replace(
+            plan,
+            pool_schedule_metadata=schedule,
+            pool_schedule_is_native=bool(use_native and schedule is not None),
+        )
     if is_verify:
         plan = dataclasses.replace(
             plan, pool_topk_v2_plan=build_kpool_topk_v2_plan(plan.pool_seqlens_per_q)
@@ -801,12 +1018,20 @@ def update_kpool_write_plan(
         )
 
     if plan.pool_schedule_metadata is not None:
-        new_schedule = _compute_pool_schedule_metadata(
-            plan.pool_seqlens_per_q,
-            index_page_size=index_page_size,
-        )
-        if new_schedule is not None:
-            plan.pool_schedule_metadata.copy_(new_schedule)
+        if plan.pool_schedule_is_native:
+            _compute_pool_schedule_metadata_2d(
+                plan.pool_seqlens_per_q,
+                num_draft_tokens=num_draft_tokens,
+                index_page_size=index_page_size,
+                out=plan.pool_schedule_metadata,
+            )
+        else:
+            new_schedule = _compute_pool_schedule_metadata(
+                plan.pool_seqlens_per_q,
+                index_page_size=index_page_size,
+            )
+            if new_schedule is not None:
+                plan.pool_schedule_metadata.copy_(new_schedule)
 
     if plan.pool_topk_v2_plan is not None:
         refresh_kpool_topk_v2_plan(

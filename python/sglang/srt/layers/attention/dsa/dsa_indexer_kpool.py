@@ -810,8 +810,9 @@ class IndexerKPool(MultiPlatformOp):
         attn_metadata = metadata.attn_metadata
         plan = attn_metadata.kpool_write_plan
         if plan is not None and plan.pool_seqlens_per_q is not None:
-            pool_seqlens = plan.pool_seqlens_per_q[: seqlens_32.shape[0]]
-            pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
+            n_rows = seqlens_32.shape[0]
+            next_n = plan.num_draft_tokens
+            pool_seqlens = plan.pool_seqlens_per_q[:n_rows]
             pool_block_tables = attn_metadata.pooled_real_page_table
             if (
                 pool_block_tables is None
@@ -820,11 +821,55 @@ class IndexerKPool(MultiPlatformOp):
                 pool_block_tables = build_pooled_page_table_64(
                     block_tables, self.index_kpool
                 ).contiguous()
-            pool_schedule_metadata = plan.pool_schedule_metadata
-            if pool_schedule_metadata is None and build_schedule_metadata:
-                pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                    pool_context_lens.clamp(min=1), blocksize, self.sm_count
+            use_native = False
+            if build_schedule_metadata and not is_hip():
+                if (
+                    getattr(plan, "pool_schedule_is_native", False)
+                    and n_rows == plan.pool_seqlens_per_q.shape[0]
+                ):
+                    use_native = True
+                elif (
+                    plan.pool_schedule_metadata is None
+                    and plan.effective_n_per_batch is None
+                ):
+                    from sglang.srt.layers.attention.dsa.kpool_plan import (
+                        should_use_kpool_dec_native,
+                    )
+
+                    use_native = should_use_kpool_dec_native(
+                        n_rows, next_n, seqlens_32.device
+                    )
+            if use_native:
+                bs_verify = n_rows // next_n
+                pool_context_lens = pool_seqlens.contiguous().view(bs_verify, next_n)
+                pool_block_tables = (
+                    pool_block_tables[:1]
+                    if bs_verify == 1
+                    else pool_block_tables[:n_rows:next_n]
                 )
+                pool_schedule_metadata = plan.pool_schedule_metadata
+                if pool_schedule_metadata is None:
+                    from sglang.srt.layers.attention.dsa.kpool_plan import (
+                        _compute_pool_schedule_metadata_2d,
+                    )
+
+                    pool_schedule_metadata = _compute_pool_schedule_metadata_2d(
+                        pool_seqlens,
+                        num_draft_tokens=next_n,
+                        index_page_size=blocksize,
+                    )
+            else:
+                pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
+                pool_block_tables = pool_block_tables[:n_rows]
+                pool_schedule_metadata = (
+                    None
+                    if getattr(plan, "pool_schedule_is_native", False)
+                    else plan.pool_schedule_metadata
+                )
+                if pool_schedule_metadata is None and build_schedule_metadata:
+                    pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                        pool_context_lens.clamp(min=1), blocksize, self.sm_count
+                    )
             return (
                 pool_seqlens,
                 pool_context_lens,
@@ -1062,16 +1107,40 @@ class IndexerKPool(MultiPlatformOp):
                 clean_logits=False,
             )
         else:
-            logits = deep_gemm.fp8_paged_mqa_logits(
-                q_fp8.unsqueeze(1),
-                kv_cache_fp8,
-                weights,
-                pool_context_lens,
-                pool_block_tables,
-                pool_schedule_metadata,
-                pool_max_seq_len,
-                clean_logits=False,
-            )
+            if pool_context_lens.ndim == 2 and pool_context_lens.shape[1] > 1:
+                from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
+                    _restore_row_stride,
+                )
+
+                q_dg = q_fp8.view(
+                    pool_context_lens.shape[0],
+                    pool_context_lens.shape[1],
+                    q_fp8.shape[1],
+                    q_fp8.shape[2],
+                )
+                logits = _restore_row_stride(
+                    deep_gemm.fp8_paged_mqa_logits(
+                        q_dg,
+                        kv_cache_fp8,
+                        weights,
+                        pool_context_lens,
+                        pool_block_tables,
+                        pool_schedule_metadata,
+                        pool_max_seq_len,
+                        clean_logits=False,
+                    )
+                )
+            else:
+                logits = deep_gemm.fp8_paged_mqa_logits(
+                    q_fp8.unsqueeze(1),
+                    kv_cache_fp8,
+                    weights,
+                    pool_context_lens,
+                    pool_block_tables,
+                    pool_schedule_metadata,
+                    pool_max_seq_len,
+                    clean_logits=False,
+                )
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
         topk_result = self._topk_from_kpool_logits(

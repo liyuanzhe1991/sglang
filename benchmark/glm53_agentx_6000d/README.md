@@ -108,4 +108,5 @@ All custom optimizations on `toklin/glm53-dev` default to **OFF** and are orthog
 | `SGLANG_X_UNIT_TEMP_SKIP=1` / `EPLB_PAD_MASK=1` / `KDA_SKIP_VALID_CMP=1` | Decode | `[G0]` | Bit-exact removals of `logits / 1.0` division, separate padded-row top-k mask kernel, and unused non-PP_SPEC comparison. |
 | `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` | Prefill | `[G1]` | Projects/writes draft K/V on the last PP stage only for prompt-end window rows (`span + 192` margin). |
 | `SGLANG_X_RDMA_ALLOW_OVERLAP=1` | Decode | `[G1]` | Enables overlap scheduling with `flashinfer_rdma` and re-clears admitted requests' deferred fold/ring cursors after forward-stream sync. |
+| `SGLANG_X_DSA_DEC_NATIVE_INDEXER=1` | Decode | `[G1/G2]` | Shared page-table 2D native paged-MQA layout (`NATIVE_MIN_ROWS=12`) + L2-adaptive synchronized SM schedule (`SYNC_MIN_ROWS=120`, `SYNC_MIN_KEYS=1250000`) for kpool decode verify; bit-identical valid logits. |
 | `--chunked-prefill-size 8192` (`CHUNK=8192`) | Prefill | `[G2]` | Increases P capacity ~+4.0%, but adds ~0.7 s P residency (`early_slot=1` coupling); enable only when P reaches >= 0.90 utilization bottleneck. |
