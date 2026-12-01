@@ -181,6 +181,37 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+
+# Opt-in, read-only (kvcache 2026-11-30): SGLANG_X_KVC_MISS_LOG=1 writes one line per
+# request whose tree match gave no usable prefix on this engine.
+_KVC_MISS_LOG = __import__("os").environ.get("SGLANG_X_KVC_MISS_LOG", "") == "1"
+_KVC_MISS_SEEN: dict = {}
+
+
+def _kvc_miss_log(params, result) -> None:
+    try:
+        n = len(params.key)
+        if n < 2048 or int(result.device_prefix_len) + int(result.host_hit_length) != 0:
+            return
+        rid = getattr(params.req, "rid", None)
+        if rid in _KVC_MISS_SEEN:
+            return
+        if len(_KVC_MISS_SEEN) >= 8192:
+            _KVC_MISS_SEEN.clear()
+        _KVC_MISS_SEEN[rid] = 1
+        logger.info(
+            "KVC miss rid=%s prompt=%d kv=%d kv_dev=%s state_branch=%s state_host=%d",
+            rid,
+            n,
+            int(result.full_kv_hit_length),
+            result.full_device_match_len,
+            result.mamba_branching_seqlen,
+            int(result.mamba_host_hit_length),
+        )
+    except Exception:
+        pass
+
+
 device_module = get_device_module()
 
 
@@ -712,7 +743,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
-        return self._finalize_match_result(params, result)
+        result = self._finalize_match_result(params, result)
+        if _KVC_MISS_LOG and params.req is not None:
+            _kvc_miss_log(params, result)
+        return result
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult

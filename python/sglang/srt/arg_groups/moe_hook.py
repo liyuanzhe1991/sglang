@@ -927,7 +927,13 @@ def handle_flashinfer_rdma(server_args: Any) -> None:
             if cfg.moe_runner_backend == "auto"
             else cfg.moe_runner_backend
         ),
-        disable_overlap_schedule=True,
+        # n2_rdmaovl (decode 12-01): SGLANG_X_RDMA_ALLOW_OVERLAP=1 leaves the overlap
+        # schedule as configured instead of forcing it off; unset / 0 = off = forced off as before.
+        **(
+            {}
+            if __import__("os").environ.get("SGLANG_X_RDMA_ALLOW_OVERLAP", "0") == "1"
+            else {"disable_overlap_schedule": True}
+        ),
         speculative_moe_a2a_backend=(
             draft_a2a_backend
             if cfg.speculative_algorithm

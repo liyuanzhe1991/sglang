@@ -26,6 +26,20 @@ _X_KDA_VERIFY_BV = int(_x_os.getenv("SGLANG_X_KDA_VERIFY_BV", "0") or 0)
 if _X_KDA_VERIFY_BV not in (0, 8, 16):
     _X_KDA_VERIFY_BV = 0
 
+# SGLANG_X_KDA_VERIFY_PREP=1 (opt-in; unset / 0 = off = today's launches): with the
+# deferred fold, the per-step K vectors of a verify (gate, normalised k, scaled
+# normalised q, beta) are formed once per (request, head) by a small kernel
+# (kda_verify_prep_kernel) instead of once per V tile inside the recurrent kernel,
+# which then only loads them. The same statements produce the vectors, so the
+# output and the state are meant to be the same bits (checked on one GPU). Calls
+# with more rows than _X_KDA_VERIFY_PREP_ROWS keep today's path. Read at import.
+_X_KDA_VERIFY_PREP = _x_os.getenv("SGLANG_X_KDA_VERIFY_PREP", "0") == "1"
+_X_KDA_VERIFY_PREP_ROWS = int(_x_os.getenv("SGLANG_X_KDA_VERIFY_PREP_ROWS", "64") or 64)
+# (heads, K, ring length, device) -> (vectors [rows, heads, ring, 3, K], beta
+# [rows, heads, ring]), float32. Allocated once and never resized: a captured
+# CUDA graph keeps the pointer. All layers share it (their launches are ordered).
+_X_KDA_PREP_BUF = {}
+
 
 def _select_recurrent_launch_config(
     n: int,
@@ -216,6 +230,176 @@ def _cutedsl_qk_sum_squares(x, BK: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["T"])
+def kda_verify_prep_kernel(
+    A_log,
+    a,
+    dt_bias,
+    softplus_beta,
+    softplus_threshold,
+    lower_bound,
+    q,
+    k,
+    b,
+    h0_indices,
+    cu_seqlens,
+    replayssm_rawk,
+    replayssm_g,
+    replayssm_beta,
+    ring_indices,
+    fold_meta,
+    prep_vec,
+    prep_beta,
+    scale,
+    T,
+    stride_a,
+    stride_q,
+    stride_k,
+    stride_b,
+    stride_rawk_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_beta_slot: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    SEPARATE_RING_INDEX: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+):
+    """K-vector half of the deferred-fold KDA verify (SGLANG_X_KDA_VERIFY_PREP), one
+    program per (request, head). Row r of prep_vec / prep_beta holds, for r <
+    pending, the pending ring step r (exp(gate), normalised k, -, beta) and, from
+    row `pending` on, this block's draft steps (exp(gate), normalised k, scaled
+    normalised q, beta). Also does the K-wide ring writes (raw k, gate, beta) the
+    recurrent kernel did in its first V tile. Statements copied from that kernel."""
+    i_n, i_hv = tl.program_id(0), tl.program_id(1)
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    i_h = i_hv // (HV // H)
+    if IS_VARLEN:
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int64),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+        )
+        T = eos - bos
+    else:
+        bos, eos = i_n * T, i_n * T + T
+
+    o_k = tl.arange(0, BK)
+    mask_k = o_k < K
+    p_q = q + bos * stride_q + i_h * K + o_k
+    p_k = k + bos * stride_k + i_h * K + o_k
+    p_b = b + bos * stride_b + i_hv
+    p_A_log = A_log + i_hv
+    p_a = a + bos * stride_a + i_hv * K + o_k
+    p_dt_bias = dt_bias + i_hv * K + o_k
+    p_pv = prep_vec + (i_n * HV + i_hv) * MAX_CACHE_LEN * 3 * K + o_k
+    p_pb = prep_beta + (i_n * HV + i_hv) * MAX_CACHE_LEN
+
+    if SEPARATE_RING_INDEX:
+        ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+    else:
+        ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
+    ring_base = 0
+    prep_row0 = 0
+    if ring_slot >= 0:
+        f_start = tl.load(fold_meta + ring_slot * 2).to(tl.int32)
+        f_pend = tl.load(fold_meta + ring_slot * 2 + 1).to(tl.int32)
+        f_k = replayssm_rawk + ring_slot * stride_rawk_slot + i_h * MAX_CACHE_LEN * K
+        f_g = replayssm_g + ring_slot * stride_g_slot + i_hv * MAX_CACHE_LEN * K
+        f_b = replayssm_beta + ring_slot * stride_beta_slot + i_hv * MAX_CACHE_LEN
+        for f_t in range(0, f_pend):
+            f_pos = (f_start + f_t) % MAX_CACHE_LEN
+            r_k = tl.load(f_k + f_pos * K + o_k, mask=mask_k, other=0.0).to(tl.float32)
+            r_g = tl.load(f_g + f_pos * K + o_k, mask=mask_k, other=0.0).to(tl.float32)
+            r_b = tl.load(f_b + f_pos).to(tl.float32)
+            if USE_QK_L2NORM_IN_KERNEL:
+                r_k = r_k / (tl.sqrt(tl.sum(r_k * r_k) + 1e-6))
+            tl.store(p_pv + f_t * 3 * K, tl.exp(r_g), mask=mask_k)
+            tl.store(p_pv + f_t * 3 * K + K, r_k, mask=mask_k)
+            tl.store(p_pb + f_t, r_b)
+        ring_base = f_start + f_pend
+        prep_row0 = f_pend
+
+    b_A_log = tl.load(p_A_log).to(tl.float32)
+    b_dt_bias = tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+    for step_idx in range(0, T):
+        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+        b_b = tl.load(p_b).to(tl.float32)
+        b_a = tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+
+        x = b_a + b_dt_bias
+        if USE_LOWER_BOUND:
+            # KDA safe gate: lower_bound * sigmoid(exp(A_log) * (a + dt_bias))
+            b_g = lower_bound * tl.sigmoid(tl.exp(b_A_log) * x)
+        else:
+            # Compute g = -exp(A_log) * softplus(a + dt_bias)
+            beta_x = softplus_beta * x
+            softplus_x = tl.where(
+                beta_x <= softplus_threshold,
+                (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
+                x,
+            )
+            b_g = -tl.exp(b_A_log) * softplus_x
+        b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+
+        # The ring keeps the pre-norm k, the gate and beta, as before.
+        if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
+            ring_pos = (ring_base + step_idx) % MAX_CACHE_LEN
+            tl.store(
+                replayssm_rawk
+                + ring_slot * stride_rawk_slot
+                + i_h * MAX_CACHE_LEN * K
+                + ring_pos * K
+                + o_k,
+                b_k.to(replayssm_rawk.dtype.element_ty),
+                mask=mask_k,
+            )
+            tl.store(
+                replayssm_g
+                + ring_slot * stride_g_slot
+                + i_hv * MAX_CACHE_LEN * K
+                + ring_pos * K
+                + o_k,
+                b_g,
+                mask=mask_k,
+            )
+            tl.store(
+                replayssm_beta
+                + ring_slot * stride_beta_slot
+                + i_hv * MAX_CACHE_LEN
+                + ring_pos,
+                b_beta,
+            )
+
+        if USE_QK_L2NORM_IN_KERNEL:
+            q_sum_sq = tl.sum(b_q * b_q)
+            k_sum_sq = tl.sum(b_k * b_k)
+            q_rsqrt = 1.0 / tl.sqrt(q_sum_sq + 1e-6)
+            k_rsqrt = 1.0 / tl.sqrt(k_sum_sq + 1e-6)
+            b_q *= q_rsqrt
+            b_k *= k_rsqrt
+        b_q = b_q * scale
+
+        p_row = tl.minimum(prep_row0 + step_idx, MAX_CACHE_LEN - 1)
+        tl.store(p_pv + p_row * 3 * K, tl.exp(b_g), mask=mask_k)
+        tl.store(p_pv + p_row * 3 * K + K, b_k, mask=mask_k)
+        tl.store(p_pv + p_row * 3 * K + 2 * K, b_q, mask=mask_k)
+        tl.store(p_pb + p_row, b_beta)
+
+        p_q += stride_q
+        p_k += stride_k
+        p_b += stride_b
+        p_a += stride_a
+
+
+@triton.jit(do_not_specialize=["T"])
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log,
     a,
@@ -291,6 +475,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     fold_meta=None,
     DEFERRED_FOLD: tl.constexpr = False,
     FOLD_FLUSH_ABOVE: tl.constexpr = 0,
+    # SGLANG_X_KDA_VERIFY_PREP: per-step K vectors from kda_verify_prep_kernel.
+    prep_vec=None,
+    prep_beta=None,
+    PREP: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -375,6 +563,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     ring_base = 0
+    prep_row0 = 0
     if DEFERRED_FOLD:
         if SEPARATE_RING_INDEX:
             f_slot = tl.load(ring_indices + i_n).to(tl.int64)
@@ -387,25 +576,43 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             f_v = replayssm_rawv + f_slot * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V
             f_g = replayssm_g + f_slot * stride_g_slot + i_hv * MAX_CACHE_LEN * K
             f_b = replayssm_beta + f_slot * stride_beta_slot + i_hv * MAX_CACHE_LEN
-            for f_t in range(0, f_pend):
-                f_pos = (f_start + f_t) % MAX_CACHE_LEN
-                r_k = tl.load(f_k + f_pos * K + o_k, mask=mask_k, other=0.0).to(
-                    tl.float32
-                )
-                r_v = tl.load(f_v + f_pos * V + o_v, mask=mask_v, other=0.0).to(
-                    tl.float32
-                )
-                r_g = tl.load(f_g + f_pos * K + o_k, mask=mask_k, other=0.0).to(
-                    tl.float32
-                )
-                r_b = tl.load(f_b + f_pos).to(tl.float32)
-                # Same op order as kda_replayssm_exact_fold_kernel.
-                if USE_QK_L2NORM_IN_KERNEL:
-                    r_k = r_k / (tl.sqrt(tl.sum(r_k * r_k) + 1e-6))
-                b_h *= tl.exp(r_g[:, None])
-                r_v -= tl.sum(b_h * r_k[:, None], 0)
-                r_v *= r_b
-                b_h += r_k[:, None] * r_v[None, :]
+            if PREP:
+                # Gate, normalised k and beta of the pending steps come from the
+                # prep kernel (rows 0 .. pending - 1); only raw v is V wide.
+                f_p = prep_vec + (i_n * HV + i_hv) * MAX_CACHE_LEN * 3 * K + o_k
+                f_pb = prep_beta + (i_n * HV + i_hv) * MAX_CACHE_LEN
+                for f_t in range(0, f_pend):
+                    f_pos = (f_start + f_t) % MAX_CACHE_LEN
+                    r_v = tl.load(f_v + f_pos * V + o_v, mask=mask_v, other=0.0).to(
+                        tl.float32
+                    )
+                    r_e = tl.load(f_p + f_t * 3 * K, mask=mask_k, other=0.0)
+                    r_k = tl.load(f_p + f_t * 3 * K + K, mask=mask_k, other=0.0)
+                    r_b = tl.load(f_pb + f_t)
+                    b_h *= r_e[:, None]
+                    r_v -= tl.sum(b_h * r_k[:, None], 0)
+                    r_v *= r_b
+                    b_h += r_k[:, None] * r_v[None, :]
+            else:
+                for f_t in range(0, f_pend):
+                    f_pos = (f_start + f_t) % MAX_CACHE_LEN
+                    r_k = tl.load(f_k + f_pos * K + o_k, mask=mask_k, other=0.0).to(
+                        tl.float32
+                    )
+                    r_v = tl.load(f_v + f_pos * V + o_v, mask=mask_v, other=0.0).to(
+                        tl.float32
+                    )
+                    r_g = tl.load(f_g + f_pos * K + o_k, mask=mask_k, other=0.0).to(
+                        tl.float32
+                    )
+                    r_b = tl.load(f_b + f_pos).to(tl.float32)
+                    # Same op order as kda_replayssm_exact_fold_kernel.
+                    if USE_QK_L2NORM_IN_KERNEL:
+                        r_k = r_k / (tl.sqrt(tl.sum(r_k * r_k) + 1e-6))
+                    b_h *= tl.exp(r_g[:, None])
+                    r_v -= tl.sum(b_h * r_k[:, None], 0)
+                    r_v *= r_b
+                    b_h += r_k[:, None] * r_v[None, :]
             if f_pend > FOLD_FLUSH_ABOVE:
                 idx_f = tl.load(h0_indices + i_n).to(tl.int64)
                 if idx_f >= 0:
@@ -419,6 +626,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                         mask=mask_h,
                     )
             ring_base = f_start + f_pend
+            prep_row0 = f_pend
 
     # Preload tree attention data if needed
     if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
@@ -460,143 +668,170 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 )
                 b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
 
-        # Load inputs
-        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
-        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
-        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
-        b_b = tl.load(p_b).to(tl.float32)
-
-        # Compute sigmoid gating
-        # Load gating parameters
-        b_A_log = tl.load(p_A_log).to(tl.float32)
-        if IS_KDA:
-            b_a = tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
-            b_dt_bias = tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
-        else:
-            b_a = tl.load(p_a).to(tl.float32)
-            b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
-
-        x = b_a + b_dt_bias
-        if USE_LOWER_BOUND:
-            # KDA safe gate: lower_bound * sigmoid(exp(A_log) * (a + dt_bias))
-            b_g = lower_bound * tl.sigmoid(tl.exp(b_A_log) * x)
-        else:
-            if MATCH_CUTEDSL_DECODE and IS_KDA:
-                # The CuTe decode kernel forms the multiplicative gate directly
-                # in base 2. Algebraically this is exp(-A * softplus(x)), but
-                # the instruction sequence decides on which side of a BF16
-                # state-rounding boundary the result lands.
-                b_gate_multiplier = _ex2_approx_ftz_f32(
-                    (-_cutedsl_exp(b_A_log))
-                    * _lg2_approx_ftz_f32(1.0 + _cutedsl_exp(x))
-                )
-                b_g = tl.log(b_gate_multiplier)
-            else:
-                # Compute g = -exp(A_log) * softplus(a + dt_bias)
-                beta_x = softplus_beta * x
-                # Apply softplus with numerical stability
-                softplus_x = tl.where(
-                    beta_x <= softplus_threshold,
-                    (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
-                    x,
-                )
-                b_g = -tl.exp(b_A_log) * softplus_x
-
-        # Compute beta = sigmoid(b)
-        if MATCH_CUTEDSL_DECODE:
-            b_beta = b_b
-        else:
-            b_beta = 1.0 / (1.0 + tl.exp(-b_b))
-
-        # fused ring-write: stash this step's raw inputs + in-kernel gate/beta
-        # into the per-slot ring for the commit fold to replay. Must sit here --
-        # b_k is still pre-l2norm, b_v still pre-delta, b_g/b_beta are formed,
-        # so the fold's replay is bit-identical to the update below. rawk uses
-        # the k-head i_h (shared across a GQA group); rawv/g/beta use the v-head
-        # i_hv. step_idx < MAX_CACHE_LEN: absorb-inflated rows can exceed the
-        # ring; the overflow steps are past the committable prefix, so drop them
-        # (writing them would smash the next slot's ring).
-        if CACHE_RING:
+        if PREP:
+            # exp(gate), normalised k, scaled normalised q and beta of this step
+            # come from the prep kernel, which also wrote the K-wide ring rows.
+            b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+            p_row = tl.minimum(prep_row0 + step_idx, MAX_CACHE_LEN - 1)
+            p_pv = prep_vec + ((i_n * HV + i_hv) * MAX_CACHE_LEN + p_row) * 3 * K + o_k
+            b_e = tl.load(p_pv, mask=mask_k, other=0.0)
+            b_k = tl.load(p_pv + K, mask=mask_k, other=0.0)
+            b_q = tl.load(p_pv + 2 * K, mask=mask_k, other=0.0)
+            b_beta = tl.load(prep_beta + (i_n * HV + i_hv) * MAX_CACHE_LEN + p_row)
             if SEPARATE_RING_INDEX:
                 ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
             else:
                 ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
-            if DEFERRED_FOLD:
-                ring_pos = (ring_base + step_idx) % MAX_CACHE_LEN
-            else:
-                ring_pos = step_idx
             if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
                 tl.store(
                     replayssm_rawv
                     + ring_slot * stride_rawv_slot
                     + i_hv * MAX_CACHE_LEN * V
-                    + ring_pos * V
+                    + ((ring_base + step_idx) % MAX_CACHE_LEN) * V
                     + o_v,
                     b_v.to(replayssm_rawv.dtype.element_ty),
                     mask=mask_v,
                 )
-                if i_v == 0:
-                    tl.store(
-                        replayssm_rawk
-                        + ring_slot * stride_rawk_slot
-                        + i_h * MAX_CACHE_LEN * K
-                        + ring_pos * K
-                        + o_k,
-                        b_k.to(replayssm_rawk.dtype.element_ty),
-                        mask=mask_k,
+        else:
+            # Load inputs
+            b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+            b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+            b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+            b_b = tl.load(p_b).to(tl.float32)
+
+            # Compute sigmoid gating
+            # Load gating parameters
+            b_A_log = tl.load(p_A_log).to(tl.float32)
+            if IS_KDA:
+                b_a = tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                b_dt_bias = tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+            else:
+                b_a = tl.load(p_a).to(tl.float32)
+                b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
+
+            x = b_a + b_dt_bias
+            if USE_LOWER_BOUND:
+                # KDA safe gate: lower_bound * sigmoid(exp(A_log) * (a + dt_bias))
+                b_g = lower_bound * tl.sigmoid(tl.exp(b_A_log) * x)
+            else:
+                if MATCH_CUTEDSL_DECODE and IS_KDA:
+                    # The CuTe decode kernel forms the multiplicative gate directly
+                    # in base 2. Algebraically this is exp(-A * softplus(x)), but
+                    # the instruction sequence decides on which side of a BF16
+                    # state-rounding boundary the result lands.
+                    b_gate_multiplier = _ex2_approx_ftz_f32(
+                        (-_cutedsl_exp(b_A_log))
+                        * _lg2_approx_ftz_f32(1.0 + _cutedsl_exp(x))
                     )
-                    # b_g follows IS_KDA: KDA loads a/dt_bias with mask_k, so the
-                    # gate is a per-K vector and the ring row is K wide; GDN's is
-                    # a scalar per (head, step). The two layouts are not
-                    # interchangeable -- storing one into the other's stride is a
-                    # shape error, not a slow path -- and memory_pool.py sizes
-                    # replayssm_g off the same is_kda test.
-                    if IS_KDA:
+                    b_g = tl.log(b_gate_multiplier)
+                else:
+                    # Compute g = -exp(A_log) * softplus(a + dt_bias)
+                    beta_x = softplus_beta * x
+                    # Apply softplus with numerical stability
+                    softplus_x = tl.where(
+                        beta_x <= softplus_threshold,
+                        (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
+                        x,
+                    )
+                    b_g = -tl.exp(b_A_log) * softplus_x
+
+            # Compute beta = sigmoid(b)
+            if MATCH_CUTEDSL_DECODE:
+                b_beta = b_b
+            else:
+                b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+
+            # fused ring-write: stash this step's raw inputs + in-kernel gate/beta
+            # into the per-slot ring for the commit fold to replay. Must sit here --
+            # b_k is still pre-l2norm, b_v still pre-delta, b_g/b_beta are formed,
+            # so the fold's replay is bit-identical to the update below. rawk uses
+            # the k-head i_h (shared across a GQA group); rawv/g/beta use the v-head
+            # i_hv. step_idx < MAX_CACHE_LEN: absorb-inflated rows can exceed the
+            # ring; the overflow steps are past the committable prefix, so drop them
+            # (writing them would smash the next slot's ring).
+            if CACHE_RING:
+                if SEPARATE_RING_INDEX:
+                    ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+                else:
+                    ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
+                if DEFERRED_FOLD:
+                    ring_pos = (ring_base + step_idx) % MAX_CACHE_LEN
+                else:
+                    ring_pos = step_idx
+                if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
+                    tl.store(
+                        replayssm_rawv
+                        + ring_slot * stride_rawv_slot
+                        + i_hv * MAX_CACHE_LEN * V
+                        + ring_pos * V
+                        + o_v,
+                        b_v.to(replayssm_rawv.dtype.element_ty),
+                        mask=mask_v,
+                    )
+                    if i_v == 0:
                         tl.store(
-                            replayssm_g
-                            + ring_slot * stride_g_slot
-                            + i_hv * MAX_CACHE_LEN * K
+                            replayssm_rawk
+                            + ring_slot * stride_rawk_slot
+                            + i_h * MAX_CACHE_LEN * K
                             + ring_pos * K
                             + o_k,
-                            b_g,
+                            b_k.to(replayssm_rawk.dtype.element_ty),
                             mask=mask_k,
                         )
-                    else:
-                        tl.store(
-                            replayssm_g
-                            + ring_slot * stride_g_slot
-                            + i_hv * MAX_CACHE_LEN
-                            + step_idx,
-                            b_g,
-                        )
-                    if i_k == 0:
-                        tl.store(
-                            replayssm_beta
-                            + ring_slot * stride_beta_slot
-                            + i_hv * MAX_CACHE_LEN
-                            + ring_pos,
-                            b_beta,
-                        )
+                        # b_g follows IS_KDA: KDA loads a/dt_bias with mask_k, so the
+                        # gate is a per-K vector and the ring row is K wide; GDN's is
+                        # a scalar per (head, step). The two layouts are not
+                        # interchangeable -- storing one into the other's stride is a
+                        # shape error, not a slow path -- and memory_pool.py sizes
+                        # replayssm_g off the same is_kda test.
+                        if IS_KDA:
+                            tl.store(
+                                replayssm_g
+                                + ring_slot * stride_g_slot
+                                + i_hv * MAX_CACHE_LEN * K
+                                + ring_pos * K
+                                + o_k,
+                                b_g,
+                                mask=mask_k,
+                            )
+                        else:
+                            tl.store(
+                                replayssm_g
+                                + ring_slot * stride_g_slot
+                                + i_hv * MAX_CACHE_LEN
+                                + step_idx,
+                                b_g,
+                            )
+                        if i_k == 0:
+                            tl.store(
+                                replayssm_beta
+                                + ring_slot * stride_beta_slot
+                                + i_hv * MAX_CACHE_LEN
+                                + ring_pos,
+                                b_beta,
+                            )
 
-        # Apply L2 normalization if enabled
-        if USE_QK_L2NORM_IN_KERNEL:
-            if MATCH_CUTEDSL_DECODE:
-                q_sum_sq = _cutedsl_qk_sum_squares(b_q, BK)
-                k_sum_sq = _cutedsl_qk_sum_squares(b_k, BK)
-                q_rsqrt = tl.rsqrt(q_sum_sq + 1e-6)
-                k_rsqrt = tl.rsqrt(k_sum_sq + 1e-6)
-            else:
-                q_sum_sq = tl.sum(b_q * b_q)
-                k_sum_sq = tl.sum(b_k * b_k)
-                q_rsqrt = 1.0 / tl.sqrt(q_sum_sq + 1e-6)
-                k_rsqrt = 1.0 / tl.sqrt(k_sum_sq + 1e-6)
-            b_q *= q_rsqrt
-            b_k *= k_rsqrt
+            # Apply L2 normalization if enabled
+            if USE_QK_L2NORM_IN_KERNEL:
+                if MATCH_CUTEDSL_DECODE:
+                    q_sum_sq = _cutedsl_qk_sum_squares(b_q, BK)
+                    k_sum_sq = _cutedsl_qk_sum_squares(b_k, BK)
+                    q_rsqrt = tl.rsqrt(q_sum_sq + 1e-6)
+                    k_rsqrt = tl.rsqrt(k_sum_sq + 1e-6)
+                else:
+                    q_sum_sq = tl.sum(b_q * b_q)
+                    k_sum_sq = tl.sum(b_k * b_k)
+                    q_rsqrt = 1.0 / tl.sqrt(q_sum_sq + 1e-6)
+                    k_rsqrt = 1.0 / tl.sqrt(k_sum_sq + 1e-6)
+                b_q *= q_rsqrt
+                b_k *= k_rsqrt
 
-        b_q = b_q * scale
+            b_q = b_q * scale
 
         # Apply gating to hidden state: h *= exp(g)
-        if IS_KDA:
+        if PREP:
+            b_h *= b_e[:, None]
+        elif IS_KDA:
             if MATCH_CUTEDSL_DECODE:
                 # The CuTe decode kernel forms the decayed state with packed
                 # FMA and a zero addend. Keep that rounding instead of letting
@@ -863,6 +1098,79 @@ def fused_sigmoid_gating_delta_rule_update(
         initial_state_source is None or initial_state_source.dtype == torch.bfloat16
     )
 
+    prep_kwargs = {}
+    if (
+        _X_KDA_VERIFY_PREP
+        and fold_meta is not None
+        and split_n_hv_grid
+        and not match_cutedsl_decode
+        and retrieve_parent_token is None
+        and intermediate_states_buffer is None
+        and cu_seqlens is not None
+        and N <= _X_KDA_VERIFY_PREP_ROWS
+        and BK == K
+    ):
+        prep_key = (HV, K, max_cache_len, str(q.device))
+        prep_buf = _X_KDA_PREP_BUF.get(prep_key)
+        if prep_buf is None:
+            prep_buf = (
+                torch.empty(
+                    (_X_KDA_VERIFY_PREP_ROWS, HV, max_cache_len, 3, K),
+                    dtype=torch.float32,
+                    device=q.device,
+                ),
+                torch.empty(
+                    (_X_KDA_VERIFY_PREP_ROWS, HV, max_cache_len),
+                    dtype=torch.float32,
+                    device=q.device,
+                ),
+            )
+            _X_KDA_PREP_BUF[prep_key] = prep_buf
+        kda_verify_prep_kernel[(N, HV)](
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            lower_bound=lower_bound if lower_bound is not None else 0.0,
+            q=q,
+            k=k,
+            b=b,
+            h0_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            ring_indices=ring_indices
+            if ring_indices is not None
+            else initial_state_indices,
+            fold_meta=fold_meta,
+            prep_vec=prep_buf[0],
+            prep_beta=prep_buf[1],
+            scale=scale,
+            T=T,
+            stride_a=stride_a,
+            stride_q=stride_q,
+            stride_k=stride_k,
+            stride_b=stride_b,
+            stride_rawk_slot=stride_rawk_slot,
+            stride_g_slot=stride_g_slot,
+            stride_beta_slot=stride_beta_slot,
+            H=H,
+            HV=HV,
+            K=K,
+            BK=BK,
+            MAX_CACHE_LEN=max_cache_len,
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            IS_VARLEN=True,
+            USE_LOWER_BOUND=lower_bound is not None,
+            SEPARATE_RING_INDEX=ring_indices is not None,
+            num_warps=1,
+            num_stages=num_stages,
+            **pdl_kwargs,
+        )
+        prep_kwargs = {"prep_vec": prep_buf[0], "prep_beta": prep_buf[1], "PREP": True}
+
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
         a=a,
@@ -932,6 +1240,7 @@ def fused_sigmoid_gating_delta_rule_update(
         fold_meta=fold_meta,
         DEFERRED_FOLD=fold_meta is not None,
         FOLD_FLUSH_ABOVE=fold_flush_above,
+        **prep_kwargs,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

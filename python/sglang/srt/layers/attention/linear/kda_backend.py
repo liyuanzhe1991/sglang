@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKerne
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     build_verify_intermediate_state_indices,
+    pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -1353,7 +1354,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_indices = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            cache_indices[: query_start_loc.shape[0] - 1] >= 0,
+            (
+                # SGLANG_X_KDA_SKIP_VALID_CMP: without SGLANG_ENABLE_PP_SPEC the
+                # callee returns the default table and never reads this mask.
+                None
+                if __import__("os").environ.get("SGLANG_X_KDA_SKIP_VALID_CMP") == "1"
+                and not pp_spec_stable_rows_enabled()
+                else cache_indices[: query_start_loc.shape[0] - 1] >= 0
+            ),
             self.req_to_token_pool.size,
         )
 

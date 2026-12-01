@@ -201,6 +201,44 @@ class _HostStagedAdmissionStats:
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
 
 
+def _x_reclear_admitted_state_meta(sched, batch) -> None:
+    """n2_rdmaovl (decode 12-01). Under the overlap schedule a request that ended one step earlier still rides one redundant
+    forward, whose commit rewrites its old state slot's deferred KDA fold row (and ReplaySSM ring cursor) after
+    StateStorage.acquire() cleared them for the request that took the slot (FIFO slots, full pool: the next round).
+    Clear both again for the admitted requests, after the schedule stream waited for that forward."""
+    state = getattr(
+        getattr(
+            kv_storage_of(sched.req_to_token_pool, sched.token_to_kv_pool_allocator),
+            "_allocator",
+            None,
+        ),
+        "state",
+        None,
+    )
+    mids = [
+        r.kv.mamba_pool_idx
+        for r in batch.reqs
+        if getattr(r.kv, "mamba_pool_idx", None) is not None
+    ]
+    if state is None or not mids:
+        return
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        kda_deferred_fold_meta_if_any,
+    )
+
+    fold_meta = kda_deferred_fold_meta_if_any()
+    write_pos = state.pool.replayssm_write_pos
+    if fold_meta is None and write_pos is None:
+        return
+    idx = state.slots.translate(
+        torch.stack([torch.as_tensor(m).reshape(()) for m in mids])
+    ).to(torch.int64)
+    if write_pos is not None:
+        write_pos.index_fill_(0, idx.to(write_pos.device), 0)
+    if fold_meta is not None:
+        fold_meta.index_fill_(0, idx.to(fold_meta.device), 0)
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -4244,6 +4282,8 @@ class SchedulerDisaggregationDecodeMixin:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
+            # n2_rdmaovl: that forward may have rewritten the fold row of a slot an admitted request now holds.
+            _x_reclear_admitted_state_meta(self, batch)
         # Verify after host restore and before process_prebuilt caches any KV.
         self._verify_kv_checksums(batch)
         if batch.is_empty():

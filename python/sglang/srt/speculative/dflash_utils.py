@@ -1248,7 +1248,23 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        if (
+            getattr(sampling_info, "x_unit_temperature", False)
+            and next_token_logits.dtype == expanded_temperature.dtype
+        ):
+            # SGLANG_X_UNIT_TEMP_SKIP: every temperature is 1.0 and x / 1.0 == x
+            # bit for bit, so the division (a read and a write of the whole
+            # [rows, vocab] table) is skipped.
+            if not getattr(build_speculative_verify_target_probs, "_x_seen", False):
+                build_speculative_verify_target_probs._x_seen = True
+                logger.warning(
+                    "SGLANG_X_UNIT_TEMP_SKIP: verify target probabilities skip the "
+                    "temperature division (first call: %d rows)",
+                    next_token_logits.shape[0],
+                )
+            target_probs = F.softmax(next_token_logits, dim=-1)
+        else:
+            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,

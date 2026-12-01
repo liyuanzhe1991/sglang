@@ -131,6 +131,12 @@ class SamplingBatchInfo:
     # refresh_top_k_flags).
     max_top_k: Optional[int] = None
 
+    # SGLANG_X_UNIT_TEMP_SKIP: host-side flag, True when every row has temperature
+    # exactly 1.0 (see build_speculative_verify_target_probs). A dataclass field so
+    # that copy_for_forward (dataclasses.replace, or the field-name fast copy)
+    # carries it to the worker's copy. False unless the switch is set.
+    x_unit_temperature: bool = False
+
     @classmethod
     def from_schedule_batch(cls, batch: ScheduleBatch, vocab_size: int):
         enable_deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -326,6 +332,10 @@ class SamplingBatchInfo:
             ),
             sampling_mask_top_ks=sampling_mask_top_ks,
         )
+        if __import__("os").environ.get("SGLANG_X_UNIT_TEMP_SKIP") == "1":
+            ret.x_unit_temperature = all(
+                r.sampling_params.temperature == 1.0 for r in reqs
+            )
         ret.adjusted_from_schedule_batch(batch, vocab_size)
         return ret
 
@@ -633,6 +643,9 @@ class SamplingBatchInfo:
             self.watermark_candidates_host.extend(other.watermark_candidates_host)
             self.has_watermark_candidates = any(self.watermark_candidates_host)
 
+        self.x_unit_temperature = bool(
+            self.x_unit_temperature and getattr(other, "x_unit_temperature", False)
+        )
         self.is_all_greedy &= other.is_all_greedy
         self.is_any_greedy |= other.is_any_greedy
         self.need_top_p_sampling |= other.need_top_p_sampling

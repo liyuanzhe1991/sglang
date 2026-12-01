@@ -127,6 +127,85 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _x_env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, "") or default))
+    except ValueError:
+        logger.warning("%s is not an integer; using %d", name, default)
+        return default
+
+
+# SGLANG_X_DFLASH_RING_KEPT_ROWS (0 = off): on a pipeline-parallel prefill stage with the draft KV ring, the
+# draft K/V is projected and written only for rows the ring keeps. 1: the rows extend_locs keeps today (a
+# request's last `span` positions of this forward; the others go to the sink row 0). 2: also drops rows more
+# than `span` + margin positions before the request's final prompt end (only the last window before that end
+# is sent to decode).
+_X_DFLASH_RING_KEPT_ROWS = _x_env_int("SGLANG_X_DFLASH_RING_KEPT_ROWS", 0)
+_X_DFLASH_RING_KEPT_MARGIN = _x_env_int("SGLANG_X_DFLASH_RING_KEPT_MARGIN", 192)
+
+
+# Forwards seen by _x_ring_kept_rows, their rows, and the rows projected.
+_x_ring_kept_stat = [0, 0, 0]
+
+
+def _x_ring_kept_rows(batch, span: int):
+    """Rows of this extend whose draft K/V the ring keeps: (rows, kept lengths),
+    or None for all rows.
+
+    Host arithmetic on the batch's lengths only (no device read). ``rows`` is a
+    slice when the kept rows are one run, else a host index tensor in batch
+    row order; the kept lengths are per request.
+    """
+    ext = [int(n) for n in batch.extend_lens]
+    kept = []
+    for req, n, p in zip(batch.reqs, ext, batch.prefix_lens):
+        end = int(p) + n
+        # extend_locs keeps positions >= seq_end - span of this forward.
+        first = end - span
+        if _X_DFLASH_RING_KEPT_ROWS >= 2:
+            final = max(end, len(req.origin_input_ids))
+            first = max(first, final - span - _X_DFLASH_RING_KEPT_MARGIN)
+        kept.append(max(0, min(n, end - first)))
+    # Runs of kept rows in batch row order (a request keeps its last rows).
+    runs, end = [], 0
+    for n, k in zip(ext, kept):
+        end += n
+        if k:
+            if runs and runs[-1][1] == end - k:
+                runs[-1][1] = end
+            else:
+                runs.append([end - k, end])
+    # One run is a view. Several are gathered with a copy: not worth it for
+    # less than a quarter of the rows.
+    drop = kept != ext and (len(runs) <= 1 or 4 * sum(kept) <= 3 * sum(ext))
+    stat = _x_ring_kept_stat
+    stat[0] += 1
+    stat[1] += sum(ext)
+    stat[2] += sum(kept) if drop else sum(ext)
+    if stat[0] % 2000 == 1:
+        logger.info(
+            "DFLASH draft ring kept rows: level %d, margin %d, span %d; "
+            "%d of %d rows projected in %d forwards",
+            _X_DFLASH_RING_KEPT_ROWS,
+            _X_DFLASH_RING_KEPT_MARGIN,
+            span,
+            stat[2],
+            stat[1],
+            stat[0],
+        )
+    if not drop:
+        return None
+    if len(runs) == 1:
+        return slice(runs[0][0], runs[0][1]), kept
+    rows = (
+        torch.cat([torch.arange(a, b, dtype=torch.int64) for a, b in runs])
+        if runs
+        else torch.empty(0, dtype=torch.int64)
+    )
+    return rows, kept
+
+
 _FusedKVMaterializeHelper = None
 
 
@@ -2828,34 +2907,67 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            x_hidden = logits_output.hidden_states
+            x_lens = ctx_lens
+            x_rows_left = 1
+            if (
+                _X_DFLASH_RING_KEPT_ROWS > 0
+                and self.draft_kv_ring is not None
+                and self._pp_prefill_stage
+                and self.lilicorr is None
+                and x_hidden.shape[0] >= sum(batch.extend_lens)
+            ):
+                # Project and write only the rows the ring keeps; the rest
+                # would go to the sink row (see _x_ring_kept_rows).
+                x_kept = _x_ring_kept_rows(batch, self.draft_kv_ring.span)
+                if x_kept is not None:
+                    x_rows, x_counts = x_kept
+                    x_rows_left = sum(x_counts)
+                    if isinstance(x_rows, slice):
+                        x_hidden = x_hidden[x_rows]
+                        positions = positions[x_rows]
+                    elif x_rows_left:
+                        x_rows = x_rows.pin_memory()
+                        x_hidden = x_hidden.index_select(
+                            0, x_rows.to(x_hidden.device, non_blocking=True)
+                        )
+                        positions = positions.index_select(
+                            0, x_rows.to(positions.device, non_blocking=True)
+                        )
+                    x_lens = async_h2d(x_counts, dtype=torch.int32, device=device)
             if self.draft_kv_ring is not None:
                 self.draft_kv_ring.record_floors(
                     batch.reqs,
                     batch.prefix_lens,
                     self.model_runner.req_to_token_pool.req_generation,
                 )
-                draft_cache_loc = self.draft_kv_ring.extend_locs(
-                    req_pool_indices=batch.req_pool_indices,
-                    positions=positions,
-                    extend_lens=ctx_lens,
-                    seq_ends=draft_seq_lens + ctx_lens,
+                draft_cache_loc = (
+                    self.draft_kv_ring.extend_locs(
+                        req_pool_indices=batch.req_pool_indices,
+                        positions=positions,
+                        extend_lens=x_lens,
+                        seq_ends=draft_seq_lens + ctx_lens,
+                    )
+                    if x_rows_left
+                    else None
                 )
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=draft_cache_loc,
-                swa_cache_loc=(
-                    None
-                    if self.draft_kv_ring is not None
-                    else self._draft_write_ids(
-                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
-                    )
-                ),
-                positions=positions,
-                extend_lens=ctx_lens,
-            )
+            if x_rows_left:
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=x_hidden,
+                    cache_loc=draft_cache_loc,
+                    swa_cache_loc=(
+                        None
+                        if self.draft_kv_ring is not None
+                        else self._draft_write_ids(
+                            iteration_ids, IdSpaceKind.SLIDING_WINDOW
+                        )
+                    ),
+                    positions=positions,
+                    extend_lens=x_lens,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None

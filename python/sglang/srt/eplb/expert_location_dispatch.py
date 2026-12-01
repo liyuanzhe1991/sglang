@@ -131,7 +131,14 @@ def topk_ids_logical_to_physical_and_record(
     dispatch = (
         info.partial_logical_to_rank_dispatch_physical_map if info is not None else None
     )
-    return eplb_map_and_record(topk_ids, dispatch, load_buffer, num_token_non_padded)
+    return eplb_map_and_record(
+        topk_ids,
+        dispatch,
+        load_buffer,
+        num_token_non_padded,
+        mask_pad=__import__("os").environ.get("SGLANG_X_EPLB_PAD_MASK") == "1"
+        and topk_ids.dtype == torch.int32,
+    )
 
 
 def _topk_ids_logical_to_physical_static(
