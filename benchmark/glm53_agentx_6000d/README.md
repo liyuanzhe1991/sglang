@@ -1,0 +1,96 @@
+# GLM-5.3-Flash (NVFP4) AgentX Benchmark Suite on RTX 6000D
+
+Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4** with **DFlash (`ft-ctl-r8`, block 6)** disaggregated serving on 8-GPU **NVIDIA RTX 6000D (SM120)** nodes, using a **single unified SGLang branch (`toklin/glm53-dev`)** for both Prefill and Decode roles.
+
+---
+
+## 1. Validated Baseline Summary (`fx2d`)
+
+- **Throughput**: `24,562.80 output tok/s` across `40 GPUs` (3 Prefill nodes + 2 Decode nodes) = **`614.07 tok/s/GPU`**
+- **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20 s)**:
+  - TPOT (`inter_token_latency`) p50: **`15.10 ms`** (p90 `15.64 ms`)
+  - TTFT (`time_to_first_token`) p90: **`11.40 s`** (p50 `5.32 s`)
+- **Reliability & Compliance**:
+  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, dataset `semianalysisai/cc-traces-weka-062126`, seed `20260707`, 1,760 lanes, 3,600 s window), `0` errors, `0` retractions;
+  - Mooncake L3 store deployed **strictly on active PD GPU nodes** (`MCN subseteq PN U DN`);
+  - Golden acceptance length **`4.20`** calibrated on SPEED-Bench coding (70 prompts, concurrency 1, `T=1.0, top_p=0.95`) on the identical precision stack.
+
+---
+
+## 2. Prerequisites & Environment Setup
+
+1. **Hardware & Networking**:
+   - 5 x 8-GPU RTX 6000D nodes (3 Prefill nodes = 24 GPUs running `6 x PP4`; 2 Decode nodes = 16 GPUs running `DEP16`), interconnected via 8 RoCEv2 NICs per node (`mlx5_1..mlx5_8`, `configs/ib_map.example.json`);
+   - 1 stateless CPU host for `sgl-router` and `aiperf 0.13.0` client.
+2. **Container Image & Overlays**:
+   - Base image: `lmsysorg/sglang:nightly-dev-cu13-20261117-25c1c439`;
+   - Checkout this unified branch (`toklin/glm53-dev`) at `/root/glm53-wideep/sglang` on each GPU node (mounted at `/work/sglang` in the container, `PYTHONPATH=/work/sglang/python`);
+   - Place the FlashInfer RDMA MoE all-to-all overlay under `/root/glm53-wideep/overlay_rdma/` (installed automatically at container boot by `scripts/node_engine.sh box`) and the SM120 DeepGEMM MegaMoE kernel under `/root/glm53-wideep/dgk/`.
+3. **Model Weights & Static Expert Placement**:
+   - Target model: `/root/models/GLM-5.3-Flash-NVFP4`;
+   - Draft model: `/root/glm53-wideep/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8` (`/work/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8` in container);
+   - Static EP16 expert placement tensor: `/work/placement/ep16_deepseek_agentx.pt` (generated from an AgentX expert-distribution stat recording pass so per-rank routed-expert load imbalance drops from ~1.72x to ~1.25x; omit `EXPERT_PLACEMENT_PATH` to run uniform placement).
+4. **Authentication**:
+   - Export an admin API key in your shell before running any script (no credentials are hardcoded in this repository):
+     ```bash
+     export ADMIN_KEY="<your-admin-api-key>"
+     ```
+
+---
+
+## 3. Step-by-Step Reproduction
+
+### 3.1 Calibrate Golden Acceptance Length (SPEED-Bench Coding)
+
+Whenever draft weights, block size, or numerical precision changes, calibrate natural acceptance length first (`ACC=nat` on Decode):
+
+```bash
+export ADMIN_KEY="<your-admin-api-key>"
+set -a; source configs/fx2d_baseline.env; set +a
+export PINNED_ACCEPT_LEN=nat
+
+# Boot 1x Prefill node + DEP16 Decode in natural-acceptance mode, then run:
+python3 scripts/calibrate_speedbench_al.py   --url http://127.0.0.1:29000   --prompts /path/to/speedbench_coding_70.jsonl   --decode-log /root/glm53-wideep/logs/dec-calib.node0.log   --decode-log /root/glm53-wideep/logs/dec-calib.node1.log
+```
+
+Expected calibration output on `ft-ctl-r8` (block 6, BF16 shared expert): **`4.20`** (`176,801` accepted tokens / `42,079` verify steps).
+
+### 3.2 Run Full 40-GPU AgentX End-to-End Benchmark (`fx2d` / `fx3`)
+
+```bash
+export ADMIN_KEY="<your-admin-api-key>"
+
+# Reproduce fx2d baseline (614.07 tok/s/GPU):
+set -a; source configs/fx2d_baseline.env; set +a
+./scripts/run_e2e.sh fx2d_repro
+
+# Or run with fx3 precision-preserving optimizations:
+set -a; source configs/fx3_candidate.env; set +a
+./scripts/run_e2e.sh fx3_repro
+```
+
+`scripts/run_e2e.sh` enforces `STORE_NODES subseteq PREFILL_NODES U DECODE_NODES`, boots Mooncake L3, `6 x PP4` prefill engines, and `DEP16` decode from the **exact same `SGLANG_PY` commit**, flushes caches, runs the 3,600 s `aiperf 0.13.0` window, prints `tok/s/GPU` / `TPOT p50` / `TTFT p90`, and tears down all containers/stores on exit.
+
+---
+
+## 4. Environment Switches & Specialization Boundaries (`[G0/G1/G2]`)
+
+All custom optimizations on `toklin/glm53-dev` default to **OFF** and are orthogonal across Prefill (`--disaggregation-mode prefill`) and Decode (`--disaggregation-mode decode`):
+
+| Switch | Role | Tier | Description & Safe Operating Boundary |
+|---|---|---|---|
+| `SGLANG_SM120_FP4_MEGA_MOE` | Decode | `[G1]` | Persistent SM120 NVFP4 MegaMoE (`lsa_where_reachable`); auto-sizes row cap to `max(128, flashinfer_rdma_max_tokens_per_rank)`. |
+| `SGLANG_PREFILL_FP8_PROJ_SHAPES` + `MIN_ROWS` | Both | `[G1]` | Block-FP8 copies of selected BF16 projections; `MIN_ROWS=1024` keeps BF16 for small batches on P, `MIN_ROWS=1` serves decode and releases BF16 weights. |
+| `SGLANG_X_DFLASH_FA4_RING=1` | Both | `[G0]` | Enables DFLASH draft KV ring with `fa4`: row ring (`base=1`) on PD prefill, page-aligned ring (`base=page_size`) on decode. |
+| `SGLANG_X_DFLASH_DP_DRAFT_GRAPH=1` | Decode | `[G0]` | Captures per-rank DFLASH draft CUDA graphs under attention DP. |
+| `SGLANG_X_DFLASH_DRAFT_FP8=1` / `HEAD_FP8=1` | Decode | `[G1]` | Block-FP8 copies for draft linear layers and candidate-scoring LM head (target verify keeps BF16 LM head). |
+| `SGLANG_X_MAMBA_TAIL_CHECKPOINT=2048` | Prefill | `[G2]` | Publishes one near-tail chunk Mamba state for cold multi-chunk prompts (`HOST_ONLY_CHECKPOINT=1` required). |
+| `SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS=2000000` | Prefill | `[G2]` | Delays L3 Mamba state writes by `N` prompt tokens under `@rank_consensus`; requires `--hicache-storage-prefetch-retry-poll-interval 0`. |
+| `SGLANG_X_KDA_DEFERRED_FOLD=1` + `VERIFY_BV=8` | Decode | `[G1]` | Defers ReplaySSM state fold across verify steps (`ring_len >= 2 * block`); incompatible with decode prefix cache or host retraction. |
+| `SGLANG_X_KDA_FI_{OUT_VIEW,DIRECT,PACK,DESC_CACHE}` | Prefill | `[G1]` | Zero-copy output view, aligned direct operands (auto-disables if descriptor misses > 40%), and 2..8 sequence packed SM120 KDA prefill. |
+| `SGLANG_X_DSA_DEC_WIDE_BLOCK=1` (`MIN_ROWS=80`) | Decode | `[G1]` | 64-head single-wave TileLang FP8 sparse decode kernel for `[80, num_sms]` rows; automatically falls back below 80 rows (e.g. 10 ms SLA tier) or above `num_sms`. |
+| `SGLANG_X_FAST_TOKEN_IDS=1` | Both | `[G0]` | Validates `/generate` `input_ids` via C-level `msgspec.convert`, falling back to per-element error reporting on invalid input. |
+| `SGLANG_X_KDA_VERIFY_PREP=1` | Decode | `[G0]` | Factors K-vector gate/norm prep into one launch per `(req, head)` before V-tile recurrent verify (`DEFERRED_FOLD=1` required). |
+| `SGLANG_X_UNIT_TEMP_SKIP=1` / `EPLB_PAD_MASK=1` / `KDA_SKIP_VALID_CMP=1` | Decode | `[G0]` | Bit-exact removals of `logits / 1.0` division, separate padded-row top-k mask kernel, and unused non-PP_SPEC comparison. |
+| `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` | Prefill | `[G1]` | Projects/writes draft K/V on the last PP stage only for prompt-end window rows (`span + 192` margin). |
+| `SGLANG_X_RDMA_ALLOW_OVERLAP=1` | Decode | `[G1]` | Enables overlap scheduling with `flashinfer_rdma` and re-clears admitted requests' deferred fold/ring cursors after forward-stream sync. |
