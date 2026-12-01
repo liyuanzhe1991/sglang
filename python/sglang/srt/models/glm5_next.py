@@ -1,4 +1,5 @@
 import logging
+import os
 import math
 from array import array
 from contextlib import nullcontext
@@ -1080,6 +1081,60 @@ class Glm5NextDecoderLayer(nn.Module):
         return (hidden_states, topk_indices)
 
 
+_X_DFLASH_PP_KEEP_ROWS = int(os.getenv("SGLANG_X_DFLASH_PP_KEEP_ROWS", "0") or 0)
+# "1": compute the kept rows from the host lengths (no device sync). Default off until the engine A/B.
+_X_DFLASH_KEEP_ROWS_HOST = os.getenv("SGLANG_X_DFLASH_KEEP_ROWS_HOST", "0") == "1"
+
+
+def _x_dflash_keep_rows(forward_batch) -> Optional[torch.Tensor]:
+    """Rows of an extend batch that a windowed DFLASH draft can still read.
+
+    With the prefill-side draft KV ring every request keeps only the last
+    window + block positions of each chunk, so pipeline stages need to relay
+    their captures for just those rows. Returns the row indices (the last
+    SGLANG_X_DFLASH_PP_KEEP_ROWS rows of every request in the batch), or None
+    to relay every row. Every stage derives the same indices from the batch.
+    """
+    if _X_DFLASH_PP_KEEP_ROWS <= 0 or not forward_batch.forward_mode.is_extend():
+        return None
+    lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    if lens_cpu is not None and _X_DFLASH_KEEP_ROWS_HOST:
+        # Same rows from the host copy of the lengths: no device sync (the device version below syncs twice, at the
+        # end of the stage forward, so the scheduler waited for the whole forward before preparing the next step).
+        total = int(forward_batch.input_ids.shape[0])
+        if sum(int(n) for n in lens_cpu) != total:
+            return None
+        ranges, end, keep_all = [], 0, True
+        for n in lens_cpu:
+            n = int(n)
+            end += n
+            lo = max(end - _X_DFLASH_PP_KEEP_ROWS, end - n)
+            keep_all &= lo == end - n
+            if end > lo:
+                ranges.append(torch.arange(lo, end, dtype=torch.int64))
+        if keep_all:
+            return None
+        rows = torch.cat(ranges) if ranges else torch.empty(0, dtype=torch.int64)
+        return rows.pin_memory().to(forward_batch.input_ids.device, non_blocking=True)
+    lens = getattr(forward_batch, "extend_seq_lens", None)
+    if lens is None:
+        return None
+    lens = torch.as_tensor(lens, device=forward_batch.input_ids.device).to(torch.int64)
+    total = int(forward_batch.input_ids.shape[0])
+    if int(lens.sum().item()) != total:
+        return None
+    ends = torch.cumsum(lens, dim=0)
+    starts = torch.clamp(ends - _X_DFLASH_PP_KEEP_ROWS, min=0)
+    starts = torch.maximum(starts, ends - lens)
+    rows = torch.arange(total, device=lens.device)
+    # row r belongs to the request whose end is the first one > r
+    owner = torch.searchsorted(ends, rows, right=True)
+    keep = rows >= starts[owner]
+    if bool(keep.all()):
+        return None
+    return rows[keep]
+
+
 class Glm5NextModel(nn.Module):
     fall_back_to_pt_during_load = False
 
@@ -1246,6 +1301,28 @@ class Glm5NextModel(nn.Module):
             elif self.first_k_dense_replace < normal_start_layer:
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
+        if (
+            self.dflash_capture
+            and not self.pp_group.is_first_rank
+            and "dspark_hidden_states" in pp_proxy_tensors.tensors
+        ):
+            # DFLASH on a pipeline-parallel PD prefill engine: the captures of
+            # earlier stages arrive concatenated, in layer order.
+            inherited = pp_proxy_tensors["dspark_hidden_states"]
+            keep_rows = (
+                _x_dflash_keep_rows(forward_batch)
+                if self.pp_group.is_last_rank
+                else None
+            )
+            if keep_rows is not None and inherited.shape[0] == keep_rows.numel():
+                # Earlier stages relayed only the rows a windowed draft can
+                # read; put them back at their positions for the draft worker.
+                full = inherited.new_zeros(
+                    (int(forward_batch.input_ids.shape[0]), inherited.shape[-1])
+                )
+                full.index_copy_(0, keep_rows, inherited)
+                inherited = full
+            aux_hidden_states.append(inherited)
         topk_indices = None
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
@@ -1289,7 +1366,21 @@ class Glm5NextModel(nn.Module):
             )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
+            if self.dflash_capture and len(aux_hidden_states) > 0:
+                # Same key as the DSPARK models, so the proxy relay and the
+                # graph runners' proxy buffers need no DFLASH-specific code.
+                keep_rows = _x_dflash_keep_rows(forward_batch)
+                parts = [
+                    part
+                    if keep_rows is None or part.shape[0] == keep_rows.numel()
+                    else part.index_select(0, keep_rows)
+                    for part in aux_hidden_states
+                ]
+                proxy_tensors.tensors["dspark_hidden_states"] = (
+                    parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+                )
+            return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
@@ -1617,18 +1708,25 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Under pipeline parallelism (PD prefill only) each stage captures the
+        # layers it owns and forwards them through the PP proxy; the last
+        # stage is the only one that hands them to the logits processor.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.dflash_capture = True
         # Capturing before layer k + 1 gives the completed output of layer k.
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        if not self.model.dflash_capture:
+            return 0
+        return self.config.hidden_size * sum(
+            layer < self.model.start_layer for layer in self.model.layers_to_capture
+        )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)

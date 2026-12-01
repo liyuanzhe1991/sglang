@@ -31,6 +31,15 @@ from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 
+def prefill_ring_to_paged_enabled() -> bool:
+    """Opt-in: a PD prefill engine keeps DFLASH draft KV in a per-request ring
+    (window + block rows) even though the decode engine keeps a paged draft
+    pool, and copies the window rows into the decode's pages on transfer."""
+    import os
+
+    return os.getenv("SGLANG_X_DFLASH_PREFILL_RING_TO_PAGED", "0") == "1"
+
+
 def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
@@ -40,6 +49,7 @@ def draft_kv_ring_unsupported_reason(
     disaggregation_decode_host_receive_threshold: float = 1.0,
     enable_unified_memory: bool = False,
     dcp_size: int = 1,
+    prefill_to_paged: bool = False,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
     once the launch flags allow a ring."""
@@ -52,6 +62,30 @@ def draft_kv_ring_unsupported_reason(
         return "decode host KV buffering receives only SWA state"
     if enable_unified_memory:
         return "--enable-unified-memory places the draft KV in the target's pool"
+    if prefill_to_paged:
+        # A PD prefill engine never runs draft attention: it only writes K/V
+        # rows, so the draft backend needs no window index path. The rows are
+        # copied into the decode engine's paged draft pool at transfer time.
+        if dcp_size > 1:
+            return "the prefill-ring-to-paged-decode transfer does not support DCP"
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        layer_types = get_dflash_layer_types(load_draft_hf_config())
+        if not layer_types or any(t != "sliding_attention" for t in layer_types):
+            return f"not every draft layer is sliding_attention ({layer_types})"
+        return None
+    import os
+
+    if draft_backend == "fa4" and os.getenv("SGLANG_X_DFLASH_FA4_RING", "0") == "1":
+        # Page-aligned ring read through the FlashAttention page table.
+        if dcp_size > 1:
+            return "the fa4 draft KV ring does not support DCP"
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        layer_types = get_dflash_layer_types(load_draft_hf_config())
+        if not layer_types or any(t != "sliding_attention" for t in layer_types):
+            return f"not every draft layer is sliding_attention ({layer_types})"
+        return None
     if draft_backend not in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
         return f"draft backend {draft_backend!r} has no window index path"
 
@@ -75,6 +109,30 @@ def draft_kv_ring_unsupported_reason(
     return None
 
 
+def fa4_page_ring_page_size() -> int:
+    """Page size of the page-aligned ring an fa4 (paged MHA) draft uses, or 0.
+
+    Opt-in with SGLANG_X_DFLASH_FA4_RING=1. The FlashAttention draft backend
+    reads K/V through a page table, so its ring is laid out in whole pages:
+    every request owns ``rows_per_req / page_size`` pages, logical page p of a
+    request lives in ring page ``p % pages_per_req``, and page 0 is the sink.
+    """
+    import os
+
+    if os.getenv("SGLANG_X_DFLASH_FA4_RING", "0") != "1":
+        return 0
+    if get_spec().speculative_draft_attention_backend != "fa4":
+        return 0
+    from sglang.srt.runtime_context import get_disagg, get_schedule
+
+    # PD prefill only writes draft K/V rows into its row ring (base 1) and
+    # transfers the window tail via DRAFT_RING; only decode / standalone
+    # engines lay out the fa4 ring in whole pages.
+    if get_disagg().disaggregation_mode == "prefill":
+        return 0
+    return int(get_schedule().page_size)
+
+
 def draft_kv_ring_rows_per_req(
     *, window_left: int, block_size: int, dcp_size: int
 ) -> int:
@@ -91,6 +149,18 @@ def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
         get_dflash_attention_sliding_window_size,
     )
 
+    page = fa4_page_ring_page_size()
+    if page:
+        # The page table starts at the page holding the window's first key, so
+        # up to page - 1 extra positions sit before the window: a window, that
+        # slack, one verify block, plus one row, rounded up to whole pages.
+        span = (
+            get_dflash_attention_sliding_window_size(draft_hf_config)
+            + 1
+            + int(get_spec().speculative_num_draft_tokens)
+            + page
+        )
+        return -(-span // page) * page
     return draft_kv_ring_rows_per_req(
         window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
         block_size=int(get_spec().speculative_num_draft_tokens),
@@ -110,6 +180,12 @@ def draft_kv_ring_pool_rows_from_config(
 ) -> int:
     """The target's budget charge and the draft's allocation both size the
     ring pool here."""
+    page = fa4_page_ring_page_size()
+    if page:
+        # Sink page, then whole pages per request.
+        return page + req_to_token_rows * draft_kv_ring_rows_per_req_from_config(
+            draft_hf_config
+        )
     return draft_kv_ring_pool_rows(
         req_to_token_rows=req_to_token_rows,
         rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
@@ -131,6 +207,9 @@ class DFlashDraftKVRing:
     ):
         self.rows_per_req = rows_per_req
         self.dcp_size = dcp_size
+        # First row of request 0: row 0 is the sink; a page-aligned ring (fa4)
+        # gives the sink a whole page.
+        self.base = fa4_page_ring_page_size() or 1
         self.window_left = window_left
         self.dcp_rank = dcp_rank
         self.pool = pool
@@ -152,7 +231,7 @@ class DFlashDraftKVRing:
         """Ring locs of ``positions``, ``req_pool_indices`` given per row."""
         positions = positions.to(torch.int64)
         local = (
-            1
+            self.base
             + req_pool_indices.to(torch.int64) * self.rows_per_req
             + torch.remainder(positions // self.dcp_size, self.rows_per_req)
         )
@@ -163,6 +242,8 @@ class DFlashDraftKVRing:
     ) -> torch.Tensor:
         """Ring locs of a draft block: ``block_size`` positions per request, in
         one launch (bitwise equal to ``locs`` on the repeated indices)."""
+        if self.base != 1:
+            return self.locs(req_pool_indices.repeat_interleave(block_size), positions)
         return dflash_ring_block_locs(
             req_pool_indices,
             positions,

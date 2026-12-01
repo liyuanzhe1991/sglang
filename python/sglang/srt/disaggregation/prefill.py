@@ -1920,6 +1920,27 @@ class SchedulerDisaggregationPrefillMixin:
             # ids instead.
             ledger_state_indices = [_rows_on_device(p) for p in state_indices]
             state_indices = [_rows_on_host(p) for p in state_indices]
+            _x_ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
+            if _x_ring is not None and getattr(
+                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
+                "x_draft_ring_to_paged",
+                None,
+            ):
+                # Extra trailing entry (not a state entry): [seq_len, ring rows of
+                # the last window_left + 1 prompt positions, in position order].
+                state_indices.append(
+                    np.concatenate(
+                        [
+                            np.array([seq_len], dtype=np.int32),
+                            np.asarray(
+                                _x_ring.transfer_rows(
+                                    int(req.kv.req_pool_idx), seq_len
+                                ),
+                                dtype=np.int32,
+                            ),
+                        ]
+                    )
+                )
 
         transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:

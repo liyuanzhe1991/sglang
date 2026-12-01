@@ -183,6 +183,13 @@ class FlashAttentionBackend(AttentionBackend):
     - For each forward batch, init_replay_cuda_graph will be called first and then replay the graph.
     """
 
+    # DFLASH draft KV ring (speculative/dflash_draft_ring.py), set by the draft
+    # worker; None for every other use of this backend.
+    _draft_kv_ring = None
+
+    def set_draft_kv_ring(self, ring) -> None:
+        self._draft_kv_ring = ring
+
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
 
@@ -1175,9 +1182,49 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         (1, 0),
                     )
-                metadata.page_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                ]
+                ring = self._draft_kv_ring
+                if ring is not None:
+                    # DFLASH draft KV ring (page-aligned): list only the pages
+                    # from the one holding the window's first key up to the
+                    # block. Token-level ring locs here; the strided conversion
+                    # below turns them into ring page ids.
+                    if ragged_layout is not None or self.page_size <= 1:
+                        raise NotImplementedError(
+                            "The fa4 DFLASH draft KV ring needs page_size > 1 and "
+                            "a rectangular verify layout."
+                        )
+                    block = self.speculative_num_draft_tokens
+                    seq_lens = forward_batch.seq_lens.to(torch.int64)
+                    start = torch.clamp(seq_lens - ring.window_left, min=0)
+                    start = (start // self.page_size) * self.page_size
+                    metadata.cache_seqlens_int32 = (seq_lens + block - start).to(
+                        torch.int32
+                    )
+                    metadata.max_seq_len_k = int(
+                        metadata.cache_seqlens_int32.max().item()
+                    )
+                    metadata.cu_seqlens_k = torch.nn.functional.pad(
+                        torch.cumsum(
+                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
+                        ),
+                        (1, 0),
+                    )
+                    width = (
+                        -(-metadata.max_seq_len_k // self.page_size) * self.page_size
+                    )
+                    key_pos = start[:, None] + torch.arange(
+                        width, dtype=torch.int64, device=device
+                    )
+                    metadata.page_table = ring.locs(
+                        forward_batch.req_pool_indices.to(torch.int64)[
+                            :, None
+                        ].expand_as(key_pos),
+                        key_pos,
+                    ).to(torch.int32)
+                else:
+                    metadata.page_table = self.req_to_token_pool.req_to_token[
+                        forward_batch.req_pool_indices, : metadata.max_seq_len_k
+                    ]
 
                 self._maybe_init_local_attn_metadata(metadata, device)
             else:
@@ -3302,6 +3349,42 @@ class FlashAttentionBackend(AttentionBackend):
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                ring = self._draft_kv_ring
+                if ring is not None:
+                    # DFLASH draft KV ring under a CUDA graph: same layout as
+                    # the eager branch of init_forward_metadata, but with a
+                    # fixed table width (every ring page of the request, in
+                    # logical order from the window's first page) so nothing
+                    # syncs with the host. Pages past cache_seqlens are unread.
+                    if ragged_verify_layout is not None or self.page_size <= 1:
+                        raise NotImplementedError(
+                            "The fa4 DFLASH draft KV ring needs page_size > 1 and "
+                            "a rectangular verify layout."
+                        )
+                    block = self.speculative_num_draft_tokens
+                    sl = seq_lens.to(torch.int64)
+                    start = torch.clamp(sl - ring.window_left, min=0)
+                    start = (start // self.page_size) * self.page_size
+                    metadata.cache_seqlens_int32.copy_(sl + block - start)
+                    metadata.cu_seqlens_k[1:].copy_(
+                        torch.cumsum(
+                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
+                        )
+                    )
+                    npages = ring.rows_per_req // self.page_size
+                    key_pos = start[:, None] + self.page_size * torch.arange(
+                        npages, dtype=torch.int64, device=sl.device
+                    )
+                    ring_pages = (
+                        ring.locs(
+                            req_pool_indices.to(torch.int64)[:, None].expand_as(
+                                key_pos
+                            ),
+                            key_pos,
+                        )
+                        // self.page_size
+                    )
+                    metadata.page_table[:, :npages].copy_(ring_pages)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

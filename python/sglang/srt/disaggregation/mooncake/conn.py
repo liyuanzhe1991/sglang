@@ -444,6 +444,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
         add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
+        x_ring = getattr(self.kv_args, "x_draft_ring_to_paged", None)
+        if x_ring:
+            add(x_ring[0], x_ring[1])
         for ptrs, lens in zip(
             self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
         ):
@@ -2228,6 +2231,64 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         return local_indices, np.asarray(dst_indices, dtype=np.int32)[positions]
 
+    def _x_send_draft_ring_to_paged(
+        self, req, payload, ring_infos, executor, info
+    ) -> int:
+        """Prefill DFLASH draft ring -> paged decode draft pool.
+
+        ``payload`` is [seq_len, ring rows of prompt positions
+        [seq_len - n, seq_len)]. Each row is copied to the decode's draft-pool
+        slot of the same position; the decode's draft pool shares the slot ids
+        of its target KV pages (req.dst_kv_indices, page ids relative to the
+        decode's own prefix). Positions before the window are never read by the
+        sliding-window draft and are left untouched.
+        """
+        ptrs, _lens, item_lens = ring_infos
+        n = len(ptrs)
+        page = int(self.kv_args.page_size)
+        dst_lens = list(info.dst_kv_item_lens[-n:]) if info.dst_kv_item_lens else []
+        if len(info.dst_kv_ptrs) <= n or (
+            dst_lens and dst_lens != [int(x) * page for x in item_lens]
+        ):
+            raise RuntimeError(
+                "SGLANG_X_DFLASH_PREFILL_RING_TO_PAGED: the decode server does not "
+                "advertise a paged DFLASH draft pool matching this prefill's draft "
+                f"(prefill row bytes {list(item_lens)}, page_size {page}, decode "
+                f"tail item_lens {dst_lens}, {len(info.dst_kv_ptrs)} KV entries). "
+                "Both servers need the same draft model and attention TP size."
+            )
+        dst_ptrs = list(info.dst_kv_ptrs[-n:])
+        payload = np.asarray(payload, dtype=np.int64)
+        seq_len, rows = int(payload[0]), payload[1:]
+        positions = np.arange(seq_len - len(rows), seq_len, dtype=np.int64)
+        prefix = int(req.decode_prefix_len or 0)
+        page_rel = positions // page - prefix // page
+        keep = (
+            (rows != 0) & (positions >= prefix) & (page_rel < len(req.dst_kv_indices))
+        )
+        if not keep.any():
+            return 0
+        rows, positions, page_rel = rows[keep], positions[keep], page_rel[keep]
+        dst_slots = (
+            np.asarray(req.dst_kv_indices, dtype=np.int64)[page_rel] * page
+            + positions % page
+        )
+        return self._send_kvcache_generic(
+            mooncake_session_id=req.mooncake_session_id,
+            src_data_ptrs=list(ptrs),
+            dst_data_ptrs=dst_ptrs,
+            item_lens=list(item_lens),
+            prefill_data_indices=rows.astype(np.int32),
+            dst_data_indices=dst_slots.astype(np.int32),
+            executor=executor,
+            state_type=StateType.DRAFT_RING,
+            force_flat=True,
+            src_layer_ids=[],
+            dst_layer_ids=[],
+            dst_item_lens=None,
+            bootstrap_room=req.room,
+        )
+
     def maybe_send_extra(
         self,
         req: TransferInfo,
@@ -2237,6 +2298,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
+        x_ring = getattr(self.kv_args, "x_draft_ring_to_paged", None)
+        if (
+            x_ring
+            and prefill_state_indices is not None
+            and len(prefill_state_indices) > len(state_types)
+        ):
+            x_payload = prefill_state_indices[len(state_types)]
+            prefill_state_indices = list(prefill_state_indices[: len(state_types)])
+            if x_payload is not None and target_rank_registration_info is not None:
+                rc = (
+                    self._x_send_draft_ring_to_paged(
+                        req, x_payload, x_ring, executor, target_rank_registration_info
+                    )
+                    or rc
+                )
         prefill_state_indices = align_window_tails(
             self.kv_args, prefill_state_indices, req.dst_state_indices
         )

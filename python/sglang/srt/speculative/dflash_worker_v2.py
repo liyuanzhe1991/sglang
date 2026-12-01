@@ -42,6 +42,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
@@ -399,12 +400,79 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+class DFlashPPRelayWorker(BaseSpecWorker):
+    """DFLASH on a pipeline stage of a PD prefill engine that is not the last one.
+
+    The draft model and its KV live on the last stage only. Earlier stages run
+    the target layers they own with aux-hidden capture on; the model forwards
+    the captures to the next stage through the PP proxy
+    (``dspark_hidden_states``), so this worker holds no draft state at all.
+    """
+
+    def __init__(
+        self,
+        server_args: ServerArgs,
+        gpu_id: int,
+        nccl_port: int,
+        target_worker: TpModelWorker,
+    ):
+        super().__init__()
+        self.server_args = server_args
+        self.gpu_id = gpu_id
+        self.nccl_port = nccl_port
+        self._target_worker = target_worker
+        self._draft_worker = None
+        self.model_runner = target_worker.model_runner
+        self.device = target_worker.device
+        self.draft_kv_ring = None
+        self._need_mamba_verify_commit = False
+        self._hicache_draft_plan = None
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH pipeline stage %s holds no draft model: it captures its "
+                "target layers for the last stage.",
+                get_parallel().pp_group.rank_in_group,
+            )
+
+    def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
+        return []
+
+    def forward_batch_generation(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
+        batch_output = self.target_worker.forward_batch_generation(
+            batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        batch_output.new_seq_lens = batch.seq_lens
+        if on_publish is not None:
+            on_publish(batch_output.new_seq_lens)
+        return batch_output
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
     Drives both overlap and non-overlap scheduling, same as EAGLE: the
     scheduler runs it synchronously when overlap is disabled.
     """
+
+    def __new__(cls, *args, **kwargs):
+        # Pipeline parallelism (PD prefill only): just the last stage builds
+        # the draft; the others relay their captures.
+        pp_group = get_parallel().pp_group
+        if (
+            cls is DFlashWorkerV2
+            and pp_group.world_size > 1
+            and not pp_group.is_last_rank
+        ):
+            return DFlashPPRelayWorker(*args, **kwargs)
+        return super().__new__(cls)
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)]
@@ -458,6 +526,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
+        # Under pipeline parallelism only this (last) stage builds a draft, so
+        # its load and seed sync stay inside the stage instead of the world.
+        pp_stage_kwargs = (
+            dict(
+                random_seed=target_worker.random_seed,
+                load_group=get_pp_stage_load_group(),
+            )
+            if get_parallel().pp_size > 1
+            else {}
+        )
         with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
             bundle = build_draft_tp_worker(
                 server_args=server_args,
@@ -465,6 +543,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 nccl_port=nccl_port,
                 target_model_config=target_worker.model_runner.model_config,
                 algo_label="DFLASH",
+                **pp_stage_kwargs,
             )
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
@@ -475,6 +554,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        self._x_maybe_fp8_draft_weights()
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -576,8 +656,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             if hasattr(target_model, "get_dflash_noise_embedding_scale")
             else 1.0
         )
-        self._maybe_merge_trained_mask_embedding()
-        self._cache_full_embed_weight()
+        # On a pipeline-parallel PD prefill engine the draft lives on the last
+        # stage, which has no input embedding and never proposes tokens.
+        self._pp_prefill_stage = get_parallel().pp_group.world_size > 1
+        if not self._pp_prefill_stage:
+            self._maybe_merge_trained_mask_embedding()
+            self._cache_full_embed_weight()
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -766,7 +850,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
-        if self.draft_kv_ring is not None:
+        backend_uses_draft_ring = (
+            self.draft_kv_ring is not None
+            and hasattr(self.draft_model_runner.attn_backend, "set_draft_kv_ring")
+            and (
+                get_spec().speculative_draft_attention_backend != "fa4"
+                or self.draft_kv_ring.base > 1
+            )
+        )
+        if backend_uses_draft_ring:
+            # A prefill-only row ring (base == 1 on fa4) never runs draft
+            # attention; only MLA rings or the decode fa4 page ring bind here.
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
@@ -784,6 +878,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             capture_decode_cuda_graph = (
                 get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             )
+            if self._pp_prefill_stage or (
+                self.draft_kv_ring is not None and not backend_uses_draft_ring
+            ):
+                # Prefill only materializes draft KV; there is no draft decode.
+                capture_decode_cuda_graph = False
             if (
                 capture_decode_cuda_graph
                 and current_platform.is_out_of_tree()
@@ -795,9 +894,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "device graph capture.",
                     type(current_platform).__name__,
                 )
-            if target_dp_enabled and capture_decode_cuda_graph:
+            import os as _os
+
+            if (
+                target_dp_enabled
+                and capture_decode_cuda_graph
+                and not (
+                    is_cuda()
+                    and _os.getenv("SGLANG_X_DFLASH_DP_DRAFT_GRAPH", "0") == "1"
+                )
+            ):
                 # Keep the eager-draft policy for idle/unequal DP batches.
                 # The narrowed draft scope hides the target's DP flag.
+                # SGLANG_X_DFLASH_DP_DRAFT_GRAPH=1 (backport of upstream
+                # #47770): each DP rank keys its draft graphs by local batch.
                 capture_decode_cuda_graph = False
                 if self._target_tp_rank == 0:
                     logger.warning(
@@ -989,6 +1099,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
+            self._x_maybe_fp8_cand_head(lm_head)
             if self._target_tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "
@@ -2533,6 +2644,119 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _x_maybe_fp8_cand_head(self, lm_head) -> None:
+        # SGLANG_X_DFLASH_HEAD_FP8=1: a block-FP8 copy of the target output head, used only
+        # when the draft scores its candidates (the GEMM before the candidate top-k). That
+        # GEMM reads the whole BF16 head once per step and is bound by memory bandwidth.
+        # The draft only proposes tokens, so the output is unchanged; the verify keeps the
+        # BF16 head. Costs half the head's size in extra GPU memory.
+        import os
+
+        if os.getenv("SGLANG_X_DFLASH_HEAD_FP8", "0") != "1":
+            return
+        if getattr(lm_head, "x_cand_fp8", None) is not None:
+            return
+        w = getattr(lm_head, "weight", None)
+        if not (
+            isinstance(w, torch.Tensor) and w.ndim == 2 and w.dtype == torch.bfloat16
+        ):
+            return
+        num_org = (
+            int(lm_head.org_vocab_size)
+            if lm_head.tp_size == 1
+            else int(lm_head.shard_indices.num_org_elements)
+        )
+        if num_org % 128 or w.shape[1] % 128:
+            if self._target_tp_rank == 0:
+                logger.warning(
+                    "DFLASH candidate head FP8: shape %s (org %d) is not a multiple of 128, keeping BF16.",
+                    tuple(w.shape),
+                    num_org,
+                )
+            return
+        from sglang.srt.layers.quantization.unquant import _quantize_prefill_fp8_weight
+
+        lm_head.x_cand_fp8 = _quantize_prefill_fp8_weight(w.data[:num_org].contiguous())
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH candidate head FP8 copy: %d x %d, %.2f GB extra.",
+                num_org,
+                w.shape[1],
+                num_org * w.shape[1] / (1 << 30),
+            )
+
+    def _x_maybe_fp8_draft_weights(self) -> None:
+        # SGLANG_X_DFLASH_DRAFT_FP8=1 (with SGLANG_X_FP8_PROJ_MIN_ROWS=1): block-FP8
+        # copies of the draft model's BF16 linear weights. The draft only proposes
+        # tokens, so this cannot change the output, only the accept length.
+        import os
+
+        if os.getenv("SGLANG_X_DFLASH_DRAFT_FP8", "0") != "1":
+            return
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedLinearMethod,
+            _quantize_prefill_fp8_weight,
+        )
+
+        n = 0
+        nbytes = 0
+        for module in self.draft_model.modules():
+            w = getattr(module, "weight", None)
+            if (
+                isinstance(
+                    getattr(module, "quant_method", None), UnquantizedLinearMethod
+                )
+                and isinstance(w, torch.Tensor)
+                and w.ndim == 2
+                and w.dtype == torch.bfloat16
+                and w.shape[0] % 128 == 0
+                and w.shape[1] % 128 == 0
+                and getattr(module, "bias", None) is None
+            ):
+                module.prefill_fp8_weight = _quantize_prefill_fp8_weight(w.data)
+                n += 1
+                nbytes += w.numel()
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft FP8 copies: %d linear weights, %.2f GB extra.",
+                n,
+                nbytes / (1 << 30),
+            )
+
+    def _xt(self, name: str) -> None:
+        # SGLANG_X_DFLASH_STAGE_TIMING=1: per-stage wall time with a device sync
+        # at every boundary (diagnostic; the syncs themselves slow the step).
+        st = getattr(self, "_xt_state", None)
+        if st is None:
+            import os, time
+
+            st = self._xt_state = {
+                "on": os.getenv("SGLANG_X_DFLASH_STAGE_TIMING", "0") == "1",
+                "sync": os.getenv("SGLANG_X_DFLASH_STAGE_TIMING_SYNC", "1") == "1",
+                "t": None,
+                "acc": {},
+                "n": 0,
+                "clock": time.perf_counter,
+            }
+        if not st["on"]:
+            return
+        if st["sync"]:
+            torch.cuda.synchronize()
+        now = st["clock"]()
+        if st["t"] is not None:
+            st["acc"][name] = st["acc"].get(name, 0.0) + (now - st["t"])
+        st["t"] = now
+        if name == "append":
+            st["n"] += 1
+            if st["n"] % 200 == 0:
+                logger.info(
+                    "XT stage ms (avg of 200 steps, sync=%s): %s total %.2f",
+                    st["sync"],
+                    " ".join("%s %.2f" % (k, v * 5.0) for k, v in st["acc"].items()),
+                    sum(st["acc"].values()) * 5.0,
+                )
+                st["acc"] = {}
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2706,6 +2930,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         bs = len(batch.seq_lens)
         device = self.device
+        self._xt("outside")
 
         # --- 1) Draft a fixed block with the draft model.
         target_model = self.target_worker.model_runner.model
@@ -2914,7 +3139,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            self._xt("prep")
             draft_out = self.draft_model_runner.forward(forward_batch)
+            self._xt("draft")
         draft_logits_output = draft_out.logits_output
 
         if (
@@ -3078,6 +3305,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
+        self._xt("select")
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch,
             self.target_worker,
@@ -3104,6 +3332,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
+        self._xt("vprep")
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -3112,6 +3341,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 None if _is_npu or get_parallel().attn_dp_enabled else True
             ),
         )
+        self._xt("verify")
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
@@ -3195,6 +3425,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 chain_stride=block_size,
             )
 
+        self._xt("accept")
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
             if new_seq_lens is None:
@@ -3208,6 +3439,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        self._xt("commit")
         if on_publish is not None:
             on_publish(new_seq_lens)
 
@@ -3246,6 +3478,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
         )
+        self._xt("append")
 
         return GenerationBatchResult(
             logits_output=logits_output,
