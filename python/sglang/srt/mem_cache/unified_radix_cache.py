@@ -528,6 +528,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # ongoing_backup: the ack drain settles every write at a rank-agreed
         # written prefix of this span (buffer mode reads it from its entry).
         self._backup_requested_tokens: dict[int, int] = {}
+        # SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS (0 = off): nodes whose state waits
+        # for its storage write, as (due clock, node id) in clock order. The
+        # clock counts the tokens of the nodes handed to write_backup_storage.
+        self._x_state_delay_tokens = envs.SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS.get()
+        self._x_state_clock = 0
+        self._x_state_due: deque[tuple[int, NodeId]] = deque()
+        self._x_state_seen = 0
+        self._x_state_written = 0
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -2553,16 +2561,80 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if spec is None:
             return
+        delay = self._x_state_delay_tokens
+        if delay <= 0:
+            self._write_storage_spec(node_id, spec, spec.comp_xfers)
+            return
+        # SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS: this node's KV pages go to the
+        # storage tier now; its state goes `delay` tokens of later writes on,
+        # and only if the node still holds one then (`_write_delayed_state`).
+        # Every rank is handed the same nodes in the same order, so the clock,
+        # the queue and the storage operations issued here agree across ranks.
+        self._x_state_clock += len(spec.hash_value) * self.page_size
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        held_back = False
+        for ct, xfers in spec.comp_xfers.items():
+            kept = [x for x in xfers if x.name != PoolName.MAMBA]
+            held_back = held_back or len(kept) != len(xfers)
+            if kept:
+                comp_xfers[ct] = kept
+        if held_back:
+            self._x_state_due.append((self._x_state_clock + delay, node_id))
+        self._write_storage_spec(node_id, spec, comp_xfers)
+        while self._x_state_due and self._x_state_due[0][0] <= self._x_state_clock:
+            self._write_delayed_state(self._x_state_due.popleft()[1])
 
+    @rank_consensus(same_results=True)
+    def _write_delayed_state(self, node_id: NodeId) -> bool:
+        """The held-back state of `node_id`: the storage write the node would
+        have had without the switch, issued only if the node is still in the
+        host tier and still holds a state (not freed by the per-path cap).
+        Returns whether it was issued: every rank must decide the same, the
+        storage acknowledgements are paired by position across the ranks."""
+        self._x_state_seen += 1
+        try:
+            spec = self.tree_core.build_storage_backup_spec(
+                node_id, self.hicache_storage_pass_prefix_keys
+            )
+        except KeyError:
+            # The node has left the tree since its first write.
+            spec = None
+        wrote = spec is not None and any(
+            x.name == PoolName.MAMBA
+            for xfers in spec.comp_xfers.values()
+            for x in xfers
+        )
+        if wrote:
+            self._x_state_written += 1
+            self._write_storage_spec(node_id, spec, spec.comp_xfers)
+        if self._x_state_seen <= 8 or self._x_state_seen % 256 == 0:
+            # The same line on every rank of an engine: they must not differ.
+            logger.info(
+                "HiCache delayed state writes: %d of %d held-back states written "
+                "(clock %d tokens, %d waiting)",
+                self._x_state_written,
+                self._x_state_seen,
+                self._x_state_clock,
+                len(self._x_state_due),
+            )
+        return wrote
+
+    def _write_storage_spec(
+        self,
+        node_id: NodeId,
+        spec,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> None:
+        """Issue one storage write of a node: its KV pages plus `comp_xfers`."""
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
             keys=spec.hash_value,
         )
         sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, spec.comp_xfers
+            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
         )
-        aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
         operation_id = self.cache_controller.write_storage(

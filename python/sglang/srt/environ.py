@@ -1923,6 +1923,34 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    # Opt-in, 0 = off (a value below one checkpoint grid is ignored). Acts only
+    # with SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1. N > 0: below checkpoint
+    # level 3 a PD prefill request that started with no reused state
+    # (cached_tokens == 0, never retracted) also publishes the state at the
+    # first chunk end that lies N to N + chunked_prefill_size tokens before its
+    # prompt end: at most one extra state per such request. A later prompt that
+    # is shorter, or diverges inside that tail, resumes there instead of at
+    # token 0. The KV before that point is backed up and sent to decode at that
+    # chunk instead of the last one. The extra state holds one more host slot
+    # until the per-path cap frees it one or two requests later; it outlives
+    # its own request only through the request's state lock (not with
+    # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK).
+    SGLANG_X_MAMBA_TAIL_CHECKPOINT = EnvInt(0)
+    # Opt-in, 0 = off (today's behaviour: a published state is written to the
+    # storage tier together with its node's KV pages). N > 0, meant for
+    # SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 with --hicache-write-policy
+    # write_through: a node's KV pages are still written at its host-backup
+    # acknowledgement; its state is written only after this engine has handed
+    # N further prompt tokens to the storage tier, and only if the node still
+    # holds a host state then (the per-path cap has not freed it: the stream
+    # paused or ended, or the node is a fork point; the cap frees a turn's
+    # state two inserts later). A state superseded before that is never
+    # written. The second write is the operation the node would have had
+    # without the switch (its KV pages are found present and skipped). A node
+    # that left the host tier meanwhile is skipped. Another engine cannot read
+    # a state from the storage tier before it is written, so readers must look
+    # once only (--hicache-storage-prefetch-retry-poll-interval 0).
+    SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS = EnvInt(0)
 
     # ===================================================================
     # CUDA graphs and execution buffers

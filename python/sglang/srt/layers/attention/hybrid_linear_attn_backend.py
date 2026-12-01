@@ -1679,6 +1679,13 @@ class HybridLinearAttnBackend(AttentionBackend):
             if mamba_pool.replayssm_request_ring:
                 assert state_slots.ring is not None, "request-scoped ring without rows"
                 ring_indices = state_slots.ring[:request_number]
+            # Deferred KDA fold (SGLANG_X_KDA_DEFERRED_FOLD=1): the table exists
+            # only after a verify created it; without it this is the old call.
+            from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+                kda_deferred_fold_meta_if_any,
+            )
+
+            fold_meta = kda_deferred_fold_meta_if_any()
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
@@ -1689,6 +1696,12 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                fold_meta=fold_meta,
+                verify_block=(
+                    int(get_spec().speculative_num_draft_tokens)
+                    if fold_meta is not None
+                    else 0
+                ),
             )
             return
 

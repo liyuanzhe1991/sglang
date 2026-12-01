@@ -1336,6 +1336,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 ring_indices = fm.replayssm_ring_indices
                 assert ring_indices is not None, "request-scoped ring without rows"
                 ring_kwargs["ring_indices"] = ring_indices
+            elif (
+                self.state_pool is not None
+                and forward_batch.ragged_verify_layout is None
+            ):
+                from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+                    kda_deferred_fold_meta,
+                )
+
+                fold_meta = kda_deferred_fold_meta(
+                    self.state_pool, replayssm_rawv.shape[0], replayssm_rawv.device
+                )
+                if fold_meta is not None:
+                    ring_kwargs["fold_meta"] = fold_meta
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
         intermediate_state_indices = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,

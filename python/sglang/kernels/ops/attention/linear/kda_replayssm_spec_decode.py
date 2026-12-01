@@ -355,6 +355,8 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    fold_meta: torch.Tensor | None = None,
+    verify_block: int = 0,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
@@ -370,21 +372,47 @@ def commit_kda_replayssm_after_verify(
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-        ring_indices=ring_indices,
-    )
+    if fold_meta is not None:
+        # Deferred fold: the next verify replays the accepted steps; only the
+        # per-slot (ring start, pending) advances here, mirroring the kernel.
+        if mamba_track_indices is not None:
+            raise NotImplementedError(
+                "deferred KDA fold does not write prefix-cache track slots"
+            )
+        from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+            kda_deferred_fold_flush_above,
+        )
+
+        flush_above = kda_deferred_fold_flush_above(L, verify_block)
+        idx = (state_batch_indices if ring_indices is None else ring_indices).to(
+            torch.int64
+        )
+        dummy = fold_meta.shape[0] - 1
+        safe = torch.where(idx >= 0, idx, torch.full_like(idx, dummy))
+        cur = fold_meta[safe]
+        start, pend = cur[:, 0], cur[:, 1]
+        flushed = pend > flush_above
+        new_start = torch.where(flushed, torch.remainder(start + pend, L), start)
+        new_pend = torch.where(flushed, torch.zeros_like(pend), pend) + accept_lens.to(
+            torch.int32
+        ).clamp(min=0)
+        fold_meta[safe] = torch.stack([new_start, new_pend], dim=1)
+    else:
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).

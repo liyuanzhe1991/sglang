@@ -20,6 +20,11 @@ _is_gfx95 = is_gfx95_supported()
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+import os as _x_os
+
+_X_KDA_VERIFY_BV = int(_x_os.getenv("SGLANG_X_KDA_VERIFY_BV", "0") or 0)
+if _X_KDA_VERIFY_BV not in (0, 8, 16):
+    _X_KDA_VERIFY_BV = 0
 
 
 def _select_recurrent_launch_config(
@@ -78,6 +83,12 @@ def _select_recurrent_launch_config(
     ):
         # GLM TP8 DFlash verification: 256 CTAs instead of 32.
         return 4, 1
+    if _X_KDA_VERIFY_BV and is_kda and target_verify and not _is_hip:
+        # SGLANG_X_KDA_VERIFY_BV=<8|16> (default off): SM120 A/B. One warp with
+        # BV 8 or 16 is bit-identical to the default BV=32 launch at kernel
+        # level (megamoe_migrate, RTX 6000D, every (N, T, pending) case);
+        # BV=8 is 7-17 % faster per call at 16 requests x 6-8 rows.
+        return _X_KDA_VERIFY_BV, 1
     if _is_sm107 and is_kda and target_verify:
         # KDA spec verify on SM107: the default BV=32 single-warp launch gives
         # heads x 4 CTAs (48 at Kimi-K3 TP8) on a 212-SM part. Each V column
@@ -85,6 +96,40 @@ def _select_recurrent_launch_config(
         # over 8x the CTAs with identical output (6.99 vs 13.66 us isolated).
         return 4, 1
     return min(triton.next_power_of_2(v), 32), 1
+
+
+def kda_deferred_fold_meta(pool, num_slots: int, device) -> Optional[torch.Tensor]:
+    """The state pool's (ring start, pending) table, created on first use when
+    SGLANG_X_KDA_DEFERRED_FOLD=1; None otherwise. One extra row takes padding."""
+    import os
+
+    if os.getenv("SGLANG_X_KDA_DEFERRED_FOLD", "0") != "1":
+        return None
+    global _KDA_FOLD_META
+    if _KDA_FOLD_META is None:
+        _KDA_FOLD_META = torch.zeros(
+            (num_slots + 1, 2), dtype=torch.int32, device=device
+        )
+    assert _KDA_FOLD_META.shape[0] == num_slots + 1
+    return _KDA_FOLD_META
+
+
+# One table per process: only the target model has KDA state.
+_KDA_FOLD_META: Optional[torch.Tensor] = None
+
+
+def kda_deferred_fold_meta_if_any() -> Optional[torch.Tensor]:
+    return _KDA_FOLD_META
+
+
+def kda_deferred_fold_flush_above(ring_len: int, block: int) -> int:
+    """A verify stores the replayed state back when more than this many accepted
+    steps are pending. Keeps pending + block <= ring_len, so the block a verify
+    appends never lands on a pending step another program still reads."""
+    assert ring_len >= 2 * block, (
+        f"deferred KDA fold needs ring length >= 2 x verify block ({ring_len}, {block})"
+    )
+    return ring_len - 2 * block
 
 
 @functools.lru_cache(maxsize=8)
@@ -238,6 +283,14 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     USE_GDC: tl.constexpr = False,
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
+    # Deferred KDA fold (SGLANG_X_KDA_DEFERRED_FOLD): fold_meta is int32
+    # [num_slots + 1, 2] = (ring start, pending accepted steps). The kernel
+    # replays the pending steps into the state it just loaded, stores the state
+    # back only when pending exceeds FOLD_FLUSH_ABOVE, and appends this block's
+    # raw inputs after the pending ones (circular).
+    fold_meta=None,
+    DEFERRED_FOLD: tl.constexpr = False,
+    FOLD_FLUSH_ABOVE: tl.constexpr = 0,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -320,6 +373,52 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 + o_k[:, None]
             )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+
+    ring_base = 0
+    if DEFERRED_FOLD:
+        if SEPARATE_RING_INDEX:
+            f_slot = tl.load(ring_indices + i_n).to(tl.int64)
+        else:
+            f_slot = tl.load(h0_indices + i_n).to(tl.int64)
+        if f_slot >= 0:
+            f_start = tl.load(fold_meta + f_slot * 2).to(tl.int32)
+            f_pend = tl.load(fold_meta + f_slot * 2 + 1).to(tl.int32)
+            f_k = replayssm_rawk + f_slot * stride_rawk_slot + i_h * MAX_CACHE_LEN * K
+            f_v = replayssm_rawv + f_slot * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V
+            f_g = replayssm_g + f_slot * stride_g_slot + i_hv * MAX_CACHE_LEN * K
+            f_b = replayssm_beta + f_slot * stride_beta_slot + i_hv * MAX_CACHE_LEN
+            for f_t in range(0, f_pend):
+                f_pos = (f_start + f_t) % MAX_CACHE_LEN
+                r_k = tl.load(f_k + f_pos * K + o_k, mask=mask_k, other=0.0).to(
+                    tl.float32
+                )
+                r_v = tl.load(f_v + f_pos * V + o_v, mask=mask_v, other=0.0).to(
+                    tl.float32
+                )
+                r_g = tl.load(f_g + f_pos * K + o_k, mask=mask_k, other=0.0).to(
+                    tl.float32
+                )
+                r_b = tl.load(f_b + f_pos).to(tl.float32)
+                # Same op order as kda_replayssm_exact_fold_kernel.
+                if USE_QK_L2NORM_IN_KERNEL:
+                    r_k = r_k / (tl.sqrt(tl.sum(r_k * r_k) + 1e-6))
+                b_h *= tl.exp(r_g[:, None])
+                r_v -= tl.sum(b_h * r_k[:, None], 0)
+                r_v *= r_b
+                b_h += r_k[:, None] * r_v[None, :]
+            if f_pend > FOLD_FLUSH_ABOVE:
+                idx_f = tl.load(h0_indices + i_n).to(tl.int64)
+                if idx_f >= 0:
+                    tl.store(
+                        h0_source
+                        + idx_f * stride_h0_source
+                        + i_hv * K * V
+                        + o_v[None, :] * K
+                        + o_k[:, None],
+                        b_h.to(h0_source.dtype.element_ty),
+                        mask=mask_h,
+                    )
+            ring_base = f_start + f_pend
 
     # Preload tree attention data if needed
     if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
@@ -422,12 +521,16 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
             else:
                 ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
+            if DEFERRED_FOLD:
+                ring_pos = (ring_base + step_idx) % MAX_CACHE_LEN
+            else:
+                ring_pos = step_idx
             if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
                 tl.store(
                     replayssm_rawv
                     + ring_slot * stride_rawv_slot
                     + i_hv * MAX_CACHE_LEN * V
-                    + step_idx * V
+                    + ring_pos * V
                     + o_v,
                     b_v.to(replayssm_rawv.dtype.element_ty),
                     mask=mask_v,
@@ -437,7 +540,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                         replayssm_rawk
                         + ring_slot * stride_rawk_slot
                         + i_h * MAX_CACHE_LEN * K
-                        + step_idx * K
+                        + ring_pos * K
                         + o_k,
                         b_k.to(replayssm_rawk.dtype.element_ty),
                         mask=mask_k,
@@ -453,7 +556,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                             replayssm_g
                             + ring_slot * stride_g_slot
                             + i_hv * MAX_CACHE_LEN * K
-                            + step_idx * K
+                            + ring_pos * K
                             + o_k,
                             b_g,
                             mask=mask_k,
@@ -471,7 +574,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                             replayssm_beta
                             + ring_slot * stride_beta_slot
                             + i_hv * MAX_CACHE_LEN
-                            + step_idx,
+                            + ring_pos,
                             b_beta,
                         )
 
@@ -619,6 +722,8 @@ def fused_sigmoid_gating_delta_rule_update(
     # decays and updates through FMA, and a BF16 state pool is rounded after
     # every token.
     match_cutedsl_decode: bool = False,
+    # Deferred KDA fold metadata (see the kernel); None keeps fold-every-commit.
+    fold_meta: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -731,6 +836,20 @@ def fused_sigmoid_gating_delta_rule_update(
         max_cache_len = 0
         stride_rawv_slot = stride_rawk_slot = stride_g_slot = stride_beta_slot = 0
 
+    fold_flush_above = 0
+    if fold_meta is not None:
+        assert cache_ring and is_kda and disable_state_update, (
+            "deferred KDA fold needs the ring-writing KDA verify"
+        )
+        assert (
+            fold_meta.dtype == torch.int32
+            and fold_meta.dim() == 2
+            and fold_meta.shape[1] == 2
+            and fold_meta.is_contiguous()
+        )
+        assert cache_steps is not None and cache_steps > 0
+        fold_flush_above = kda_deferred_fold_flush_above(max_cache_len, cache_steps)
+
     # PDL (sm90+): chain this kernel behind its producer conv1d_update, which
     # already launches dependents. Bit-exact (scheduling only) — benefits both
     # KDA and GDN recurrent paths.
@@ -810,6 +929,9 @@ def fused_sigmoid_gating_delta_rule_update(
         SPLIT_N_HV_GRID=split_n_hv_grid,
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
+        fold_meta=fold_meta,
+        DEFERRED_FOLD=fold_meta is not None,
+        FOLD_FLUSH_ABOVE=fold_flush_above,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

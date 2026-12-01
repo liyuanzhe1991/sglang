@@ -169,6 +169,14 @@ class StateStorage:
                 self.pool.replayssm_write_pos.index_fill_(
                     0, self.slots.translate(mids).to(torch.int64), 0
                 )
+            # Deferred KDA fold: a new request starts with nothing pending.
+            from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+                kda_deferred_fold_meta_if_any,
+            )
+
+            fold_meta = kda_deferred_fold_meta_if_any()
+            if needing and fold_meta is not None:
+                fold_meta.index_fill_(0, self.slots.translate(mids).to(torch.int64), 0)
             # A PD decode slot runs no extend before its first verify.
             if needing and self.own_state is not None:
                 self.own_state.reset_state_slots(
