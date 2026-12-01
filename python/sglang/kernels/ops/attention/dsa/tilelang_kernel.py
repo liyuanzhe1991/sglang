@@ -1,4 +1,5 @@
 import functools
+import os
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -59,6 +60,13 @@ INT32 = "int32"
 UINT8 = "uint8"
 
 
+# SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS=1: let _pick_inner_iter try every divisor
+# of ni instead of only ni / 2^k (identical result whenever ni is a power of two).
+_PICK_INNER_ITER_ALL_DIVISORS = (
+    os.environ.get("SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS", "0") == "1"
+)
+
+
 @lru_cache(maxsize=8)
 def _pick_inner_iter(seq: int, ni: int, cu: int, block_per_cu: int) -> int:
     """
@@ -68,6 +76,16 @@ def _pick_inner_iter(seq: int, ni: int, cu: int, block_per_cu: int) -> int:
     """
 
     max_it = int(seq * ni / (cu * block_per_cu))
+    if _PICK_INNER_ITER_ALL_DIVISORS:
+        # Halving from ni only reaches the divisors ni / 2^k. With ni = 66 (top-k
+        # padded to 2,112 at block 32) that is 66, 33 and then nothing until 2, so
+        # any batch below the 33 threshold fell to 33 partial groups and paid a
+        # full combine launch per layer. Trying every divisor keeps the same
+        # work-per-CU bound and gives e.g. 22 (3 groups) or 11 (6 groups).
+        for it in range(min(ni, max_it), 1, -1):
+            if ni % it == 0:
+                return it
+        return 1
     it = ni
     while it >= 2:
         if it <= max_it and ni % it == 0:

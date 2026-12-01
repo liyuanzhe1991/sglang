@@ -116,6 +116,7 @@ from sglang.srt.layers.moe import (
     get_moe_runner_backend,
     post_experts_all_reduce,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
+    sm120_fp4_mega,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -1771,10 +1772,15 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
+        if sm120_fp4_mega.enabled():
+            final_hidden_states = sm120_fp4_mega.run_routed_experts(
+                self.experts, hidden_states, topk_output
+            )
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+            )
 
         if (
             hidden_states.shape[0] > 0

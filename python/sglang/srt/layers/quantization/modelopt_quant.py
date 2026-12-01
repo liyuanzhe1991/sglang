@@ -20,6 +20,7 @@ from sglang.srt.layers.moe import (
     MoeRunnerConfig,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    sm120_fp4_mega,
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
@@ -2781,6 +2782,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         if get_moe_a2a_backend().is_megamoe():
             self._build_mega_moe_weights(layer)
+            return
+
+        if sm120_fp4_mega.enabled():
+            sm120_fp4_mega.build_layer_weights(
+                layer, up_first=self.load_up_proj_weight_first
+            )
             return
 
         # GEMM1 scale processing is deferred until the input scale is known;

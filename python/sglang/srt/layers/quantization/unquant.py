@@ -101,14 +101,16 @@ if _is_gfx95:
         quantize_weight as quantize_fp8w_weight,
     )
 
-# Unquantized weight shapes that get a block-FP8 copy for prefill-width GEMMs
-# (SGLANG_PREFILL_FP8_PROJ_SHAPES); smaller batches keep the BF16 weight.
+# Unquantized weight shapes that get a block-FP8 copy (SGLANG_PREFILL_FP8_PROJ_SHAPES);
+# batches below SGLANG_PREFILL_FP8_PROJ_MIN_ROWS rows keep the BF16 weight. With a
+# floor of 1 no batch is below it, so the BF16 weight is released once the copy exists.
 _prefill_fp8_weight_shapes = frozenset(
     tuple(int(dim) for dim in shape.split("x"))
     for shape in envs.SGLANG_PREFILL_FP8_PROJ_SHAPES.get().split(",")
     if shape.strip()
 )
-_PREFILL_FP8_MIN_ROWS = 1024
+_PREFILL_FP8_MIN_ROWS = envs.SGLANG_PREFILL_FP8_PROJ_MIN_ROWS.get()
+_PREFILL_FP8_ONLY = _PREFILL_FP8_MIN_ROWS <= 1
 
 
 def _quantize_prefill_fp8_weight(weight: torch.Tensor):
@@ -923,6 +925,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "prefill_fp8_only", False):
+            # The BF16 weight was released on the first load; the copy stays.
+            return
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         else:
@@ -951,7 +956,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
-        # Block-FP8 copy beside the BF16 weight; remade on every weight load.
+        # Block-FP8 copy of the BF16 weight; remade on every weight load unless
+        # the BF16 weight was released (row floor of 1).
         layer.prefill_fp8_weight = (
             _quantize_prefill_fp8_weight(layer.weight.data)
             if _prefill_fp8_weight_shapes
@@ -960,6 +966,23 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _prefill_fp8_weight_shapes
             else None
         )
+        layer.prefill_fp8_only = (
+            layer.prefill_fp8_weight is not None and _PREFILL_FP8_ONLY
+        )
+        if layer.prefill_fp8_only:
+            # Every batch takes the copy. The empty placeholder stays on the
+            # device, so post-load staging leaves it alone.
+            logger.info_once(
+                f"Releasing the BF16 weights of shape {tuple(layer.weight.shape)}: "
+                "their block-FP8 copies serve every batch "
+                "(SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1)."
+            )
+            layer._derived_weight_cache_error = layer._weight_export_error = (
+                "Online weight updates and weight export are not supported while "
+                "SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1 releases the BF16 weights "
+                "that have a block-FP8 copy."
+            )
+            layer.weight.data = layer.weight.data.new_empty(0)
 
     def apply(
         self,
@@ -968,6 +991,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         prefill_fp8 = getattr(layer, "prefill_fp8_weight", None)
+        if getattr(layer, "prefill_fp8_only", False):
+            # No BF16 weight is left to fall back on.
+            if bias is not None or x.dtype != torch.bfloat16:
+                raise ValueError(
+                    "a linear served only by its block-FP8 copy takes bias-free "
+                    f"bfloat16 input, got dtype {x.dtype}"
+                    f"{'' if bias is None else ' and a bias'}"
+                )
+            if x.numel() == 0:
+                return x.new_empty((*x.shape[:-1], prefill_fp8[0].shape[0]))
+            x = x.contiguous()
         if (
             prefill_fp8 is not None
             and bias is None
