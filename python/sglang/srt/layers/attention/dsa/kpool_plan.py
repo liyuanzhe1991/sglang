@@ -580,9 +580,10 @@ _X_DEV_CAP_CACHE: dict[tuple[str, int], tuple[int, int]] = {}
 _X_DEC_NATIVE_LOGGED = False
 
 
-def _x_get_device_capability(device: torch.device) -> tuple[int, int]:
-    idx = torch.cuda.current_device() if device.index is None else int(device.index)
-    key = (device.type, idx)
+def _x_get_device_capability(device: torch.device | str | int) -> tuple[int, int]:
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    key = (dev.type, idx)
     cap = _X_DEV_CAP_CACHE.get(key)
     if cap is None:
         cap = torch.cuda.get_device_capability(idx)
@@ -591,7 +592,7 @@ def _x_get_device_capability(device: torch.device) -> tuple[int, int]:
 
 
 def should_use_kpool_dec_native(
-    n_rows: int, num_draft_tokens: int, device: torch.device
+    n_rows: int, num_draft_tokens: int, device: torch.device | str | int
 ) -> bool:
     if (
         not _X_DEC_NATIVE_INDEXER
