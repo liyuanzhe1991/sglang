@@ -4,16 +4,30 @@ Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4**
 
 ---
 
-## 1. Validated Baseline Summary (`fx2d`)
+## 1. Validated Baseline (`12-01-11`) & Production Run (`12-02-05`) Summary
 
-- **Throughput**: `24,562.80 output tok/s` across `40 GPUs` (3 Prefill nodes + 2 Decode nodes) = **`614.07 tok/s/GPU`**
+### 1.1 `12-01-11` (`fx2d`) Validated Baseline (`configs/fx2d_baseline.env`)
+
+- **Throughput**: `24,562.80 output tok/s` across `40 GPUs` (3 Prefill nodes `6 x PP4` + 2 Decode nodes `DEP16`) = **`614.07 tok/s/GPU`**
 - **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20 s)**:
   - TPOT (`inter_token_latency`) p50: **`15.10 ms`** (p90 `15.64 ms`)
   - TTFT (`time_to_first_token`) p90: **`11.40 s`** (p50 `5.32 s`)
 - **Reliability & Compliance**:
-  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, dataset `semianalysisai/cc-traces-weka-062126`, seed `20260707`, 1,760 lanes, 3,600 s window), `0` errors, `0` retractions;
-  - Mooncake L3 store deployed **strictly on active PD GPU nodes** (`MCN subseteq PN U DN`);
+  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, dataset `semianalysisai/cc-traces-weka-062126`, seed `20260707`, `1,760` lanes, `3,600 s` window), `0` errors, `0` retractions;
+  - Mooncake L3 store deployed **strictly on active PD GPU nodes** (`MCN subseteq PN U DN`, `2.95 TB/node`);
   - Golden acceptance length **`4.20`** calibrated on SPEED-Bench coding (70 prompts, concurrency 1, `T=1.0, top_p=0.95`) on the identical precision stack.
+
+### 1.2 `12-02-05` Precision-Preserving Production Run (`configs/run_12_02_05.env`)
+
+- **Configuration Delta vs `12-01-11`**:
+  - **Topology & Store**: `6 x PP4` (`CHUNK=4096`) + `DEP16` (`40 GPUs`), Mooncake L3 on 4 in-cluster PD nodes (`3.20 TB/node` = `3,200,000,000,000` B);
+  - **Concurrency & Decode Slots**: `LANES=1824` (`CONCURRENCY=1824`), `CAP=26` running + `XS=6` extra slots (`32` total slots/rank), `DECODE_READY_TIMEOUT=1800`, pinned golden acceptance length `4.20`, pure precision-preserving (`DSEF=0`);
+  - **Routing**: `CACHE_AWARE_ROUTING=1` (`--policy cache_aware --cache-affinity-min-matched-tokens 8192` + Prefill ZMQ KV events on `:5557/5558` and `:5567/5568`);
+  - **Prefill Switches**: `12-01-11` KDA-FI 3-on + `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` + `SGLANG_X_KVC_MISS_LOG=1`;
+  - **Decode Switches**: `12-01-11` (`dsawide` + `fastids`) + `SGLANG_X_KDA_VERIFY_PREP=1` + `n2_dsmall` v3 (`SGLANG_X_DSA_SKIP_EMPTY_ROPE_CAT=1`, `SGLANG_X_UNIT_TEMP_SKIP=1`, `SGLANG_X_EPLB_PAD_MASK=1`, `SGLANG_X_KDA_SKIP_VALID_CMP=1`) + `SGLANG_X_RDMA_ALLOW_OVERLAP=1` + `SGLANG_X_DSA_DEC_NATIVE_INDEXER=1` (v2).
+- **Pre-registered Throughput Prediction**:
+  - Conservative floor replay: **`645.37–646.60 tok/s/GPU`** (`+5.1%` to `+5.3%` over `614.07`);
+  - Expected with DEP16 L2-adaptive synchronized indexer schedule active: **`656.32 tok/s/GPU`** (`+6.88%`).
 
 ---
 
@@ -46,7 +60,7 @@ Whenever draft weights, block size, or numerical precision changes, calibrate na
 
 ```bash
 export ADMIN_KEY="<your-admin-api-key>"
-set -a; source configs/fx2d_baseline.env; set +a
+source configs/fx2d_baseline.env
 export PINNED_ACCEPT_LEN=nat
 
 # Boot 1x Prefill node + DEP16 Decode in natural-acceptance mode, then run:
@@ -61,28 +75,28 @@ Expected calibration output on `ft-ctl-r8` (block 6, BF16 shared expert): **`4.2
 
 ### 3.2 Run ID Convention (`MM-DD-HH`) & Built-in Spread Primer Warm-up
 
-1. **Experiment ID Convention (`MM-DD-HH-<label>`)**:
-   - Tag every run with its start timestamp prefix `MM-DD-HH` (for example `12-02-00-fx2d` or `12-02-06-fx3`). If no argument is passed to `scripts/run_e2e.sh`, it defaults to `$(date +%m-%d-%H)-repro`. This tag isolates both `/work/out/agentx/<RUN_TAG>` artifacts and the Mooncake `extra_backend_tag` namespace (`L3TAG`).
+1. **Experiment ID Convention (`MM-DD-HH`)**:
+   - Tag every run with its start timestamp `MM-DD-HH` (for example `12-01-11` or `12-02-05`). If no argument is passed to `scripts/run_e2e.sh`, it defaults to `$(date +%m-%d-%H)-repro`. This tag isolates both `/work/out/agentx/<RUN_TAG>` artifacts and the Mooncake `extra_backend_tag` namespace (`L3TAG`).
 2. **Cold Cache Start + Built-in Spread Primer Warm-up**:
-   - Pre-warming L1/L2/L3 caches with external scripts prior to `aiperf` is **prohibited**. `scripts/mc_up.sh start` wipes the Mooncake NVMe spill directory and `scripts/run_e2e.sh` calls `/flush_cache` on every Prefill engine before starting `aiperf`.
-   - `aiperf 0.13.0` (`--scenario inferencex-agentx-mvp --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75`) **automatically executes the official trajectory spread primer warm-up phase** (~3.2–3.4 hours at 1,760 lanes) to populate L1/L2/L3 prefix caches organically. Once warm-up finishes, `aiperf` logs `(profiling) started` and records metrics exclusively over the subsequent `3,600 s` scored window (`profile_export_aiperf.json`).
+   - Pre-warming L1/L2/L3 caches with external scripts prior to `aiperf` is **prohibited**. `scripts/mc_up.sh start` wipes the Mooncake NVMe spill directory and `scripts/run_e2e.sh` runs a 1-request connectivity probe followed immediately by `/flush_cache` on every Prefill engine before starting `aiperf`.
+   - `aiperf 0.13.0` (`--scenario inferencex-agentx-mvp --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75`) **automatically executes the official trajectory spread primer warm-up phase** (~3.2–3.4 hours at 1,760–1,824 lanes) to populate L1/L2/L3 prefix caches organically. Once warm-up finishes, `aiperf` logs `(profiling) started` and records metrics exclusively over the subsequent `3,600 s` scored window (`profile_export_aiperf.json`).
    - Decode readiness timeout defaults to `1,800 s` (`DECODE_READY_TIMEOUT=1800`) to accommodate cold JIT compilation and 16,384-entry DeepGEMM warm-up when `SGLANG_X_RDMA_ALLOW_OVERLAP=1` is enabled.
 3. **Cache-Aware Routing Wiring (`CACHE_AWARE_ROUTING=0|1`)**:
-   - `CACHE_AWARE_ROUTING=0` (default in `fx2d`): launches Prefill without ZMQ KV-event publishers and starts `sgl-router` with `--policy session_aware --session-id-header x-session-id --session-idle-secs 14400`.
-   - `CACHE_AWARE_ROUTING=1`: `launch_prefill.sh` automatically injects `--kv-events-config` (`tcp://*:5557/5558` on engine `a`, `tcp://*:5567/5568` on engine `b`), `launch_router.sh` switches to `--policy cache_aware --cache-affinity-min-matched-tokens 8192` (omitting incompatible session-stickiness flags), and `run_e2e.sh` verifies all Prefill ZMQ publishers are subscribed before starting `aiperf`.
+   - `CACHE_AWARE_ROUTING=0` (used in `12-01-11`): launches Prefill without ZMQ KV-event publishers and starts `sgl-router` with `--policy session_aware --session-id-header x-session-id --session-idle-secs 14400`.
+   - `CACHE_AWARE_ROUTING=1` (used in `12-02-05`): `launch_prefill.sh` automatically injects `--kv-events-config` (`tcp://*:5557/5558` on engine `a`, `tcp://*:5567/5568` on engine `b`), `launch_router.sh` switches to `--policy cache_aware --cache-affinity-min-matched-tokens 8192` (omitting incompatible session-stickiness flags), and `run_e2e.sh` verifies all Prefill ZMQ publishers are subscribed before starting `aiperf`.
 
-### 3.3 Run Full 40-GPU AgentX End-to-End Benchmark (`fx2d` / `fx3`)
+### 3.3 Run Full 40-GPU AgentX End-to-End Benchmark (`12-01-11` / `12-02-05`)
 
 ```bash
 export ADMIN_KEY="<your-admin-api-key>"
 
-# Reproduce fx2d baseline (614.07 tok/s/GPU):
-set -a; source configs/fx2d_baseline.env; set +a
-./scripts/run_e2e.sh "$(date +%m-%d-%H)-fx2d"
+# Reproduce 12-02-05 production run (predicted 645.37-646.60 floor / 656.32 expected tok/s/GPU):
+source configs/run_12_02_05.env
+./scripts/run_e2e.sh 12-02-05
 
-# Or run with fx3 precision-preserving optimizations:
-set -a; source configs/fx3_candidate.env; set +a
-./scripts/run_e2e.sh "$(date +%m-%d-%H)-fx3"
+# Or reproduce 12-01-11 (fx2d) baseline (614.07 tok/s/GPU):
+source configs/fx2d_baseline.env
+./scripts/run_e2e.sh 12-01-11-repro
 ```
 
 ---
