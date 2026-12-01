@@ -65,6 +65,14 @@ UINT8 = "uint8"
 _PICK_INNER_ITER_ALL_DIVISORS = (
     os.environ.get("SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS", "0") == "1"
 )
+# SGLANG_X_DSA_DEC_WIDE_BLOCK=1 (opt-in; unset / 0 = off = today's kernels): an FP8
+# sparse-attention call with 64 heads and _X_DEC_WIDE_BLOCK_MIN_ROWS..num_sms rows
+# runs one block per row holding all 64 heads (block_I 96, one key group, no
+# combine pass) instead of four 16-head blocks per row plus a combine launch.
+_X_DEC_WIDE_BLOCK = os.environ.get("SGLANG_X_DSA_DEC_WIDE_BLOCK", "0") == "1"
+_X_DEC_WIDE_BLOCK_MIN_ROWS = int(
+    os.environ.get("SGLANG_X_DSA_DEC_WIDE_BLOCK_MIN_ROWS", "80")
+)
 
 
 @lru_cache(maxsize=8)
@@ -1229,11 +1237,19 @@ def tilelang_sparse_fwd(
             ni = topk // block_I
             inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
             if (
-                _FP8_PREFILL_WIDE_BLOCK
-                and not _is_hip
-                and q.shape[0] >= _FP8_PREFILL_WIDE_BLOCK_MIN_ROWS
+                not _is_hip
                 and num_heads == 64
                 and topk % 96 == 0
+                and (
+                    (
+                        _FP8_PREFILL_WIDE_BLOCK
+                        and q.shape[0] >= _FP8_PREFILL_WIDE_BLOCK_MIN_ROWS
+                    )
+                    or (
+                        _X_DEC_WIDE_BLOCK
+                        and _X_DEC_WIDE_BLOCK_MIN_ROWS <= q.shape[0] <= cu
+                    )
+                )
             ):
                 # Prefill-sized batch: one block per token holds all 64 heads, so
                 # each selected KV row is gathered once instead of once per

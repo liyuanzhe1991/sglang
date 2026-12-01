@@ -174,7 +174,16 @@ def prepare_kv_for_attention(
 
 
 _is_cuda = is_cuda()
+# Opt-in, unset / 0 = off (today: the DeepGEMM-native verify layout on SM100 only).
+# SGLANG_X_DG_NATIVE_VERIFY=1 also takes it on SM120 (DeepGEMM 0.2.8 runs it there).
+_X_DG_NATIVE_VERIFY = (
+    __import__("os").environ.get("SGLANG_X_DG_NATIVE_VERIFY", "0") == "1"
+)
 _is_hip = is_hip()
+# SGLANG_X_DSA_SKIP_EMPTY_ROPE_CAT=1: in the TileLang extend path, a zero-width q_rope is not concatenated (see there).
+_X_DSA_SKIP_EMPTY_ROPE_CAT = (
+    __import__("os").getenv("SGLANG_X_DSA_SKIP_EMPTY_ROPE_CAT", "0") == "1"
+)
 _is_xpu = is_xpu()
 
 if _is_hip:
@@ -1248,7 +1257,7 @@ class DeepseekSparseAttnBackend(
             forward_mode.is_target_verify()
             and next_n
             and next_n >= 2
-            and get_platform().is_sm100
+            and (get_platform().is_sm100 or _X_DG_NATIVE_VERIFY)
             and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         )
         if forward_mode.is_target_verify() and self.dsa_shards_index_k:
@@ -2746,7 +2755,17 @@ class DeepseekSparseAttnBackend(
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
                 # already handed us the concatenated form and q_all is a
                 # zero-copy view of it. `not _is_hip` keeps CUDA byte-identical.
-                if q_all is None or not _is_hip:
+                if (
+                    _X_DSA_SKIP_EMPTY_ROPE_CAT
+                    and q_rope.shape[-1] == 0
+                    and kv_cache.dtype == torch.float8_e4m3fn
+                ):
+                    # No rope columns (qk_rope_head_dim 0): the cat is a full copy of q_nope. Cast straight to
+                    # the FP8 the kernel casts q to anyway (same values, one pass instead of copy + cast).
+                    q_all = q_nope.to(
+                        kv_cache.dtype, memory_format=torch.contiguous_format
+                    )
+                elif q_all is None or not _is_hip:
                     q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(
                 q_all=q_all,
