@@ -50,26 +50,40 @@ set -a; source configs/fx2d_baseline.env; set +a
 export PINNED_ACCEPT_LEN=nat
 
 # Boot 1x Prefill node + DEP16 Decode in natural-acceptance mode, then run:
-python3 scripts/calibrate_speedbench_al.py   --url http://127.0.0.1:29000   --prompts /path/to/speedbench_coding_70.jsonl   --decode-log /root/glm53-wideep/logs/dec-calib.node0.log   --decode-log /root/glm53-wideep/logs/dec-calib.node1.log
+python3 scripts/calibrate_speedbench_al.py \
+  --url http://127.0.0.1:29000 \
+  --prompts /path/to/speedbench_coding_70.jsonl \
+  --decode-log /root/glm53-wideep/logs/dec-calib.node0.log \
+  --decode-log /root/glm53-wideep/logs/dec-calib.node1.log
 ```
 
 Expected calibration output on `ft-ctl-r8` (block 6, BF16 shared expert): **`4.20`** (`176,801` accepted tokens / `42,079` verify steps).
 
-### 3.2 Run Full 40-GPU AgentX End-to-End Benchmark (`fx2d` / `fx3`)
+### 3.2 Run ID Convention (`MM-DD-HH`) & Built-in Spread Primer Warm-up
+
+1. **Experiment ID Convention (`MM-DD-HH-<label>`)**:
+   - Tag every run with its start timestamp prefix `MM-DD-HH` (for example `12-02-00-fx2d` or `12-02-06-fx3`). If no argument is passed to `scripts/run_e2e.sh`, it defaults to `$(date +%m-%d-%H)-repro`. This tag isolates both `/work/out/agentx/<RUN_TAG>` artifacts and the Mooncake `extra_backend_tag` namespace (`L3TAG`).
+2. **Cold Cache Start + Built-in Spread Primer Warm-up**:
+   - Pre-warming L1/L2/L3 caches with external scripts prior to `aiperf` is **prohibited**. `scripts/mc_up.sh start` wipes the Mooncake NVMe spill directory and `scripts/run_e2e.sh` calls `/flush_cache` on every Prefill engine before starting `aiperf`.
+   - `aiperf 0.13.0` (`--scenario inferencex-agentx-mvp --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75`) **automatically executes the official trajectory spread primer warm-up phase** (~3.2–3.4 hours at 1,760 lanes) to populate L1/L2/L3 prefix caches organically. Once warm-up finishes, `aiperf` logs `(profiling) started` and records metrics exclusively over the subsequent `3,600 s` scored window (`profile_export_aiperf.json`).
+   - Decode readiness timeout defaults to `1,800 s` (`DECODE_READY_TIMEOUT=1800`) to accommodate cold JIT compilation and 16,384-entry DeepGEMM warm-up when `SGLANG_X_RDMA_ALLOW_OVERLAP=1` is enabled.
+3. **Cache-Aware Routing Wiring (`CACHE_AWARE_ROUTING=0|1`)**:
+   - `CACHE_AWARE_ROUTING=0` (default in `fx2d`): launches Prefill without ZMQ KV-event publishers and starts `sgl-router` with `--policy session_aware --session-id-header x-session-id --session-idle-secs 14400`.
+   - `CACHE_AWARE_ROUTING=1`: `launch_prefill.sh` automatically injects `--kv-events-config` (`tcp://*:5557/5558` on engine `a`, `tcp://*:5567/5568` on engine `b`), `launch_router.sh` switches to `--policy cache_aware --cache-affinity-min-matched-tokens 8192` (omitting incompatible session-stickiness flags), and `run_e2e.sh` verifies all Prefill ZMQ publishers are subscribed before starting `aiperf`.
+
+### 3.3 Run Full 40-GPU AgentX End-to-End Benchmark (`fx2d` / `fx3`)
 
 ```bash
 export ADMIN_KEY="<your-admin-api-key>"
 
 # Reproduce fx2d baseline (614.07 tok/s/GPU):
 set -a; source configs/fx2d_baseline.env; set +a
-./scripts/run_e2e.sh fx2d_repro
+./scripts/run_e2e.sh "$(date +%m-%d-%H)-fx2d"
 
 # Or run with fx3 precision-preserving optimizations:
 set -a; source configs/fx3_candidate.env; set +a
-./scripts/run_e2e.sh fx3_repro
+./scripts/run_e2e.sh "$(date +%m-%d-%H)-fx3"
 ```
-
-`scripts/run_e2e.sh` enforces `STORE_NODES subseteq PREFILL_NODES U DECODE_NODES`, boots Mooncake L3, `6 x PP4` prefill engines, and `DEP16` decode from the **exact same `SGLANG_PY` commit**, flushes caches, runs the 3,600 s `aiperf 0.13.0` window, prints `tok/s/GPU` / `TPOT p50` / `TTFT p90`, and tears down all containers/stores on exit.
 
 ---
 
@@ -94,3 +108,4 @@ All custom optimizations on `toklin/glm53-dev` default to **OFF** and are orthog
 | `SGLANG_X_UNIT_TEMP_SKIP=1` / `EPLB_PAD_MASK=1` / `KDA_SKIP_VALID_CMP=1` | Decode | `[G0]` | Bit-exact removals of `logits / 1.0` division, separate padded-row top-k mask kernel, and unused non-PP_SPEC comparison. |
 | `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` | Prefill | `[G1]` | Projects/writes draft K/V on the last PP stage only for prompt-end window rows (`span + 192` margin). |
 | `SGLANG_X_RDMA_ALLOW_OVERLAP=1` | Decode | `[G1]` | Enables overlap scheduling with `flashinfer_rdma` and re-clears admitted requests' deferred fold/ring cursors after forward-stream sync. |
+| `--chunked-prefill-size 8192` (`CHUNK=8192`) | Prefill | `[G2]` | Increases P capacity ~+4.0%, but adds ~0.7 s P residency (`early_slot=1` coupling); enable only when P reaches >= 0.90 utilization bottleneck. |

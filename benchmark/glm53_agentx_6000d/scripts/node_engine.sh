@@ -20,7 +20,18 @@ case "${cmd}" in
   box)
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
     mkdir -p "${HOST_L3_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec"
-    docker run -d --name "${CONTAINER_NAME}" --gpus all --network host --ipc host --privileged       --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0       -v "${HOST_MODEL_DIR}:/root/models:ro"       -v "${HOST_WORK_DIR}:/work"       -v "${HOST_L3_DIR}:/l3"       -w /work       -e "SGLANG_HOST_IP=${MY_IP}" -e "HOST_IP=${MY_IP}"       -e "NCCL_SOCKET_IFNAME=${NET_IFACE}" -e "GLOO_SOCKET_IFNAME=${NET_IFACE}"       -e "NCCL_IB_HCA==${IB_DEVS}"       -e NCCL_IB_GID_INDEX=3 -e NCCL_IB_TC=160       -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1       --entrypoint sleep "${IMG}" infinity
+    docker run -d --name "${CONTAINER_NAME}" --gpus all --network host --ipc host --privileged \
+      --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0 \
+      -v "${HOST_MODEL_DIR}:/root/models:ro" \
+      -v "${HOST_WORK_DIR}:/work" \
+      -v "${HOST_L3_DIR}:/l3" \
+      -w /work \
+      -e "SGLANG_HOST_IP=${MY_IP}" -e "HOST_IP=${MY_IP}" \
+      -e "NCCL_SOCKET_IFNAME=${NET_IFACE}" -e "GLOO_SOCKET_IFNAME=${NET_IFACE}" \
+      -e "NCCL_IB_HCA==${IB_DEVS}" \
+      -e NCCL_IB_GID_INDEX=3 -e NCCL_IB_TC=160 \
+      -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \
+      --entrypoint sleep "${IMG}" infinity
     for _ in $(seq 1 20); do
       docker exec "${CONTAINER_NAME}" true 2>/dev/null && break
       sleep 1
@@ -45,14 +56,23 @@ case "${cmd}" in
       tp)  PAR="--tp-size ${N}" ;;
       *)   echo "Unknown layout: ${LAYOUT}" >&2; exit 2 ;;
     esac
+    KVEV_ARG=""
+    if [[ -n "${KV_EVENTS_PORT_PAIR:-}" ]]; then
+      pub_port="${KV_EVENTS_PORT_PAIR%%:*}"
+      rep_port="${KV_EVENTS_PORT_PAIR##*:}"
+      KVEV_ARG="--kv-events-config '{\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:${pub_port}\",\"replay_endpoint\":\"tcp://*:${rep_port}\",\"buffer_steps\":1000}'"
+    fi
     mkdir -p "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec"
     LOG="/work/logs/${TAG}.node0.log"
-    ARGS="--model-path ${MODEL_PATH} --host 0.0.0.0 --port ${PORT:-30000} ${PAR} --base-gpu-id ${BASE_GPU:-0}       --moe-runner-backend flashinfer_cutlass --quantization modelopt_fp4       --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend tilelang --dsa-decode-backend tilelang       --incremental-streaming-output --enable-metrics $*"
-    printf '%s
-' "${ARGS}" > "${HOST_WORK_DIR}/logs/${TAG}.node0.args"
+    ARGS="--model-path ${MODEL_PATH} --host 0.0.0.0 --port ${PORT:-30000} ${PAR} --base-gpu-id ${BASE_GPU:-0} \
+      --moe-runner-backend flashinfer_cutlass --quantization modelopt_fp4 \
+      --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend tilelang --dsa-decode-backend tilelang \
+      --incremental-streaming-output --enable-metrics ${KVEV_ARG} $*"
+    printf '%s\n' "${ARGS}" > "${HOST_WORK_DIR}/logs/${TAG}.node0.args"
     ENV_FLAGS=()
     for kv in ${ENVS:-}; do ENV_FLAGS+=("-e" "${kv}"); done
-    docker exec -d "${ENV_FLAGS[@]}" -e SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/work/rec       "${CONTAINER_NAME}" bash -c "exec python3 -m sglang.launch_server ${ARGS} > ${LOG} 2>&1"
+    docker exec -d "${ENV_FLAGS[@]}" -e SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/work/rec \
+      "${CONTAINER_NAME}" bash -c "exec python3 -m sglang.launch_server ${ARGS} > ${LOG} 2>&1"
     echo "started prefill ${TAG} (${LAYOUT} ${N}) -> ${LOG}"
     ;;
 
@@ -72,12 +92,15 @@ case "${cmd}" in
     REQ="--max-running-requests $(( N * BMAX )) --cuda-graph-max-bs-decode ${BMAX}"
     mkdir -p "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec"
     LOG="/work/logs/${TAG}.node${NODE_RANK}.log"
-    ARGS="--model-path ${MODEL_PATH} --host 0.0.0.0 --port ${PORT:-30000} ${PAR}       --moe-runner-backend flashinfer_cutlass --quantization modelopt_fp4       --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend tilelang --dsa-decode-backend tilelang       ${REQ} --incremental-streaming-output --enable-metrics ${DIST} $*"
-    printf '%s
-' "${ARGS}" > "${HOST_WORK_DIR}/logs/${TAG}.node${NODE_RANK}.args"
+    ARGS="--model-path ${MODEL_PATH} --host 0.0.0.0 --port ${PORT:-30000} ${PAR} \
+      --moe-runner-backend flashinfer_cutlass --quantization modelopt_fp4 \
+      --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend tilelang --dsa-decode-backend tilelang \
+      ${REQ} --incremental-streaming-output --enable-metrics ${DIST} $*"
+    printf '%s\n' "${ARGS}" > "${HOST_WORK_DIR}/logs/${TAG}.node${NODE_RANK}.args"
     ENV_FLAGS=()
     for kv in ${ENVS:-}; do ENV_FLAGS+=("-e" "${kv}"); done
-    docker exec -d "${ENV_FLAGS[@]}" -e SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/work/rec       "${CONTAINER_NAME}" bash -c "exec python3 -m sglang.launch_server ${ARGS} > ${LOG} 2>&1"
+    docker exec -d "${ENV_FLAGS[@]}" -e SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/work/rec \
+      "${CONTAINER_NAME}" bash -c "exec python3 -m sglang.launch_server ${ARGS} > ${LOG} 2>&1"
     echo "started decode ${TAG} rank ${NODE_RANK}/${NNODES} on ${MY_IP} -> ${LOG}"
     ;;
 

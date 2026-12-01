@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Launch DEP-N PD-decode engine across DECODE_NODES using the unified SGLang branch (SGLANG_PY).
-# Requires ADMIN_KEY in environment.
+# Requires ADMIN_KEY in environment. Default readiness timeout is 1800 s to cover cold JIT
+# and 16,384-item DeepGEMM warmup when SGLANG_X_RDMA_ALLOW_OVERLAP=1 is enabled.
 set -euo pipefail
 
 : "${ADMIN_KEY:?Please export ADMIN_KEY before launching engines}"
@@ -20,6 +21,7 @@ DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/work/models/GLM-5.3-Flash-DFlash2-ft-ctl-
 DRAFT_BLOCK_SIZE="${DRAFT_BLOCK_SIZE:-6}"
 EXTRA_SLOTS="${DECODE_EXTRA_SLOTS:-8}"
 MFS="${DECODE_MEM_FRACTION:-0.9}"
+DECODE_READY_TIMEOUT="${DECODE_READY_TIMEOUT:-${READY_TIMEOUT_SECS:-1800}}"
 SSH_OPTS="-n -o BatchMode=yes -o ConnectTimeout=10"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -46,10 +48,23 @@ fi
 rank=0
 for n in ${NODES}; do
   ip="${CLUSTER_SUBNET}.${n}"
+  ssh ${SSH_OPTS} "root@${ip}" "mkdir -p ${HOST_WORK_DIR}/scripts"
   scp -q -o BatchMode=yes "${SCRIPT_DIR}/node_engine.sh" "${SCRIPT_DIR}/wait_ready.sh" "root@${ip}:${HOST_WORK_DIR}/scripts/"
   ssh ${SSH_OPTS} "root@${ip}" "bash ${HOST_WORK_DIR}/scripts/node_engine.sh box"
-  ssh ${SSH_OPTS} "root@${ip}" "A2A=flashinfer_rdma ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-decode ${TAG} ${TOTAL_RANKS} ${NNODES} ${rank} ${NODE0_IP} ${BMAX}     --disable-prefill-cuda-graph --disable-radix-cache     --max-mamba-cache-size $(( TOTAL_RANKS * (BMAX + EXTRA_SLOTS) ))     --chunked-prefill-size $(( TOTAL_RANKS * 1024 )) --dtype bfloat16     --flashinfer-rdma-max-tokens-per-rank $(( BMAX * DRAFT_BLOCK_SIZE ))     --speculative-algorithm DFLASH --speculative-draft-model-path ${DRAFT_MODEL_PATH}     --speculative-draft-attention-backend fa4 --speculative-num-draft-tokens ${DRAFT_BLOCK_SIZE}     --enable-linear-replayssm-spec --mem-fraction-static ${MFS} --max-total-tokens ${MTT}     --decode-log-interval 1 --expert-distribution-recorder-mode stat --expert-distribution-recorder-buffer-size 4096     --stream-interval 20 --admin-api-key ${ADMIN_KEY}     --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-bootstrap-port 8998     --disaggregation-ib-device /work/ib_map.json --num-reserved-decode-tokens ${RES}     --disaggregation-decode-extra-slots ${EXTRA_SLOTS} --enable-cache-report ${PLACE_ARGS} $*"
+  ssh ${SSH_OPTS} "root@${ip}" "A2A=flashinfer_rdma ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-decode ${TAG} ${TOTAL_RANKS} ${NNODES} ${rank} ${NODE0_IP} ${BMAX} \
+    --disable-prefill-cuda-graph --disable-radix-cache \
+    --max-mamba-cache-size $(( TOTAL_RANKS * (BMAX + EXTRA_SLOTS) )) \
+    --chunked-prefill-size $(( TOTAL_RANKS * 1024 )) --dtype bfloat16 \
+    --flashinfer-rdma-max-tokens-per-rank $(( BMAX * DRAFT_BLOCK_SIZE )) \
+    --speculative-algorithm DFLASH --speculative-draft-model-path ${DRAFT_MODEL_PATH} \
+    --speculative-draft-attention-backend fa4 --speculative-num-draft-tokens ${DRAFT_BLOCK_SIZE} \
+    --enable-linear-replayssm-spec --mem-fraction-static ${MFS} --max-total-tokens ${MTT} \
+    --decode-log-interval 1 --expert-distribution-recorder-mode stat --expert-distribution-recorder-buffer-size 4096 \
+    --stream-interval 20 --admin-api-key ${ADMIN_KEY} \
+    --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-bootstrap-port 8998 \
+    --disaggregation-ib-device /work/ib_map.json --num-reserved-decode-tokens ${RES} \
+    --disaggregation-decode-extra-slots ${EXTRA_SLOTS} --enable-cache-report ${PLACE_ARGS} $*"
   rank=$(( rank + 1 ))
 done
 
-ssh ${SSH_OPTS} "root@${NODE0_IP}" "bash ${HOST_WORK_DIR}/scripts/wait_ready.sh ${HOST_WORK_DIR}/logs/${TAG}.node0.log 900 30000"
+ssh ${SSH_OPTS} "root@${NODE0_IP}" "bash ${HOST_WORK_DIR}/scripts/wait_ready.sh ${HOST_WORK_DIR}/logs/${TAG}.node0.log ${DECODE_READY_TIMEOUT} 30000"

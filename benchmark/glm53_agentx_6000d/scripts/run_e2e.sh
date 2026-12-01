@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 # End-to-end reproducible orchestrator for GLM-5.3-Flash AgentX on RTX 6000D.
-# Boots Mooncake L3, 6xPP4 Prefill, DEP16 Decode (all from the same unified SGLang commit),
-# flushes caches, runs aiperf 0.13.0 for 3,600 s, prints results, and cleans up all resources on exit.
+#
+# Standard experiment ID convention (`MM-DD-HH-<tag>`, e.g. `12-02-00-fx2d`):
+#   Defaults to `$(date +%m-%d-%H)-repro` if omitted.
+#
+# Lifecycle (strictly compliant with AgentX rules):
+#   1) Boot Mooncake L3 strictly on PD GPU nodes (STORE_NODES subseteq PREFILL_NODES U DECODE_NODES);
+#   2) Boot 6xPP4 Prefill + DEP16 Decode from the identical unified SGLANG_PY commit & start sgl-router;
+#   3) Run a 1-request PD connectivity smoke probe through the router, then flush all Prefill L1/L2 caches
+#      so the scored run starts 100% clean (zero pre-seeded cache);
+#   4) Launch `aiperf 0.13.0` (`--scenario inferencex-agentx-mvp`), which executes the official built-in
+#      spread-primer warm-up (~3.2-3.4 h at 1,760 lanes) followed immediately by the 3,600 s scored window;
+#   5) Export summary metrics and tear down all containers/stores via EXIT trap.
 set -euo pipefail
 
 : "${ADMIN_KEY:?Please export ADMIN_KEY before running}"
-RUN_TAG="${1:?run tag (e.g. fx2d_repro)}"
+RUN_TAG="${1:-$(date +%m-%d-%H)-repro}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CLUSTER_SUBNET="${CLUSTER_SUBNET:-10.33.1}"
 PREFILL_NODES="${PREFILL_NODES:-86 80 84}"
 DECODE_NODES="${DECODE_NODES:-82 83}"
 STORE_NODES="${STORE_NODES:-80 86 84 83}"
+CACHE_AWARE_ROUTING="${CACHE_AWARE_ROUTING:-0}"
 PD_ALL_NODES="${PREFILL_NODES} ${DECODE_NODES}"
-export PD_ALL_NODES
+export PD_ALL_NODES CACHE_AWARE_ROUTING
+
+echo "[run_e2e] Run ID: ${RUN_TAG} | P=[${PREFILL_NODES}] D=[${DECODE_NODES}] Store=[${STORE_NODES}] | cache_aware=${CACHE_AWARE_ROUTING}"
 
 cleanup() {
   echo "[cleanup] Stopping router, engines, and Mooncake L3..."
@@ -25,13 +38,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 1. Start Mooncake L3 shared store strictly inside PD GPU nodes
+# 1. Start Mooncake L3 shared store strictly inside PD GPU nodes (clears old L3 data)
 FIRST_STORE="$(awk '{print $1}' <<< "${STORE_NODES}")"
 export MCMASTER_IP="${CLUSTER_SUBNET}.${FIRST_STORE}"
 export L3TAG="${RUN_TAG}"
 "${SCRIPT_DIR}/mc_up.sh" start "${STORE_NODES}" "${MOONCAKE_SEGMENT_SIZE:-64gb}" s2 "${MOONCAKE_DISK_CAP_BYTES:-2950000000000}"
 
-# 2. Launch 6xPP4 Prefill engines
+# 2. Launch 6xPP4 Prefill engines (injects ZMQ KV-events automatically when CACHE_AWARE_ROUTING=1)
 PREFILL_URLS=""
 for n in ${PREFILL_NODES}; do
   "${SCRIPT_DIR}/launch_prefill.sh" "pf-${RUN_TAG}-${n}" "${n}" 240 9000000 0.85 32 &
@@ -39,18 +52,39 @@ for n in ${PREFILL_NODES}; do
 done
 wait
 
-# 3. Launch DEP16 Decode engine
+# 3. Launch DEP16 Decode engine (1800 s readiness budget for cold JIT / RDMA overlap warmup)
 DECODE_RANKS=$(( $(wc -w <<< "${DECODE_NODES}") * 8 ))
-"${SCRIPT_DIR}/launch_decode.sh" "dec-${RUN_TAG}" "${DECODE_RANKS}" "${DECODE_NODES}"   "${DECODE_MAX_RUNNING_PER_RANK:-24}" 8000000 "${PINNED_ACCEPT_LEN:-4.2}" "${DECODE_RESERVED_TOKENS:-8192}"
+"${SCRIPT_DIR}/launch_decode.sh" "dec-${RUN_TAG}" "${DECODE_RANKS}" "${DECODE_NODES}" \
+  "${DECODE_MAX_RUNNING_PER_RANK:-24}" 8000000 "${PINNED_ACCEPT_LEN:-4.2}" "${DECODE_RESERVED_TOKENS:-8192}"
 
-# 4. Flush caches and start sgl-router
-for url in ${PREFILL_URLS}; do
-  curl -sf -X POST -H "Authorization: Bearer ${ADMIN_KEY}" "${url}/flush_cache" >/dev/null
-done
+# 4. Start sgl-router, run 1-request PD smoke check, verify KV-events if cache_aware, then strictly flush caches
 DECODE_NODE0="$(awk '{print $1}' <<< "${DECODE_NODES}")"
 "${SCRIPT_DIR}/launch_router.sh" start "${CLUSTER_SUBNET}.${DECODE_NODE0}" "${PREFILL_URLS}"
 
-# 5. Run official aiperf 0.13.0 AgentX scored window and display results
+if [[ "${CACHE_AWARE_ROUTING}" == "1" ]]; then
+  CLI_CONTAINER="${CLI_CONTAINER:-sglang-cli}"
+  sleep 5
+  sub_cnt="$(docker exec "${CLI_CONTAINER}" grep -a -c "kv-events: subscribing" /work/logs/router.log || true)"
+  nopub_cnt="$(docker exec "${CLI_CONTAINER}" grep -a -c "not publishing" /work/logs/router.log || true)"
+  exp_eng="$(wc -w <<< "${PREFILL_URLS}" | tr -d ' ')"
+  if (( sub_cnt < exp_eng || nopub_cnt > 0 )); then
+    echo "ERROR: cache_aware KV-event subscription check failed (subscribing=${sub_cnt}/${exp_eng}, not_publishing=${nopub_cnt})" >&2
+    exit 1
+  fi
+  echo "[run_e2e] Verified cache_aware router subscribed to ${sub_cnt}/${exp_eng} prefill engines."
+fi
+
+curl -sf -m 120 -X POST "http://127.0.0.1:29000/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${ADMIN_KEY}" \
+  -d "{\"model\": \"${MODEL_PATH:-/root/models/GLM-5.3-Flash-NVFP4}\", \"messages\": [{\"role\": \"user\", \"content\": \"ping\"}], \"max_tokens\": 8}" >/dev/null
+
+for url in ${PREFILL_URLS}; do
+  curl -sf -X POST -H "Authorization: Bearer ${ADMIN_KEY}" "${url}/flush_cache" >/dev/null
+done
+
+# 5. Run official aiperf 0.13.0 AgentX benchmark (built-in spread-primer warm-up + 3,600 s scored window)
+echo "[run_e2e] Starting aiperf 0.13.0 (built-in spread-primer warm-up ~3.2-3.4h + ${BENCHMARK_DURATION:-3600}s scored window)..."
 TOTAL_GPUS=$(( ( $(wc -w <<< "${PREFILL_NODES}") + $(wc -w <<< "${DECODE_NODES}") ) * 8 ))
 "${SCRIPT_DIR}/run_aiperf.sh" run "${RUN_TAG}" "${CONCURRENCY:-1760}" "${BENCHMARK_DURATION:-3600}"
 "${SCRIPT_DIR}/run_aiperf.sh" show "${RUN_TAG}" "${TOTAL_GPUS}"

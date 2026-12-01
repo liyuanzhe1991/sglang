@@ -17,7 +17,10 @@ case "${cmd}" in
   box)
     docker rm -f "${MC_CONTAINER}" >/dev/null 2>&1 || true
     mkdir -p "${HOST_MC_SSD_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/mc"
-    docker run -d --name "${MC_CONTAINER}" --gpus all --network host --ipc host --privileged       --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0       -v "${HOST_WORK_DIR}:/work" -v "${HOST_MC_SSD_DIR}:/ssd" -w /work       -e MC_GID_INDEX=3 --entrypoint sleep "${IMG}" infinity >/dev/null
+    docker run -d --name "${MC_CONTAINER}" --gpus all --network host --ipc host --privileged \
+      --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0 \
+      -v "${HOST_WORK_DIR}:/work" -v "${HOST_MC_SSD_DIR}:/ssd" -w /work \
+      -e MC_GID_INDEX=3 --entrypoint sleep "${IMG}" infinity >/dev/null
     for _ in $(seq 1 20); do docker exec "${MC_CONTAINER}" true 2>/dev/null && break; sleep 1; done
     ;;
   master)
@@ -30,9 +33,32 @@ case "${cmd}" in
     MASTER_IP="${2:?master ip}"
     SUBDIR="${3:-s2}"
     mkdir -p "${HOST_MC_SSD_DIR}/${SUBDIR}" "${HOST_WORK_DIR}/mc"
-    printf '%s
-' "{"local_hostname": "${MY_IP}", "metadata_server": "P2PHANDSHAKE", "master_server_address": "${MASTER_IP}:50051", "protocol": "rdma", "device_name": "${IB_DEVS}", "global_segment_size": "${SEG}", "local_buffer_size": 0, "enable_ssd_offload": true, "ssd_offload_path": "/ssd/${SUBDIR}"}" > "${HOST_WORK_DIR}/mc/mc_store.json"
-    docker exec "${MC_CONTAINER}" bash -c 'sed "s/web.TCPSite(runner, "0.0.0.0", port)/web.TCPSite(runner, "127.0.0.1", port)/" /opt/sglang/lib/python3.12/site-packages/mooncake/mooncake_store_service.py > /work/mc/mc_store_service.py'
+    python3 - "${MY_IP}" "${MASTER_IP}" "${IB_DEVS}" "${SEG}" "${SUBDIR}" "${HOST_WORK_DIR}/mc/mc_store.json" <<'PY'
+import json, pathlib, sys
+my_ip, master_ip, ib_devs, seg, subdir, out_path = sys.argv[1:7]
+cfg = {
+    "local_hostname": my_ip,
+    "metadata_server": "P2PHANDSHAKE",
+    "master_server_address": f"{master_ip}:50051",
+    "protocol": "rdma",
+    "device_name": ib_devs,
+    "global_segment_size": seg,
+    "local_buffer_size": 0,
+    "enable_ssd_offload": True,
+    "ssd_offload_path": f"/ssd/{subdir}",
+}
+text = json.dumps(cfg, indent=2) + "\n"
+json.loads(text)
+pathlib.Path(out_path).write_text(text, encoding="utf-8")
+PY
+    docker exec -i "${MC_CONTAINER}" python3 - <<'PY'
+import pathlib
+src = pathlib.Path("/opt/sglang/lib/python3.12/site-packages/mooncake/mooncake_store_service.py").read_text(encoding="utf-8")
+needle = 'web.TCPSite(runner, "0.0.0.0", port)'
+assert src.count(needle) == 1, f"Expected 1 occurrence of {needle!r}, got {src.count(needle)}"
+dst = src.replace(needle, 'web.TCPSite(runner, "127.0.0.1", port)', 1)
+pathlib.Path("/work/mc/mc_store_service.py").write_text(dst, encoding="utf-8")
+PY
     ENV_FLAGS=()
     for kv in ${MCENV:-}; do ENV_FLAGS+=("-e" "${kv}"); done
     docker exec -d "${ENV_FLAGS[@]}" "${MC_CONTAINER}" bash -c "exec /opt/sglang/bin/python3 /work/mc/mc_store_service.py --config=/work/mc/mc_store.json --port=8081 > /work/logs/mc-store.log 2>&1"
