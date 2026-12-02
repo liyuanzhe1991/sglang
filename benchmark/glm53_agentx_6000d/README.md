@@ -4,9 +4,19 @@ Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4**
 
 ---
 
-## 1. Validated Milestone Results (`12-02-05` Current Best & `12-01-11` Previous Baseline)
+## 1. Validated Milestone Results (`12-02-14` Current Best, `12-02-05`, & `12-01-11`)
 
-### 1.1 Current Best: `12-02-05` (`669.09 tok/s/GPU`, Git Tag `agx-15ms-12-02-05`, `configs/run_12_02_05.env`)
+### 1.1 Current Best: `12-02-14` (`683.43 tok/s/GPU`, Git Tag `agx-15ms-12-02-14`, `configs/run_12_02_14.env`)
+
+- **Throughput**: `27,337.03 output tok/s` across `40 GPUs` (`6 x PP4` Prefill + `DEP16` Decode, **both roles booted from the identical `toklin/glm53-dev` commit**) = **`683.43 tok/s/GPU`** (**`+2.14%`** over `12-02-05`, **`+11.30%`** over `12-01-11`)
+- **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20.0 s)**:
+  - TPOT (`inter_token_latency`) p50: **`13.87 ms`** (p90 `14.62 ms`, `1.88 ms` headroom below SLA)
+  - TTFT (`time_to_first_token`) p90: **`11.92 s`** (p50 `5.81 s`)
+- **Reliability & Compliance (`[AUDIT postrun] COMPLIANT`)**:
+  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, `1,920` lanes, `3,629.87 s` window, `98,322` completed requests), **`0` errors**, **`0` store evictions** (`69.6%` of watermark at window end), **`0` retractions**, **`0` MegaMoE error words**, measured acceptance length **`4.200`** on both decode nodes (`DSEF=0` pure precision-preserving);
+  - Configuration delta vs `12-02-05`: `CHUNK=8192` (`PCK=1`), Mooncake L3 expanded to all 5 in-denominator PD GPU nodes (`MCN="80 86 84 83 82"`, `16.0 TB` total), and concurrency raised from `1,824` to `1,920` lanes.
+
+### 1.2 Milestone `12-02-05` (`669.09 tok/s/GPU`, Git Tag `agx-15ms-12-02-05`, `configs/run_12_02_05.env`)
 
 - **Throughput**: `26,763.42 output tok/s` across `40 GPUs` (`6 x PP4` Prefill + `DEP16` Decode) = **`669.09 tok/s/GPU`** (**`+8.96%`** over `12-01-11`, beating pre-registered predictions `645.37–646.60` floor / `656.32` expected)
 - **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20.0 s)**:
@@ -17,7 +27,7 @@ Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4**
   - Mooncake L3 store strictly on 4 active PD GPU nodes (`3.20 TB/node`, `MCN subseteq PN U DN`);
   - Configuration: `CAP=26 + XS=6` (`32` total slots/rank), `CACHE_AWARE_ROUTING=1` (`8,192`-token threshold, `88.70%` router cache hit), Prefill `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` + `SGLANG_X_KVC_MISS_LOG=1`, Decode `kdaprep` + `dsmall` v3 + `rdmaovl` v2 + `idxdec` v2.
 
-### 1.2 Previous Baseline: `12-01-11` (`fx2d`, `614.07 tok/s/GPU`, `configs/fx2d_baseline.env`)
+### 1.3 Initial Clean Baseline: `12-01-11` (`fx2d`, `614.07 tok/s/GPU`, `configs/fx2d_baseline.env`)
 
 - **Throughput**: `24,562.80 output tok/s` across `40 GPUs` (3 Prefill nodes `6 x PP4` + 2 Decode nodes `DEP16`) = **`614.07 tok/s/GPU`**
 - **Latency**: TPOT p50 **`15.10 ms`** (p90 `15.64 ms`), TTFT p90 **`11.40 s`** (p50 `5.32 s`), `1,760` lanes, `0` errors, `0` retractions, Mooncake L3 `2.95 TB/node` strictly on active PD GPU nodes, golden acceptance length **`4.20`**.
@@ -79,12 +89,16 @@ Expected calibration output on `ft-ctl-r8` (block 6, BF16 shared expert): **`4.2
    - `CACHE_AWARE_ROUTING=0` (used in `12-01-11`): launches Prefill without ZMQ KV-event publishers and starts `sgl-router` with `--policy session_aware --session-id-header x-session-id --session-idle-secs 14400`.
    - `CACHE_AWARE_ROUTING=1` (used in `12-02-05`): `launch_prefill.sh` automatically injects `--kv-events-config` (`tcp://*:5557/5558` on engine `a`, `tcp://*:5567/5568` on engine `b`), `launch_router.sh` switches to `--policy cache_aware --cache-affinity-min-matched-tokens 8192` (omitting incompatible session-stickiness flags), and `run_e2e.sh` verifies all Prefill ZMQ publishers are subscribed before starting `aiperf`.
 
-### 3.3 Run Full 40-GPU AgentX End-to-End Benchmark (`12-01-11` / `12-02-05`)
+### 3.3 Run Full 40-GPU AgentX End-to-End Benchmark (`12-02-14` / `12-02-05` / `12-01-11`)
 
 ```bash
 export ADMIN_KEY="<your-admin-api-key>"
 
-# Reproduce 12-02-05 validated record (669.09 tok/s/GPU, tag agx-15ms-12-02-05):
+# Reproduce current best 12-02-14 record (683.43 tok/s/GPU, tag agx-15ms-12-02-14):
+source configs/run_12_02_14.env
+./scripts/run_e2e.sh 12-02-14-repro
+
+# Reproduce 12-02-05 milestone (669.09 tok/s/GPU, tag agx-15ms-12-02-05):
 source configs/run_12_02_05.env
 ./scripts/run_e2e.sh 12-02-05-repro
 
