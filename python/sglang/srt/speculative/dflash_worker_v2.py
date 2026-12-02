@@ -577,6 +577,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self._backend_uses_draft_ring: bool = False
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
@@ -929,7 +930,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
-        backend_uses_draft_ring = (
+        self._backend_uses_draft_ring = (
             self.draft_kv_ring is not None
             and hasattr(self.draft_model_runner.attn_backend, "set_draft_kv_ring")
             and (
@@ -937,7 +938,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 or self.draft_kv_ring.base > 1
             )
         )
-        if backend_uses_draft_ring:
+        if self._backend_uses_draft_ring:
             # A prefill-only row ring (base == 1 on fa4) never runs draft
             # attention; only MLA rings or the decode fa4 page ring bind here.
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
@@ -958,7 +959,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             )
             if self._pp_prefill_stage or (
-                self.draft_kv_ring is not None and not backend_uses_draft_ring
+                self.draft_kv_ring is not None and not self._backend_uses_draft_ring
             ):
                 # Prefill only materializes draft KV; there is no draft decode.
                 capture_decode_cuda_graph = False
