@@ -4,30 +4,23 @@ Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4**
 
 ---
 
-## 1. Validated Baseline (`12-01-11`) & Production Run (`12-02-05`) Summary
+## 1. Validated Milestone Results (`12-02-05` Current Best & `12-01-11` Previous Baseline)
 
-### 1.1 `12-01-11` (`fx2d`) Validated Baseline (`configs/fx2d_baseline.env`)
+### 1.1 Current Best: `12-02-05` (`669.09 tok/s/GPU`, Git Tag `agx-15ms-12-02-05`, `configs/run_12_02_05.env`)
+
+- **Throughput**: `26,763.42 output tok/s` across `40 GPUs` (`6 x PP4` Prefill + `DEP16` Decode) = **`669.09 tok/s/GPU`** (**`+8.96%`** over `12-01-11`, beating pre-registered predictions `645.37–646.60` floor / `656.32` expected)
+- **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20.0 s)**:
+  - TPOT (`inter_token_latency`) p50: **`13.80 ms`** (p90 `14.60 ms`, `-1.30 ms` faster than `12-01-11`)
+  - TTFT (`time_to_first_token`) p90: **`11.06 s`** (p50 **`3.25 s`**, `-38.8%` vs `12-01-11`)
+- **Reliability & Compliance (`[AUDIT postrun] COMPLIANT`)**:
+  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, dataset `semianalysisai/cc-traces-weka-062126`, seed `20260707`, `1,824` lanes, `3,629.5 s` window, `96,544` completed requests), **`0` errors**, **`0` store evictions**, **`0` retractions**, **`0` MegaMoE error words**, measured acceptance length **`4.200`** on both decode nodes (`DSEF=0` pure precision-preserving);
+  - Mooncake L3 store strictly on 4 active PD GPU nodes (`3.20 TB/node`, `MCN subseteq PN U DN`);
+  - Configuration: `CAP=26 + XS=6` (`32` total slots/rank), `CACHE_AWARE_ROUTING=1` (`8,192`-token threshold, `88.70%` router cache hit), Prefill `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` + `SGLANG_X_KVC_MISS_LOG=1`, Decode `kdaprep` + `dsmall` v3 + `rdmaovl` v2 + `idxdec` v2.
+
+### 1.2 Previous Baseline: `12-01-11` (`fx2d`, `614.07 tok/s/GPU`, `configs/fx2d_baseline.env`)
 
 - **Throughput**: `24,562.80 output tok/s` across `40 GPUs` (3 Prefill nodes `6 x PP4` + 2 Decode nodes `DEP16`) = **`614.07 tok/s/GPU`**
-- **Latency (SLA: TPOT p50 <= 15.75 ms, TTFT p90 <= 20 s)**:
-  - TPOT (`inter_token_latency`) p50: **`15.10 ms`** (p90 `15.64 ms`)
-  - TTFT (`time_to_first_token`) p90: **`11.40 s`** (p50 `5.32 s`)
-- **Reliability & Compliance**:
-  - `aiperf 0.13.0` (`inferencex-agentx-mvp`, dataset `semianalysisai/cc-traces-weka-062126`, seed `20260707`, `1,760` lanes, `3,600 s` window), `0` errors, `0` retractions;
-  - Mooncake L3 store deployed **strictly on active PD GPU nodes** (`MCN subseteq PN U DN`, `2.95 TB/node`);
-  - Golden acceptance length **`4.20`** calibrated on SPEED-Bench coding (70 prompts, concurrency 1, `T=1.0, top_p=0.95`) on the identical precision stack.
-
-### 1.2 `12-02-05` Precision-Preserving Production Run (`configs/run_12_02_05.env`)
-
-- **Configuration Delta vs `12-01-11`**:
-  - **Topology & Store**: `6 x PP4` (`CHUNK=4096`) + `DEP16` (`40 GPUs`), Mooncake L3 on 4 in-cluster PD nodes (`3.20 TB/node` = `3,200,000,000,000` B);
-  - **Concurrency & Decode Slots**: `LANES=1824` (`CONCURRENCY=1824`), `CAP=26` running + `XS=6` extra slots (`32` total slots/rank), `DECODE_READY_TIMEOUT=1800`, pinned golden acceptance length `4.20`, pure precision-preserving (`DSEF=0`);
-  - **Routing**: `CACHE_AWARE_ROUTING=1` (`--policy cache_aware --cache-affinity-min-matched-tokens 8192` + Prefill ZMQ KV events on `:5557/5558` and `:5567/5568`);
-  - **Prefill Switches**: `12-01-11` KDA-FI 3-on + `SGLANG_X_DFLASH_RING_KEPT_ROWS=2` + `SGLANG_X_KVC_MISS_LOG=1`;
-  - **Decode Switches**: `12-01-11` (`dsawide` + `fastids`) + `SGLANG_X_KDA_VERIFY_PREP=1` + `n2_dsmall` v3 (`SGLANG_X_DSA_SKIP_EMPTY_ROPE_CAT=1`, `SGLANG_X_UNIT_TEMP_SKIP=1`, `SGLANG_X_EPLB_PAD_MASK=1`, `SGLANG_X_KDA_SKIP_VALID_CMP=1`) + `SGLANG_X_RDMA_ALLOW_OVERLAP=1` + `SGLANG_X_DSA_DEC_NATIVE_INDEXER=1` (v2).
-- **Pre-registered Throughput Prediction**:
-  - Conservative floor replay: **`645.37–646.60 tok/s/GPU`** (`+5.1%` to `+5.3%` over `614.07`);
-  - Expected with DEP16 L2-adaptive synchronized indexer schedule active: **`656.32 tok/s/GPU`** (`+6.88%`).
+- **Latency**: TPOT p50 **`15.10 ms`** (p90 `15.64 ms`), TTFT p90 **`11.40 s`** (p50 `5.32 s`), `1,760` lanes, `0` errors, `0` retractions, Mooncake L3 `2.95 TB/node` strictly on active PD GPU nodes, golden acceptance length **`4.20`**.
 
 ---
 
@@ -91,9 +84,9 @@ Expected calibration output on `ft-ctl-r8` (block 6, BF16 shared expert): **`4.2
 ```bash
 export ADMIN_KEY="<your-admin-api-key>"
 
-# Reproduce 12-02-05 production run (predicted 645.37-646.60 floor / 656.32 expected tok/s/GPU):
+# Reproduce 12-02-05 validated record (669.09 tok/s/GPU, tag agx-15ms-12-02-05):
 source configs/run_12_02_05.env
-./scripts/run_e2e.sh 12-02-05
+./scripts/run_e2e.sh 12-02-05-repro
 
 # Or reproduce 12-01-11 (fx2d) baseline (614.07 tok/s/GPU):
 source configs/fx2d_baseline.env
