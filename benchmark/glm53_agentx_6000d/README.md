@@ -38,8 +38,9 @@ Self-contained reproduction guide and launch scripts for **GLM-5.3-Flash-NVFP4**
    - 1 stateless CPU host for `sgl-router` and `aiperf 0.13.0` client.
 2. **Container Image & Overlays**:
    - Base image: `lmsysorg/sglang:nightly-dev-cu13-20261117-25c1c439`;
-   - Checkout this unified branch (`toklin/glm53-dev`) at `/root/glm53-wideep/sglang` on each GPU node (mounted at `/work/sglang` in the container, `PYTHONPATH=/work/sglang/python`);
-   - Place the FlashInfer RDMA MoE all-to-all overlay under `/root/glm53-wideep/overlay_rdma/` (installed automatically at container boot by `scripts/node_engine.sh box`) and the SM120 DeepGEMM MegaMoE kernel under `/root/glm53-wideep/dgk/`.
+   - Checkout this unified branch (`toklin/glm53-dev`) at `/root/glm53-wideep/sglang` on each GPU node (mounted at `/work/sglang` in the container, `PYTHONPATH=/work/sglang/python`; `scripts/node_engine.sh box` automatically populates prebuilt Rust/C++ `*.so` extensions from the container image into a fresh git checkout if absent);
+   - Place the FlashInfer RDMA MoE all-to-all overlay under `/root/glm53-wideep/overlay_rdma/` (installed automatically at container boot by `scripts/node_engine.sh box`) and the SM120 DeepGEMM MegaMoE kernel under `/root/glm53-wideep/dgk/`;
+   - Default PD bootstrap ports use `9200`/`9201` on Prefill (`PREFILL_BOOTSTRAP_PORT_A/B`) and `8998` on Decode to avoid colliding with Prometheus `node_exporter` (`:9100`).
 3. **Model Weights & Static Expert Placement**:
    - Target model: `/root/models/GLM-5.3-Flash-NVFP4`;
    - Draft model: `/root/glm53-wideep/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8` (`/work/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8` in container);

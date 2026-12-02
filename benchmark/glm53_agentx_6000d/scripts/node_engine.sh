@@ -9,8 +9,9 @@ HOST_WORK_DIR="${HOST_WORK_DIR:-/root/glm53-wideep}"
 HOST_MODEL_DIR="${HOST_MODEL_DIR:-/root/models}"
 HOST_L3_DIR="${HOST_L3_DIR:-/data/sglang-l3}"
 MODEL_PATH="${MODEL_PATH:-/root/models/GLM-5.3-Flash-NVFP4}"
-NET_IFACE="${NET_IFACE:-bond0}"
+NET_IFACE="${NET_IFACE:-$(ip route show default 2>/dev/null | awk '{print $5}' | head -n 1 || echo bond0)}"
 IB_DEVS="${IB_DEVS:-mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8}"
+SGLANG_PY="${SGLANG_PY:-/work/sglang/python}"
 
 MY_IP="$(ip -4 -o addr show "${NET_IFACE}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || hostname -I | awk '{print $1}')"
 cmd="${1:-}"
@@ -43,6 +44,20 @@ case "${cmd}" in
         echo "flashinfer RDMA overlay installed into $d"
       '
     fi
+    # Populate prebuilt C/Rust extension .so binaries into a fresh git checkout if absent.
+    # Use `python3 -I` so `/work/sglang` in cwd is not shadowed as a PEP 420 namespace package.
+    docker exec -e "SGLANG_PY=${SGLANG_PY}" "${CONTAINER_NAME}" bash -c '
+      if [[ -d "${SGLANG_PY}/sglang" ]]; then
+        img_root=$(python3 -I -c "import pathlib, sglang; print(pathlib.Path(sglang.__file__).resolve().parents[1])")
+        if [[ -n "${img_root}" && "${img_root}" != "${SGLANG_PY}" ]]; then
+          cd "${img_root}"
+          for so in $(find sglang -name "*.so"); do
+            mkdir -p "$(dirname "${SGLANG_PY}/${so}")"
+            [[ -f "${SGLANG_PY}/${so}" ]] || cp -p "${so}" "${SGLANG_PY}/${so}"
+          done
+        fi
+      fi
+    '
     ;;
 
   serve-prefill)

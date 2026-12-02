@@ -85,10 +85,13 @@ BASE_ARGS="--max-running-requests ${BMAX} --cuda-graph-max-bs-decode ${BMAX} --d
 
 ALL_ENV="${COMMON_ENV} ${PP_ENV} ${OPT_ENV} ${DFLASH_ENV} ${MC_ENV} ${PREFILL_EXTRA_ENV:-}"
 
-ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30000 BASE_GPU=0 KV_EVENTS_PORT_PAIR='${KVEV_A}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-a pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port 9100 ${L3_ARGS_A} ${PREFILL_EXTRA_ARGS:-}"
+PREFILL_BOOTSTRAP_PORT_A="${PREFILL_BOOTSTRAP_PORT_A:-9200}"
+PREFILL_BOOTSTRAP_PORT_B="${PREFILL_BOOTSTRAP_PORT_B:-9201}"
+
+ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30000 BASE_GPU=0 KV_EVENTS_PORT_PAIR='${KVEV_A}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-a pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_A} ${L3_ARGS_A} ${PREFILL_EXTRA_ARGS:-}"
 if [[ "${SKIP_ENGINE_B:-0}" != "1" ]]; then
   sleep 10
-  ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30300 BASE_GPU=4 KV_EVENTS_PORT_PAIR='${KVEV_B}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-b pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port 9101 ${L3_ARGS_B} ${PREFILL_EXTRA_ARGS:-}"
+  ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30300 BASE_GPU=4 KV_EVENTS_PORT_PAIR='${KVEV_B}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-b pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_B} ${L3_ARGS_B} ${PREFILL_EXTRA_ARGS:-}"
 fi
 
 ssh -n ${SSH_OPTS} "root@${IP}" "bash ${HOST_WORK_DIR}/scripts/wait_ready.sh ${HOST_WORK_DIR}/logs/${TAG}-a.node0.log ${READY_TIMEOUT_SECS} 30000"
