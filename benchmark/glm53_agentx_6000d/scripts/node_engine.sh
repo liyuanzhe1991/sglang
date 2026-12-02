@@ -20,12 +20,13 @@ shift || true
 case "${cmd}" in
   box)
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-    mkdir -p "${HOST_L3_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec"
+    mkdir -p "${HOST_L3_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec" "${HOST_WORK_DIR}/jit_cache"
     docker run -d --name "${CONTAINER_NAME}" --gpus all --network host --ipc host --privileged \
       --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0 \
       -v "${HOST_MODEL_DIR}:/root/models:ro" \
       -v "${HOST_WORK_DIR}:/work" \
       -v "${HOST_L3_DIR}:/l3" \
+      -v "${HOST_WORK_DIR}/jit_cache:/root/.cache" \
       -w /work \
       -e "SGLANG_HOST_IP=${MY_IP}" -e "HOST_IP=${MY_IP}" \
       -e "NCCL_SOCKET_IFNAME=${NET_IFACE}" -e "GLOO_SOCKET_IFNAME=${NET_IFACE}" \
