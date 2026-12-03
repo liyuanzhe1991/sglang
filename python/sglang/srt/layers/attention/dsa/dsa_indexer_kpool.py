@@ -69,6 +69,214 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
+import os as _x_hyb_os
+
+_x_hyb_raw = _x_hyb_os.environ.get("SGLANG_X_PF_HYBRID_FP4_IDX", "0").strip()
+_X_PF_HYBRID_FP4_C = (
+    2048 if _x_hyb_raw == "1" else (int(_x_hyb_raw) if _x_hyb_raw.isdigit() else 0)
+)
+_X_PF_HYBRID_FP4_MIN_KEYS = int(
+    _x_hyb_os.environ.get("SGLANG_X_PF_HYBRID_FP4_MIN_KEYS", "4096")
+)
+_x_pf_hyb_fp4_logged = False
+_x_pf_hyb_kernels = None
+
+
+def _x_get_pf_hyb_kernels():
+    global _x_pf_hyb_kernels
+    if _x_pf_hyb_kernels is not None:
+        return _x_pf_hyb_kernels
+
+    import triton as _xt
+    import triton.language as _xtl
+    from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+        _ceil_ue8m0_exp,
+        _fp4_e2m1_code_rne,
+    )
+
+    @_xt.jit(do_not_specialize=["M", "OUT_M"])
+    def _quant_fp8_to_fp4_kern(
+        src_ptr,
+        sc_ptr,
+        out_fp4,
+        out_sf,
+        M,
+        OUT_M,
+        src_stride_m,
+        HAS_SCALE: _xtl.constexpr,
+        BLOCK_M: _xtl.constexpr,
+    ):
+        group = _xtl.program_id(0) * BLOCK_M * 4 + _xtl.arange(0, BLOCK_M * 4)
+        row_id = group // 4
+        grp_in_row = group % 4
+        in_src = row_id < M
+        in_out = row_id < OUT_M
+        offs = grp_in_row[:, None] * 32 + _xtl.arange(0, 32)[None, :]
+        vals = _xtl.load(
+            src_ptr + row_id[:, None].to(_xtl.int64) * src_stride_m + offs,
+            mask=in_src[:, None],
+            other=0.0,
+        ).to(_xtl.float32)
+        if HAS_SCALE:
+            rsc = _xtl.load(sc_ptr + row_id, mask=in_src, other=1.0).to(_xtl.float32)
+            vals = vals * rsc[:, None]
+        amax = _xtl.max(_xtl.abs(vals), axis=1)
+        exp = _ceil_ue8m0_exp(_xtl.maximum(amax / 6.0, 1.0e-4))
+        scale = (exp << 23).to(_xtl.float32, bitcast=True)
+        v0, v1 = _xtl.split(_xtl.reshape(vals / scale[:, None], (BLOCK_M * 4, 16, 2)))
+        c0 = _fp4_e2m1_code_rne(v0)
+        c1 = _fp4_e2m1_code_rne(v1)
+        packed = ((c0 & 0x0F) | ((c1 & 0x0F) << 4)).to(_xtl.int8, bitcast=True)
+        _xtl.store(
+            out_fp4 + group[:, None].to(_xtl.int64) * 16 + _xtl.arange(0, 16)[None, :],
+            packed,
+            mask=in_out[:, None],
+        )
+        shifts = _xtl.arange(0, 4) * 8
+        packed_sf = _xtl.sum(
+            _xtl.reshape(exp.to(_xtl.uint32), (BLOCK_M, 4)) << shifts[None, :], axis=1
+        )
+        tok_id = _xtl.program_id(0) * BLOCK_M + _xtl.arange(0, BLOCK_M)
+        _xtl.store(out_sf + tok_id, packed_sf.to(_xtl.int32), mask=tok_id < OUT_M)
+
+    @_xt.jit(do_not_specialize=["M"])
+    def _rescore_cand_fp8_kern(
+        q_ptr,
+        w_ptr,
+        k_ptr,
+        ksc_ptr,
+        cand_ptr,
+        ks_ptr,
+        ke_ptr,
+        out_ptr,
+        M,
+        q_stride_m,
+        q_stride_h,
+        k_stride_k,
+        cand_stride_m,
+        C: _xtl.constexpr,
+        BLOCK_C: _xtl.constexpr,
+    ):
+        row = _xtl.program_id(0)
+        row_i64 = row.to(_xtl.int64)
+        offs_h = _xtl.arange(0, 32)
+        offs_d = _xtl.arange(0, 128)
+        q_tile = _xtl.load(
+            q_ptr
+            + row_i64 * q_stride_m
+            + offs_h[:, None] * q_stride_h
+            + offs_d[None, :]
+        )
+        w_vec = _xtl.load(w_ptr + row_i64 * 32 + offs_h)
+        ks_val = _xtl.load(ks_ptr + row_i64).to(_xtl.int32)
+        ke_val = _xtl.load(ke_ptr + row_i64).to(_xtl.int32)
+
+        for c0 in range(0, C, BLOCK_C):
+            offs_c = c0 + _xtl.arange(0, BLOCK_C)
+            c_loc = _xtl.load(cand_ptr + row_i64 * cand_stride_m + offs_c).to(
+                _xtl.int32
+            )
+            g_idx = ks_val + c_loc
+            valid = (c_loc >= 0) & (g_idx >= ks_val) & (g_idx < ke_val)
+            safe_idx = _xtl.where(valid, g_idx, 0).to(_xtl.int64)
+            k_tile = _xtl.load(
+                k_ptr + safe_idx[:, None] * k_stride_k + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            k_sc = _xtl.load(ksc_ptr + safe_idx, mask=valid, other=0.0)
+            dots = _xtl.dot(q_tile, _xtl.trans(k_tile))
+            relu_dots = _xtl.maximum(dots, 0.0) * k_sc[None, :]
+            scores = _xtl.sum(relu_dots * w_vec[:, None], axis=0)
+            scores = _xtl.where(valid, scores, float("-inf"))
+            _xtl.store(out_ptr + row_i64 * cand_stride_m + offs_c, scores)
+
+    @_xt.jit(do_not_specialize=["M"])
+    def _expand_sel_groups_kern(
+        sel_ptr,
+        pool_lens_ptr,
+        seq_lens_ptr,
+        pt_ptr,
+        pt_row_idx_ptr,
+        offsets_ptr,
+        out_ptr,
+        sel_stride_m,
+        pt_stride_0,
+        pt_stride_1,
+        out_stride_m,
+        GROUP_TOPK: _xtl.constexpr,
+        POOL_SIZE: _xtl.constexpr,
+        OUT_COLS: _xtl.constexpr,
+        PT_COLS: _xtl.constexpr,
+        HAS_SEQ_LENS: _xtl.constexpr,
+        HAS_PAGE_TABLE: _xtl.constexpr,
+        HAS_PT_ROW_IDX: _xtl.constexpr,
+        HAS_TOPK_OFFSETS: _xtl.constexpr,
+        BLOCK_COLS: _xtl.constexpr,
+    ):
+        row = _xtl.program_id(0)
+        cols = _xtl.arange(0, BLOCK_COLS)
+        mask = cols < OUT_COLS
+
+        pool_len = _xtl.load(pool_lens_ptr + row).to(_xtl.int32)
+        valid_groups = _xtl.minimum(_xtl.maximum(pool_len, 0), GROUP_TOPK)
+        history_len = valid_groups * POOL_SIZE
+
+        is_history = cols < history_len
+        grp_slot = _xtl.minimum(cols // POOL_SIZE, GROUP_TOPK - 1)
+        sub_tok = cols % POOL_SIZE
+        grp_id = _xtl.load(
+            sel_ptr + row.to(_xtl.int64) * sel_stride_m + grp_slot,
+            mask=mask & is_history,
+            other=-1,
+        ).to(_xtl.int32)
+        hist_valid = is_history & (grp_id >= 0) & (grp_id < pool_len)
+        logical_tok = grp_id * POOL_SIZE + sub_tok
+
+        if HAS_SEQ_LENS:
+            seq_len = _xtl.load(seq_lens_ptr + row).to(_xtl.int32)
+            tail_start = _xtl.maximum(pool_len, 0) * POOL_SIZE
+            tail_count = _xtl.maximum(seq_len - tail_start, 0)
+            tail_offset = cols - history_len
+            is_tail = (
+                (tail_offset >= 0)
+                & (tail_offset < tail_count)
+                & (tail_offset < (POOL_SIZE - 1))
+            )
+            logical_tok = _xtl.where(is_tail, tail_start + tail_offset, logical_tok)
+            tok_valid = hist_valid | is_tail
+        else:
+            tok_valid = hist_valid
+
+        out_val = logical_tok
+        if HAS_PAGE_TABLE:
+            pt_row = (
+                _xtl.load(pt_row_idx_ptr + row).to(_xtl.int64)
+                if HAS_PT_ROW_IDX
+                else row.to(_xtl.int64)
+            )
+            safe_col = _xtl.minimum(_xtl.maximum(logical_tok, 0), PT_COLS - 1)
+            out_val = _xtl.load(
+                pt_ptr + pt_row * pt_stride_0 + safe_col * pt_stride_1,
+                mask=mask & tok_valid,
+                other=-1,
+            ).to(_xtl.int32)
+        elif HAS_TOPK_OFFSETS:
+            off = _xtl.load(offsets_ptr + row).to(_xtl.int32)
+            out_val = logical_tok + off
+
+        out_val = _xtl.where(tok_valid, out_val, -1)
+        _xtl.store(
+            out_ptr + row.to(_xtl.int64) * out_stride_m + cols, out_val, mask=mask
+        )
+
+    _x_pf_hyb_kernels = (
+        _quant_fp8_to_fp4_kern,
+        _rescore_cand_fp8_kern,
+        _expand_sel_groups_kern,
+    )
+    return _x_pf_hyb_kernels
+
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
     return envs.SGLANG_DSA_FUSE_TOPK.get() and not getattr(
@@ -1171,6 +1379,41 @@ class IndexerKPool(MultiPlatformOp):
         row_chunks: Tuple[slice, ...],
         out_rows: Optional[int],
     ) -> torch.Tensor:
+        if (
+            _X_PF_HYBRID_FP4_C >= 512
+            and (_X_PF_HYBRID_FP4_C % 64 == 0)
+            and _X_PF_HYBRID_FP4_C <= 2048
+            and kv_fp8 is not None
+            and is_cuda()
+            and not is_hip()
+            and not capture_mode.is_capture_mode
+            and not torch.cuda.is_current_stream_capturing()
+            and self.index_kpool == 4
+            and self.index_topk == 2048
+            and self.head_dim == 128
+            and q_fp8.ndim == 3
+            and q_fp8.shape[1] == 32
+            and kv_fp8[0].shape[0] >= _X_PF_HYBRID_FP4_MIN_KEYS
+            and q_fp8.shape[0] > 0
+            and len(row_chunks) > 0
+            and (row_chunks[-1].stop - row_chunks[0].start) > 0
+        ):
+            return self._x_kpool_topk_by_row_chunks_hybrid_fp4(
+                q_fp8=q_fp8,
+                weights=weights,
+                kv_fp8=kv_fp8,
+                logits_starts=logits_starts,
+                logits_ends=logits_ends,
+                pool_lens=pool_lens,
+                seq_lens=seq_lens,
+                page_table=page_table,
+                page_table_row_index=page_table_row_index,
+                topk_offsets=topk_offsets,
+                topk_row_starts=topk_row_starts,
+                row_chunks=row_chunks,
+                out_rows=out_rows,
+            )
+
         # Each row's top-k reads only its own logits row, pooled length and
         # page-table row, so row chunks select the same pages as one pass.
         single_chunk = len(row_chunks) == 1
@@ -1229,6 +1472,256 @@ class IndexerKPool(MultiPlatformOp):
             topk_result[rows] = topk_chunk
         assert topk_result is not None
         return topk_result
+
+    def _x_kpool_topk_by_row_chunks_hybrid_fp4(
+        self,
+        *,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        logits_starts: Optional[torch.Tensor],
+        logits_ends: torch.Tensor,
+        pool_lens: torch.Tensor,
+        seq_lens: Optional[torch.Tensor],
+        page_table: Optional[torch.Tensor],
+        page_table_row_index: Optional[torch.Tensor],
+        topk_offsets: Optional[torch.Tensor],
+        topk_row_starts: Optional[torch.Tensor],
+        row_chunks: Tuple[slice, ...],
+        out_rows: Optional[int],
+    ) -> torch.Tensor:
+        import triton as _xt
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
+
+        global _x_pf_hyb_fp4_logged
+        assert logits_starts is not None
+        k_fp8, k_scale = kv_fp8
+        num_k = int(k_fp8.shape[0])
+        k_pad = ((num_k + 127) // 128) * 128
+        cand_c = _X_PF_HYBRID_FP4_C
+        device = q_fp8.device
+
+        if not _x_pf_hyb_fp4_logged:
+            _x_pf_hyb_fp4_logged = True
+            _msg = (
+                "SGLANG_X_PF_HYBRID_FP4_IDX active: C=%d min_keys=%d first_call=(layer=%d, q_rows=%d, k_rows=%d)"
+                % (
+                    cand_c,
+                    _X_PF_HYBRID_FP4_MIN_KEYS,
+                    int(getattr(self, "layer_id", -1)),
+                    int(q_fp8.shape[0]),
+                    num_k,
+                )
+            )
+            logger.warning("%s", _msg)
+            print(f"[PID={_x_hyb_os.getpid()}] {_msg}", flush=True)
+
+        q_kern, rescore_kern, expand_kern = _x_get_pf_hyb_kernels()
+
+        # Transient FP4 pooled-key buffer (covers all HiCache LoadBack + prior/current chunk keys; freed on exit)
+        k_fp4 = torch.empty((k_pad, 64), dtype=torch.int8, device=device)
+        k_sf = torch.empty((k_pad,), dtype=torch.int32, device=device)
+        q_kern[((k_pad + 7) // 8,)](
+            k_fp8,
+            k_scale,
+            k_fp4,
+            k_sf,
+            num_k,
+            k_pad,
+            k_fp8.stride(0),
+            HAS_SCALE=True,
+            BLOCK_M=8,
+            num_warps=4,
+        )
+
+        single_chunk = len(row_chunks) == 1
+        topk_result = None
+        out_cols = self.index_topk + (
+            self.index_kpool - 1 if seq_lens is not None else 0
+        )
+        block_cols = _xt.next_power_of_2(out_cols)
+
+        try:
+            for rows in row_chunks:
+                m = int(rows.stop - rows.start)
+                chunk_out_rows = (
+                    (m if out_rows is None else int(out_rows)) if single_chunk else m
+                )
+                if m <= 0:
+                    topk_chunk = torch.full(
+                        (chunk_out_rows, out_cols), -1, dtype=torch.int32, device=device
+                    )
+                else:
+                    q_sub = q_fp8[rows].contiguous()
+                    w_sub = weights[rows].contiguous()
+                    ks_sub = logits_starts[rows].to(torch.int32).contiguous()
+                    ke_sub = logits_ends[rows].to(torch.int32).contiguous()
+                    pl_sub = pool_lens[rows].to(torch.int32).contiguous()
+
+                    nq = m * 32
+                    q_fp4 = torch.empty((nq, 64), dtype=torch.int8, device=device)
+                    q_sf = torch.empty((nq,), dtype=torch.int32, device=device)
+                    q_kern[((nq + 7) // 8,)](
+                        q_sub.view(nq, 128),
+                        q_sf,
+                        q_fp4,
+                        q_sf,
+                        nq,
+                        nq,
+                        128,
+                        HAS_SCALE=False,
+                        BLOCK_M=8,
+                        num_warps=4,
+                    )
+
+                    l4 = deep_gemm.fp8_fp4_mqa_logits(
+                        (q_fp4.view(m, 32, 64), q_sf.view(m, 32)),
+                        (k_fp4, k_sf),
+                        w_sub,
+                        ks_sub,
+                        ke_sub,
+                        clean_logits=False,
+                    )
+                    del q_fp4, q_sf
+
+                    cand_lens = (ke_sub - ks_sub).clamp(min=0).to(torch.int32)
+                    zero_offs = torch.zeros_like(cand_lens)
+                    cand_local = torch.empty(
+                        (m, cand_c), dtype=torch.int32, device=device
+                    )
+                    topk_transform_ragged_v2(
+                        l4,
+                        cand_lens,
+                        out_offsets=zero_offs,
+                        out_indices=cand_local,
+                        row_starts=ks_sub,
+                    )
+                    del l4
+
+                    rescored = torch.empty(
+                        (m, cand_c), dtype=torch.float32, device=device
+                    )
+                    rescore_kern[(m,)](
+                        q_sub,
+                        w_sub,
+                        k_fp8,
+                        k_scale,
+                        cand_local,
+                        ks_sub,
+                        ke_sub,
+                        rescored,
+                        m,
+                        q_sub.stride(0),
+                        q_sub.stride(1),
+                        k_fp8.stride(0),
+                        cand_local.stride(0),
+                        C=cand_c,
+                        BLOCK_C=64,
+                        num_warps=4,
+                    )
+
+                    valid_c = torch.minimum(
+                        cand_lens, torch.full_like(cand_lens, cand_c)
+                    )
+                    top512_pos = torch.empty((m, 512), dtype=torch.int32, device=device)
+                    topk_transform_ragged_v2(
+                        rescored,
+                        valid_c,
+                        out_offsets=zero_offs,
+                        out_indices=top512_pos,
+                        row_starts=zero_offs,
+                    )
+                    del rescored
+
+                    base_sub = _slice_rows(tensor=topk_row_starts, rows=rows)
+                    row_off = (
+                        (ks_sub - base_sub.to(torch.int32))
+                        if base_sub is not None
+                        else ks_sub
+                    )
+                    gathered_loc = cand_local.gather(1, top512_pos.clamp(min=0).long())
+                    sel_local = (
+                        torch.where(
+                            top512_pos >= 0,
+                            gathered_loc + row_off[:, None],
+                            -1,
+                        )
+                        .to(torch.int32)
+                        .contiguous()
+                    )
+                    del cand_local, top512_pos, gathered_loc
+
+                    sl_sub = _slice_rows(tensor=seq_lens, rows=rows)
+                    pt_sub = (
+                        page_table
+                        if page_table_row_index is not None
+                        else _slice_rows(tensor=page_table, rows=rows)
+                    )
+                    ridx_sub = _slice_rows(tensor=page_table_row_index, rows=rows)
+                    off_sub = _slice_rows(tensor=topk_offsets, rows=rows)
+                    if off_sub is not None and off_sub.ndim == 2:
+                        off_sub = off_sub.squeeze(1)
+
+                    if chunk_out_rows == m:
+                        topk_chunk = torch.empty(
+                            (m, out_cols), dtype=torch.int32, device=device
+                        )
+                    else:
+                        topk_chunk = torch.full(
+                            (chunk_out_rows, out_cols),
+                            -1,
+                            dtype=torch.int32,
+                            device=device,
+                        )
+
+                    has_sl = sl_sub is not None
+                    has_pt = pt_sub is not None
+                    has_ridx = ridx_sub is not None
+                    has_off = (not has_pt) and (off_sub is not None)
+                    pt_arg = pt_sub if has_pt else topk_chunk
+
+                    expand_kern[(m,)](
+                        sel_local,
+                        pl_sub,
+                        sl_sub.to(torch.int32) if has_sl else pl_sub,
+                        pt_arg,
+                        ridx_sub.to(torch.int32) if has_ridx else pl_sub,
+                        off_sub.to(torch.int32) if has_off else pl_sub,
+                        topk_chunk,
+                        sel_local.stride(0),
+                        pt_arg.stride(0),
+                        pt_arg.stride(1),
+                        topk_chunk.stride(0),
+                        GROUP_TOPK=512,
+                        POOL_SIZE=4,
+                        OUT_COLS=out_cols,
+                        PT_COLS=int(pt_arg.shape[1]),
+                        HAS_SEQ_LENS=has_sl,
+                        HAS_PAGE_TABLE=has_pt,
+                        HAS_PT_ROW_IDX=has_ridx,
+                        HAS_TOPK_OFFSETS=has_off,
+                        BLOCK_COLS=block_cols,
+                        num_warps=4,
+                    )
+                    del sel_local
+
+                if single_chunk:
+                    return topk_chunk
+                if topk_result is None:
+                    num_out_rows = (
+                        row_chunks[-1].stop if out_rows is None else int(out_rows)
+                    )
+                    topk_result = torch.full(
+                        (num_out_rows, topk_chunk.shape[1]),
+                        -1,
+                        dtype=topk_chunk.dtype,
+                        device=device,
+                    )
+                topk_result[rows] = topk_chunk
+            assert topk_result is not None
+            return topk_result
+        finally:
+            del k_fp4, k_sf
 
     def _get_topk_ragged_kpool_plan(
         self,
