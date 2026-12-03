@@ -41,8 +41,13 @@ from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_m
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    has_forward_context,
+)
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_lora,
     get_platform,
 )
@@ -123,6 +128,309 @@ def _quantize_prefill_fp8_weight(weight: torch.Tensor):
 
     qweight, scale = quant_weight_ue8m0(weight, [128, 128])
     return qweight.contiguous(), transform_scale_ue8m0(scale, mn=qweight.shape[-2])
+
+
+# === Prefill Selective Dense Projection NVFP4 + Fused Block-Hadamard (Wave-4 P8) ===
+import os as _x_pffp4_os
+
+_X_PF_NVFP4_PRESETS = {
+    "tier1_safe": {
+        "S1": "off",
+        "S2": "dir",
+        "S3": "off",
+        "S4": "dir",
+        "S5": "dir",
+        "S6": "dir",
+        "S7": "fp8",
+        "S8": "fp8",
+    },
+    "tier2_aggressive": {
+        "S1": "h64",
+        "S2": "dir",
+        "S3": "off",
+        "S4": "dir",
+        "S5": "dir",
+        "S6": "dir",
+        "S7": "fp8",
+        "S8": "dir",
+    },
+    "tier3_extreme": {
+        "S1": "h64",
+        "S2": "dir",
+        "S3": "h64",
+        "S4": "dir",
+        "S5": "dir",
+        "S6": "dir",
+        "S7": "h64",
+        "S8": "dir",
+    },
+}
+
+
+def _parse_x_pf_nvfp4_spec(raw: str) -> dict[str, str]:
+    spec = raw.strip()
+    if not spec or spec.lower() in ("0", "off", "false", "none"):
+        return {}
+    low = spec.lower()
+    if low == "1":
+        low = "tier1_safe"
+    elif low == "2":
+        low = "tier2_aggressive"
+    if low in _X_PF_NVFP4_PRESETS:
+        return dict(_X_PF_NVFP4_PRESETS[low])
+    out: dict[str, str] = {}
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                f"Invalid SGLANG_X_PF_NVFP4_PROJ token {item!r}; expected preset or 'S1:h64,S2:dir,...'"
+            )
+        k, v = item.split(":", 1)
+        k_up = k.strip().upper()
+        v_low = v.strip().lower()
+        if v_low not in ("off", "fp8", "dir", "h64", "h128"):
+            raise ValueError(f"Unsupported NVFP4 mode {v_low!r} for {k_up}")
+        out[k_up] = v_low
+    return out
+
+
+_X_PF_NVFP4_SPEC_RAW = _x_pffp4_os.environ.get("SGLANG_X_PF_NVFP4_PROJ", "0")
+_X_PF_NVFP4_POLICY = _parse_x_pf_nvfp4_spec(_X_PF_NVFP4_SPEC_RAW)
+_X_PF_NVFP4_MIN_ROWS = max(
+    1, int(_x_pffp4_os.environ.get("SGLANG_X_PF_NVFP4_MIN_ROWS", "1024"))
+)
+_X_PF_NVFP4_RELEASE_FP8 = _x_pffp4_os.environ.get(
+    "SGLANG_X_PF_NVFP4_RELEASE_FP8", "0"
+).strip().lower() in ("1", "true", "yes")
+_X_PF_NVFP4_BACKEND = (
+    _x_pffp4_os.environ.get("SGLANG_X_PF_NVFP4_BACKEND", "cutlass").strip().lower()
+)
+_x_pf_nvfp4_rt_cache: dict[int, dict] = {}
+_x_pf_nvfp4_kernels = None
+_x_pf_nvfp4_logged = False
+
+
+def _x_is_prefill_extend_forward() -> bool:
+    """True strictly during non-captured Prefill EXTEND forwards (excludes Decode, Idle,
+    CUDA-Graph capture/replay, and Speculative Target-Verify / Draft-Extend even at DP=1)."""
+    if get_is_capture_mode():
+        return False
+    if get_forward().is_extend_in_batch:
+        return True
+    if not has_forward_context():
+        return False
+    be = get_attn_backend()
+    full_be = getattr(be, "full_attn_backend", be)
+    meta = getattr(full_be, "forward_metadata", None)
+    if meta is not None and hasattr(meta, "paged_mqa_schedule_metadata"):
+        return meta.paged_mqa_schedule_metadata is None
+    return True
+
+
+def _x_pf_classify_glm53_proj(layer: torch.nn.Module) -> Optional[str]:
+    """Identifies the 8 non-NVFP4 backbone linear projections in GLM-5.3-Flash while
+    strictly excluding DFlash draft-head layers (e.g. draft RowParallelLinear `o_proj` [4096,4096]
+    lacks `output_sizes`, whereas MoE `shared_experts.gate_up_proj` is MergedColumnParallelLinear)."""
+    if not hasattr(layer, "weight") or type(layer.weight.data) is not torch.Tensor:
+        return None
+    if layer.weight.dtype != torch.bfloat16 or layer.weight.ndim != 2:
+        return None
+    shp = tuple(layer.weight.shape)
+    if shp == (24896, 4096):
+        return "S1"
+    if shp == (4096, 8192):
+        return "S2"
+    if shp == (4096, 16384):
+        return "S3"
+    if shp == (16384, 1536):
+        return "S4"
+    if shp == (4096, 4096):
+        return "S5" if hasattr(layer, "output_sizes") else None
+    if shp == (4096, 2048):
+        return "S6"
+    if shp == (2048, 4096):
+        return "S7"
+    if shp == (4096, 1536):
+        return "S8"
+    return None
+
+
+def _x_get_pf_nvfp4_kernels():
+    global _x_pf_nvfp4_kernels
+    if _x_pf_nvfp4_kernels is not None:
+        return _x_pf_nvfp4_kernels
+
+    import triton as _xt
+    import triton.language as _xtl
+
+    @_xt.jit(do_not_specialize=["M"])
+    def _block_had_amax_kern(
+        x_ptr,
+        h_ptr,
+        y_ptr,
+        amax_ptr,
+        M,
+        K: _xtl.constexpr,
+        B: _xtl.constexpr,
+        BLOCK_M: _xtl.constexpr,
+    ):
+        pid_m = _xtl.program_id(0)
+        pid_k = _xtl.program_id(1)
+        rows = pid_m * BLOCK_M + _xtl.arange(0, BLOCK_M)
+        mask_m = rows < M
+        offs_b = _xtl.arange(0, B)
+        k_base = pid_k * B
+        x_tile = _xtl.load(
+            x_ptr + rows[:, None].to(_xtl.int64) * K + (k_base + offs_b)[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        h_tile = _xtl.load(h_ptr + offs_b[:, None] * B + offs_b[None, :])
+        y_f32 = _xtl.dot(x_tile, h_tile)
+        _xtl.store(
+            y_ptr + rows[:, None].to(_xtl.int64) * K + (k_base + offs_b)[None, :],
+            y_f32.to(_xtl.bfloat16),
+            mask=mask_m[:, None],
+        )
+        tile_max = _xtl.max(_xtl.where(mask_m[:, None], _xtl.abs(y_f32), 0.0))
+        _xtl.atomic_max(amax_ptr, tile_max)
+
+    @_xt.jit(do_not_specialize=["n_elements"])
+    def _fast_amax_kern(
+        x_ptr,
+        amax_ptr,
+        n_elements,
+        BLOCK_SIZE: _xtl.constexpr,
+    ):
+        pid = _xtl.program_id(0)
+        offs = pid.to(_xtl.int64) * BLOCK_SIZE + _xtl.arange(0, BLOCK_SIZE)
+        val = _xtl.load(x_ptr + offs, mask=offs < n_elements, other=0.0).to(
+            _xtl.float32
+        )
+        _xtl.atomic_max(amax_ptr, _xtl.max(_xtl.abs(val)))
+
+    _x_pf_nvfp4_kernels = (_xt, _block_had_amax_kern, _fast_amax_kern)
+    return _x_pf_nvfp4_kernels
+
+
+def _x_build_sylvester_had(n: int, device: torch.device) -> torch.Tensor:
+    h = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return (h * (n**-0.5)).to(torch.bfloat16).contiguous()
+
+
+def _x_get_pf_nvfp4_rt(device: torch.device) -> dict:
+    dev_id = device.index if device.index is not None else 0
+    rt = _x_pf_nvfp4_rt_cache.get(dev_id)
+    if rt is None:
+        rt = {
+            "h64": _x_build_sylvester_had(64, device),
+            "h128": _x_build_sylvester_had(128, device),
+            "amax": torch.zeros((1,), dtype=torch.float32, device=device),
+            "rot_buf": torch.empty((0,), dtype=torch.bfloat16, device=device),
+        }
+        _x_pf_nvfp4_rt_cache[dev_id] = rt
+    return rt
+
+
+def _x_quantize_prefill_nvfp4_weight(weight: torch.Tensor, mode: str):
+    """Offline NVFP4 weight pack `(wq, wsf, w_scale_2, orig_n, mode)` with optional
+    right-multiplication by orthogonal Block-Hadamard `H_64` / `H_128` (zero runtime weight overhead)."""
+    from flashinfer import fp4_quantize
+
+    orig_n, k = weight.shape
+    w_work = weight
+    if mode in ("h64", "h128"):
+        rt = _x_get_pf_nvfp4_rt(weight.device)
+        h_mat = rt[mode]
+        b = h_mat.shape[0]
+        if k % b != 0:
+            raise ValueError(f"Weight K={k} not divisible by Hadamard block {b}")
+        w_work = (
+            (w_work.float().view(-1, b) @ h_mat.float())
+            .to(torch.bfloat16)
+            .view(orig_n, k)
+            .contiguous()
+        )
+    n_pad = ((orig_n + 127) // 128) * 128
+    if n_pad != orig_n:
+        w_pad = torch.zeros((n_pad, k), dtype=torch.bfloat16, device=weight.device)
+        w_pad[:orig_n] = w_work
+        w_work = w_pad
+    else:
+        w_work = w_work.contiguous()
+    w_amax = w_work.float().abs().amax().clamp_min(1e-12)
+    w_sc2 = (w_amax / 2688.0).to(torch.float32).reshape(1)
+    wq, wsf = fp4_quantize(w_work, (1.0 / w_sc2).to(torch.float32).reshape(1))
+    return (wq, wsf, w_sc2, orig_n, mode)
+
+
+def _x_apply_prefill_nvfp4(x: torch.Tensor, pack: tuple) -> torch.Tensor:
+    from flashinfer import fp4_quantize, mm_fp4
+
+    wq, wsf, w_sc2, orig_n, mode = pack
+    orig_shape = x.shape
+    k_dim = orig_shape[-1]
+    m_rows = x.numel() // k_dim
+    if m_rows == 0:
+        return x.new_empty((*orig_shape[:-1], orig_n))
+
+    x_2d = x.contiguous().reshape(m_rows, k_dim)
+    # Pad tiny warmup/tail batches when running in `_X_PF_NVFP4_RELEASE_FP8=1` NVFP4-only mode
+    m_exec = m_rows
+    if m_rows < 128:
+        m_exec = 128
+        x_pad = torch.zeros((m_exec, k_dim), dtype=torch.bfloat16, device=x.device)
+        x_pad[:m_rows] = x_2d
+        x_2d = x_pad
+
+    rt = _x_get_pf_nvfp4_rt(x.device)
+    amax_buf = rt["amax"]
+    amax_buf.zero_()
+    _xt, _block_had_amax_kern, _fast_amax_kern = _x_get_pf_nvfp4_kernels()
+
+    if mode == "dir":
+        n_el = x_2d.numel()
+        _fast_amax_kern[(_xt.cdiv(n_el, 4096),)](
+            x_2d, amax_buf, n_el, BLOCK_SIZE=4096, num_warps=8
+        )
+        x_in = x_2d
+    else:
+        h_mat = rt[mode]
+        b = h_mat.shape[0]
+        need = m_exec * k_dim
+        if rt["rot_buf"].numel() < need:
+            rt["rot_buf"] = torch.empty((need,), dtype=torch.bfloat16, device=x.device)
+        x_in = rt["rot_buf"][:need].view(m_exec, k_dim)
+        _block_had_amax_kern[(_xt.cdiv(m_exec, 64), k_dim // b)](
+            x_2d,
+            h_mat,
+            x_in,
+            amax_buf,
+            m_exec,
+            K=k_dim,
+            B=b,
+            BLOCK_M=64,
+            num_warps=4,
+        )
+
+    x_sc2 = amax_buf.clamp_min(1e-12) / 2688.0
+    xq, xsf = fp4_quantize(x_in, 1.0 / x_sc2)
+    out = mm_fp4(
+        xq,
+        wq.T,
+        xsf,
+        wsf.T,
+        x_sc2 * w_sc2,
+        torch.bfloat16,
+        backend=_X_PF_NVFP4_BACKEND,
+    )
+    if m_exec != m_rows or out.shape[1] != orig_n:
+        out = out[:m_rows, :orig_n]
+    return out.reshape(*orig_shape[:-1], orig_n)
 
 
 # Route supported decode shapes that are absent from the tuned table.
@@ -956,31 +1264,79 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
-        # Block-FP8 copy of the BF16 weight; remade on every weight load unless
-        # the BF16 weight was released (row floor of 1).
-        layer.prefill_fp8_weight = (
-            _quantize_prefill_fp8_weight(layer.weight.data)
-            if _prefill_fp8_weight_shapes
+        # Selective Prefill NVFP4 + Block-Hadamard & upgraded small-proj FP8 (SGLANG_X_PF_NVFP4_PROJ)
+        global _x_pf_nvfp4_logged
+        _x_skind = _x_pf_classify_glm53_proj(layer) if _X_PF_NVFP4_POLICY else None
+        _x_pffp4_mode = _X_PF_NVFP4_POLICY.get(_x_skind, "off") if _x_skind else "off"
+        _in_orig_fp8_shapes = bool(
+            _prefill_fp8_weight_shapes
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.dtype == torch.bfloat16
             and tuple(layer.weight.shape) in _prefill_fp8_weight_shapes
+        )
+        if _x_pffp4_mode in ("dir", "h64", "h128") and _is_cuda:
+            object.__setattr__(
+                layer,
+                "_x_prefill_nvfp4_pack",
+                _x_quantize_prefill_nvfp4_weight(layer.weight.data, _x_pffp4_mode),
+            )
+            # Only release BF16/FP8 on shapes that were already eligible for BF16 release (`S1..S6`);
+            # keep tiny `S7` (`fused_qkv_a` inspected by `fused_a_gemm_weight_eligible`) & `S8` BF16 intact!
+            object.__setattr__(
+                layer,
+                "_x_prefill_nvfp4_only",
+                bool(_X_PF_NVFP4_RELEASE_FP8 and _in_orig_fp8_shapes),
+            )
+            if not _x_pf_nvfp4_logged:
+                _x_pf_nvfp4_logged = True
+                logger.info(
+                    f"SGLANG_X_PF_NVFP4_PROJ active: spec={_X_PF_NVFP4_SPEC_RAW!r} "
+                    f"min_rows={_X_PF_NVFP4_MIN_ROWS} release_fp8={_X_PF_NVFP4_RELEASE_FP8} "
+                    f"backend={_X_PF_NVFP4_BACKEND}"
+                )
+        else:
+            object.__setattr__(layer, "_x_prefill_nvfp4_pack", None)
+            object.__setattr__(layer, "_x_prefill_nvfp4_only", False)
+
+        object.__setattr__(
+            layer,
+            "_x_prefill_extra_fp8",
+            (
+                _quantize_prefill_fp8_weight(layer.weight.data)
+                if (
+                    _x_pffp4_mode == "fp8"
+                    and not _in_orig_fp8_shapes
+                    and _is_cuda
+                    and type(layer.weight.data) is torch.Tensor
+                    and layer.weight.dtype == torch.bfloat16
+                )
+                else None
+            ),
+        )
+
+        # Block-FP8 copy of the BF16 weight; remade on every weight load unless
+        # the BF16 weight was released (row floor of 1) or NVFP4-only released it.
+        layer.prefill_fp8_weight = (
+            _quantize_prefill_fp8_weight(layer.weight.data)
+            if (
+                _in_orig_fp8_shapes
+                and not getattr(layer, "_x_prefill_nvfp4_only", False)
+            )
             else None
         )
         layer.prefill_fp8_only = (
             layer.prefill_fp8_weight is not None and _PREFILL_FP8_ONLY
         )
-        if layer.prefill_fp8_only:
-            # Every batch takes the copy. The empty placeholder stays on the
+        if layer.prefill_fp8_only or getattr(layer, "_x_prefill_nvfp4_only", False):
+            # Every batch takes the quantized copy. The empty placeholder stays on the
             # device, so post-load staging leaves it alone.
             logger.info_once(
                 f"Releasing the BF16 weights of shape {tuple(layer.weight.shape)}: "
-                "their block-FP8 copies serve every batch "
-                "(SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1)."
+                "quantized prefill copies serve every batch."
             )
             layer._derived_weight_cache_error = layer._weight_export_error = (
                 "Online weight updates and weight export are not supported while "
-                "SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1 releases the BF16 weights "
-                "that have a block-FP8 copy."
+                "BF16 weights are released in favor of quantized prefill copies."
             )
             layer.weight.data = layer.weight.data.new_empty(0)
 
@@ -990,6 +1346,42 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        _nvfp4_pack = getattr(layer, "_x_prefill_nvfp4_pack", None)
+        if _nvfp4_pack is not None:
+            if getattr(layer, "_x_prefill_nvfp4_only", False):
+                if bias is not None or x.dtype != torch.bfloat16:
+                    raise ValueError(
+                        "a linear served only by its NVFP4 copy takes bias-free "
+                        f"bfloat16 input, got dtype {x.dtype}"
+                    )
+                return _x_apply_prefill_nvfp4(x, _nvfp4_pack)
+            if (
+                bias is None
+                and x.dtype == torch.bfloat16
+                and x.numel() // x.shape[-1] >= _X_PF_NVFP4_MIN_ROWS
+                and _x_is_prefill_extend_forward()
+            ):
+                return _x_apply_prefill_nvfp4(x, _nvfp4_pack)
+        _extra_fp8 = getattr(layer, "_x_prefill_extra_fp8", None)
+        if (
+            _extra_fp8 is not None
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and x.numel() // x.shape[-1] >= _X_PF_NVFP4_MIN_ROWS
+            and _x_is_prefill_extend_forward()
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import (
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+
+            return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                x.contiguous(),
+                _extra_fp8[0],
+                [128, 128],
+                _extra_fp8[1],
+                input_scale=None,
+                act_scale_ue8m0=True,
+            )
         prefill_fp8 = getattr(layer, "prefill_fp8_weight", None)
         if getattr(layer, "prefill_fp8_only", False):
             # No BF16 weight is left to fall back on.
