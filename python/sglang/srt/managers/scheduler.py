@@ -904,6 +904,7 @@ class Scheduler(
         )
 
         self.load_snapshot_writer = None
+        self._x_ingested_gen_reqs = 0
         self.recv_from_tokenizer = None
 
         if not is_rank_zero:
@@ -952,6 +953,7 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            load.x_ingested_gen_reqs = self._x_ingested_gen_reqs
             writer.write(load)
             return load
         except Exception as e:
@@ -3311,15 +3313,18 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
-        with ExitStack() as mm_cleanup:
-            if isinstance(
-                recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
-            ):
-                for item in recv_req.mm_inputs.mm_items:
-                    mm_cleanup.callback(item.release_transport_proxies)
-            self._handle_generate_request(
-                recv_req, mm_cleanup, mm_input_error=mm_input_error
-            )
+        try:
+            with ExitStack() as mm_cleanup:
+                if isinstance(
+                    recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
+                ):
+                    for item in recv_req.mm_inputs.mm_items:
+                        mm_cleanup.callback(item.release_transport_proxies)
+                self._handle_generate_request(
+                    recv_req, mm_cleanup, mm_input_error=mm_input_error
+                )
+        finally:
+            self._x_ingested_gen_reqs += 1
 
     def _handle_generate_request(
         self,

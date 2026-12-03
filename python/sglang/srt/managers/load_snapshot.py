@@ -92,6 +92,16 @@ def should_use_zmq() -> bool:
 _LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
 
 
+def _x_dp_kv_dispatch_enabled() -> bool:
+    if os.environ.get("SGLANG_X_DP_KV_DISPATCH", "0") != "1":
+        return False
+    if os.environ.get("SGLANG_X_DP_KV_DISPATCH_ALL_MODES", "0") == "1":
+        return True
+    from sglang.srt.runtime_context import get_disagg
+
+    return get_disagg().disaggregation_mode == "decode"
+
+
 def _tokenizer_load_snapshot_owner_caller() -> str:
     """The caller that plays the tokenizer-side zmq owner role.
 
@@ -132,14 +142,13 @@ def zmq_reader_owner(caller: str) -> bool:
         return False
     if get_parallel().node_rank != 0:
         return False
-    if caller == "DataParallelController":
-        return (
-            get_parallel().num_dp_ranks > 1
-            and get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
-        )
-    if get_parallel().num_dp_ranks > 1 and (
+    _load_aware = (
         get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
-    ):
+        or _x_dp_kv_dispatch_enabled()
+    )
+    if caller == "DataParallelController":
+        return get_parallel().num_dp_ranks > 1 and _load_aware
+    if get_parallel().num_dp_ranks > 1 and _load_aware:
         return False
     return caller == _tokenizer_load_snapshot_owner_caller()
 
@@ -228,6 +237,8 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     total_prefill_busy_us: int = 0
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
+    # Monotonic count of TokenizedGenerateReqInput ingested on this DP rank (n2_dpkv v2)
+    x_ingested_gen_reqs: int = 0
 
     memory: Optional[MemoryMetrics] = None
     speculative: Optional[SpeculativeMetrics] = None
@@ -270,7 +281,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
 
 # Flat scalar fields returned under "core": every struct field but the sections.
 _CORE_KEYS = tuple(
-    f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
+    f
+    for f in LoadSnapshot.__struct_fields__
+    if f not in _SECTION_FIELDS and f != "x_ingested_gen_reqs"
 )
 
 

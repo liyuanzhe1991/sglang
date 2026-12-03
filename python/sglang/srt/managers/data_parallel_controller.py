@@ -120,22 +120,79 @@ class LoadBalanceMethod(Enum):
 
 
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    def __init__(
+        self,
+        num_dp_ranks: int,
+        *,
+        causal_inflight: bool = False,
+        inflight_ttl_s: float = 10.0,
+    ):
+        import collections as _x_collections
+
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self._x_causal = causal_inflight
+        self._x_inflight_ttl_s = inflight_ttl_s
+        self._x_sent_seq = [0] * num_dp_ranks
+        self._x_ack_seq = [0] * num_dp_ranks
+        self._x_snap_reqs = [0] * num_dp_ranks
+        self._x_snap_toks = [0] * num_dp_ranks
+        self._x_inflight_reqs = [0] * num_dp_ranks
+        self._x_inflight_toks = [0] * num_dp_ranks
+        self._x_inflight = [_x_collections.deque() for _ in range(num_dp_ranks)]
+
+    def record_sent_generate_req(
+        self, rank: int, in_len: int = 0, *, track_load: bool = True
+    ) -> None:
+        self._x_sent_seq[rank] += 1
+        if not self._x_causal or not track_load:
+            return
+        seq_no = self._x_sent_seq[rank]
+        self._x_inflight[rank].append((seq_no, in_len, time.perf_counter()))
+        self._x_inflight_reqs[rank] += 1
+        self._x_inflight_toks[rank] += in_len
+        self.total_requests[rank] = (
+            self._x_snap_reqs[rank] + self._x_inflight_reqs[rank]
+        )
+        self.total_tokens[rank] = self._x_snap_toks[rank] + self._x_inflight_toks[rank]
 
     def update_budget(self, loads):
-        """Update budget from shm snapshots, skipping stale reads."""
+        """Update budget from shm snapshots, retiring only causally ingested in-flight entries."""
+        if not self._x_causal:
+            for load in loads:
+                if load.timestamp == self.last_timestamp[load.dp_rank]:
+                    continue
+                self.last_timestamp[load.dp_rank] = load.timestamp
+                self.total_requests[load.dp_rank] = (
+                    load.num_running_reqs + load.num_waiting_reqs
+                )
+                self.total_tokens[load.dp_rank] = load.num_total_tokens
+            return
+
+        now = time.perf_counter()
+        ttl = self._x_inflight_ttl_s
         for load in loads:
-            if load.timestamp == self.last_timestamp[load.dp_rank]:
+            r = load.dp_rank
+            if r < 0 or r >= self.num_dp_ranks:
                 continue
-            self.last_timestamp[load.dp_rank] = load.timestamp
-            self.total_requests[load.dp_rank] = (
-                load.num_running_reqs + load.num_waiting_reqs
-            )
-            self.total_tokens[load.dp_rank] = load.num_total_tokens
+            if load.timestamp <= self.last_timestamp[r]:
+                continue
+            self.last_timestamp[r] = load.timestamp
+            self._x_snap_reqs[r] = load.num_running_reqs + load.num_waiting_reqs
+            self._x_snap_toks[r] = load.num_total_tokens
+            ack_seq = int(getattr(load, "x_ingested_gen_reqs", 0) or 0)
+            if ack_seq > self._x_ack_seq[r]:
+                self._x_ack_seq[r] = ack_seq
+            q = self._x_inflight[r]
+            cur_ack = self._x_ack_seq[r]
+            while q and (q[0][0] <= cur_ack or (now - q[0][2]) > ttl):
+                _, old_toks, _ = q.popleft()
+                self._x_inflight_reqs[r] -= 1
+                self._x_inflight_toks[r] -= old_toks
+            self.total_requests[r] = self._x_snap_reqs[r] + self._x_inflight_reqs[r]
+            self.total_tokens[r] = self._x_snap_toks[r] + self._x_inflight_toks[r]
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
@@ -192,10 +249,37 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
         }
-        self.dispatching = dispatch_lookup[self.load_balance_method]
-        self.refresh_load_budget_on_dispatch = self.load_balance_method in (
-            LoadBalanceMethod.TOTAL_REQUESTS,
-            LoadBalanceMethod.TOTAL_TOKENS,
+        import os as _x_os
+
+        self._x_dp_kv_dispatch = _x_os.environ.get(
+            "SGLANG_X_DP_KV_DISPATCH", "0"
+        ) == "1" and (
+            _x_os.environ.get("SGLANG_X_DP_KV_DISPATCH_ALL_MODES", "0") == "1"
+            or get_disagg().disaggregation_mode == "decode"
+        )
+        self._x_dp_kv_override_routed = (
+            _x_os.environ.get("SGLANG_X_DP_KV_OVERRIDE_ROUTED", "1") == "1"
+        )
+        self._x_dp_kv_band = int(_x_os.environ.get("SGLANG_X_DP_KV_BAND", "0"))
+        self._x_dp_kv_refresh_s = (
+            float(_x_os.environ.get("SGLANG_X_DP_KV_REFRESH_MS", "10")) / 1000.0
+        )
+        self._x_dp_kv_inflight_ttl_s = float(
+            _x_os.environ.get("SGLANG_X_DP_KV_INFLIGHT_TTL_S", "10")
+        )
+        self._x_dp_kv_logged = False
+        self.max_total_num_tokens = 0
+        self.dispatching = (
+            self._x_kv_token_guarded_scheduler
+            if self._x_dp_kv_dispatch
+            else dispatch_lookup[self.load_balance_method]
+        )
+        self.refresh_load_budget_on_dispatch = self._x_dp_kv_dispatch or (
+            self.load_balance_method
+            in (
+                LoadBalanceMethod.TOTAL_REQUESTS,
+                LoadBalanceMethod.TOTAL_TOKENS,
+            )
         )
 
         parallel = get_parallel()
@@ -221,7 +305,11 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self.dp_budget = DPBudget(
+            self.max_dp_size,
+            causal_inflight=self._x_dp_kv_dispatch,
+            inflight_ttl_s=self._x_dp_kv_inflight_ttl_s,
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -344,7 +432,8 @@ class DataParallelController:
         # using speculative counters, then refreshes from the real
         # scheduler load for the next batch.
         now = time.perf_counter()
-        if now - self._last_refresh_time < 0.02:
+        interval = self._x_dp_kv_refresh_s if self._x_dp_kv_dispatch else 0.02
+        if now - self._last_refresh_time < interval:
             return
         self._last_refresh_time = now
         self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
@@ -855,7 +944,89 @@ class DataParallelController:
             active
         )
         logger.debug(f"Choose worker {slot} for health check")
-        sock_send(self.workers[slot], req)
+        self._x_send_worker_req(slot, req, track_load=False)
+
+    def _x_req_input_len(self, req) -> int:
+        if getattr(req, "input_ids", None) is not None:
+            return len(req.input_ids)
+        if getattr(req, "input_embeds", None) is not None:
+            return len(req.input_embeds)
+        return 0
+
+    def _x_send_worker_req(
+        self, rank: int, req, *, in_len: int | None = None, track_load: bool = True
+    ) -> None:
+        if isinstance(req, TokenizedGenerateReqInput):
+            tok_len = self._x_req_input_len(req) if in_len is None else in_len
+            self.dp_budget.record_sent_generate_req(
+                rank, tok_len, track_load=track_load
+            )
+        sock_send(self.workers[rank], req)
+
+    def _x_kv_token_guarded_scheduler(self, req: Req):
+        if not self._x_dp_kv_override_routed and self.maybe_external_dp_rank_routing(
+            req
+        ):
+            return
+        active = self._active_workers
+        if not active:
+            raise RuntimeError("No active DP workers are available for routing.")
+        in_len = self._x_req_input_len(req)
+        disagg_cfg = get_disagg()
+        is_dec = getattr(disagg_cfg, "disaggregation_mode", None) == "decode"
+        reserve_toks = (
+            int(getattr(disagg_cfg, "num_reserved_decode_tokens", 0) or 0)
+            if is_dec
+            else 0
+        )
+        max_run_total = int(getattr(self.server_args, "max_running_requests", 0) or 0)
+        run_cap = (
+            max_run_total // self.launch_dp_size
+            if max_run_total > 0 and self.launch_dp_size > 0
+            else 0
+        )
+        extra_slots = (
+            int(getattr(disagg_cfg, "disaggregation_decode_extra_slots", 0) or 0)
+            if is_dec
+            else 0
+        )
+        slot_cap = (run_cap + extra_slots) if (run_cap > 0 and extra_slots > 0) else 0
+        pool_cap = int(getattr(self, "max_total_num_tokens", 0) or 0)
+        band = self._x_dp_kv_band
+
+        if not self._x_dp_kv_logged:
+            self._x_dp_kv_logged = True
+            logger.warning(
+                "SGLANG_X_DP_KV_DISPATCH=1 (v2 causal) active: dp_ranks=%d run_cap=%d "
+                "slot_cap=%d pool_cap=%d reserve=%d band=%d override_routed=%s",
+                len(active),
+                run_cap,
+                slot_cap,
+                pool_cap,
+                reserve_toks,
+                band,
+                self._x_dp_kv_override_routed,
+            )
+
+        reqs_vec = self.dp_budget.total_requests
+        toks_vec = self.dp_budget.total_tokens
+        min_reqs = min(reqs_vec[r] for r in active)
+
+        def _rank_key(r: int):
+            rc = reqs_vec[r]
+            tc = toks_vec[r]
+            over_slot = 1 if (slot_cap > 0 and rc >= slot_cap) else 0
+            over_pool = (
+                1 if (pool_cap > 0 and tc + in_len + reserve_toks > pool_cap) else 0
+            )
+            not_under_run = 0 if (run_cap > 0 and rc < run_cap) else 1
+            over_band = 1 if (band >= 0 and rc > min_reqs + band) else 0
+            return (over_slot, over_pool, not_under_run, over_band, tc, rc)
+
+        target = min(active, key=_rank_key)
+        if getattr(req, "routed_dp_rank", None) is not None:
+            req.routed_dp_rank = target
+        self._x_send_worker_req(target, req, in_len=in_len, track_load=True)
 
     def maybe_external_dp_rank_routing(self, req: Req):
         if req.routed_dp_rank is not None:
@@ -868,7 +1039,7 @@ class DataParallelController:
             ):
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._x_send_worker_req(rank, req, track_load=True)
             return True
         return False
 
@@ -883,7 +1054,7 @@ class DataParallelController:
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")
-        sock_send(self.workers[slot], req)
+        self._x_send_worker_req(slot, req, track_load=True)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -894,13 +1065,13 @@ class DataParallelController:
             "prefill or decode instances; send to the router instead."
         )
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[target_rank], req)
+        self._x_send_worker_req(target_rank, req, track_load=True)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[target_worker], req)
+        self._x_send_worker_req(target_worker, req, track_load=False)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -912,7 +1083,7 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[target_worker], req)
+        self._x_send_worker_req(target_worker, req, track_load=False)
 
     def event_loop(self):
         while True:
