@@ -505,6 +505,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
 
         can_select_qualified_tile = (
             qualified_shape
+            and low_hd_tile_m is None
             and num_batch == 1
             and pack_gqa
             and total_q_rows is not None

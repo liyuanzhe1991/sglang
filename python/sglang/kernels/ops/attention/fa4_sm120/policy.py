@@ -1,7 +1,16 @@
 # Copyright (c) 2026, SGLang Team.
 """Pure workload qualification shared by the SM120 FA4 host and kernel."""
 
+import logging as _x_logging
+import os as _x_os
 from typing import Optional
+
+_x_fa4_draft_log = _x_logging.getLogger(__name__)
+FA4_DRAFT_M32_ENABLED = _x_os.environ.get("SGLANG_X_FA4_DRAFT_M32", "0") == "1"
+FA4_DRAFT_SPLIT_MAX_MBLOCKS = int(
+    _x_os.environ.get("SGLANG_X_FA4_DRAFT_SPLIT_MAX_MBLOCKS", "64")
+)
+_x_fa4_draft_logged = False
 
 LOW_HD_DECODE_SHAPES = frozenset({(64, 64), (128, 128)})
 LOW_HD_DECODE_TILE_N = 64
@@ -41,13 +50,31 @@ def low_hd_paged_decode_tile_m(
     """Return the qualified low-HD decode M tile, or ``None`` for fallback."""
     if (
         not paged_kv
-        or seqlen_q != 1
+        or seqlen_q is None
         or visible_seqlen_k is None
         or visible_seqlen_k <= LOW_HD_DECODE_MIN_VISIBLE_K
         or (head_dim, head_dim_v) not in LOW_HD_DECODE_SHAPES
     ):
         return None
     qhead_ratio = 1 if qhead_per_kvhead is None else qhead_per_kvhead
+    if seqlen_q != 1:
+        if (
+            FA4_DRAFT_M32_ENABLED
+            and 2 <= seqlen_q <= 8
+            and seqlen_q * qhead_ratio <= 32
+        ):
+            global _x_fa4_draft_logged
+            if not _x_fa4_draft_logged:
+                _x_fa4_draft_logged = True
+                _x_fa4_draft_log.info(
+                    "FA4 SM120 draft M32 enabled: seqlen_q=%d qhead_ratio=%d packed_rows=%d split_max_mblocks=%d",
+                    seqlen_q,
+                    qhead_ratio,
+                    seqlen_q * qhead_ratio,
+                    FA4_DRAFT_SPLIT_MAX_MBLOCKS,
+                )
+            return 32
+        return None
     if (
         (head_dim, head_dim_v) == (64, 64)
         and qhead_ratio >= 8
@@ -83,7 +110,10 @@ def is_low_hd_paged_decode_tile(
     """Return whether a selected tile belongs to the qualified low-HD path."""
     return (
         paged_kv
-        and seqlen_q == 1
+        and (
+            seqlen_q == 1
+            or (FA4_DRAFT_M32_ENABLED and 2 <= seqlen_q <= 8 and tile_m == 32)
+        )
         and (head_dim, head_dim_v) in LOW_HD_DECODE_SHAPES
         and tile_m in (16, 32)
         and tile_n == LOW_HD_DECODE_TILE_N

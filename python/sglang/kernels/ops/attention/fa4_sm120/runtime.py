@@ -26,9 +26,12 @@ from sglang.kernels.ops.attention.fa4_sm120.flash_fwd import (
     FlashAttentionForwardSm120,
 )
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
+    FA4_DRAFT_M32_ENABLED,
+    FA4_DRAFT_SPLIT_MAX_MBLOCKS,
     LOW_HD_DECODE_LONG_MIN_TILES_PER_CTA,
     LOW_HD_DECODE_MAX_SPLITS,
     LOW_HD_DECODE_SHAPES,
+    LOW_HD_DECODE_TILE_N,
     is_low_hd_paged_decode_tile,
     visible_decode_seqlen_k,
 )
@@ -688,7 +691,30 @@ class Sm120ForwardPolicy:
         generic_heuristic: Callable[[int, int, int, int], int],
     ) -> int:
         num_splits = requested_num_splits
-        if num_splits < 1:
+        if (
+            FA4_DRAFT_M32_ENABLED
+            and paged_kv
+            and 2 <= max_seqlen_q <= 8
+            and has_compact_q_groups
+            and packed_q_rows <= 32
+            and (head_dim, head_dim_v) in LOW_HD_DECODE_SHAPES
+            and (tile_m, tile_n) == (32, LOW_HD_DECODE_TILE_N)
+            and requested_num_splits <= 1
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            if 0 < total_mblocks < FA4_DRAFT_SPLIT_MAX_MBLOCKS and num_n_blocks >= 4:
+                raw_splits = _select_low_hd_decode_num_splits(
+                    max_head_dim=max(head_dim, head_dim_v),
+                    packed_q_rows=packed_q_rows,
+                    total_mblocks=total_mblocks,
+                    num_n_blocks=num_n_blocks,
+                    hardware=_get_decode_hardware(device),
+                )
+                cap_splits = 7 if total_mblocks <= 16 else 4
+                num_splits = min(raw_splits, cap_splits)
+            else:
+                num_splits = 1
+        elif num_splits < 1:
             is_hd256_paged_decode = (
                 head_dim == 256
                 and head_dim_v == 256
@@ -1321,9 +1347,12 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
     ) -> bool:
         """Qualify shapes covered by the SM12x paged-decode launch cache."""
         head_dims = (head_dim, head_dim_v)
+        max_q_rows = (
+            32 if (FA4_DRAFT_M32_ENABLED and head_dims in LOW_HD_DECODE_SHAPES) else 16
+        )
         return (
             head_dims in LOW_HD_DECODE_SHAPES or head_dims == (256, 256)
-        ) and effective_q_rows <= 16
+        ) and effective_q_rows <= max_q_rows
 
     def try_paged_decode(
         self,
