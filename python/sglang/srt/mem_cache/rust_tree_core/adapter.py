@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging as _x_logging
+import os as _x_os
 import sys
 from array import array
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
@@ -92,6 +94,9 @@ if TYPE_CHECKING:
         ComponentAction,
     )
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
+
+
+_x_kvev_log = _x_logging.getLogger(__name__)
 
 
 def _tlru_float_config(native_bindings, threshold, next_prompt_estimate):
@@ -379,15 +384,125 @@ class _RustKVCacheEventRecorder:
             enable_mm_routing_labels()
         self._lora_names = lora_names
         self._dynamo_format = dynamo_format
+        compact_env = _x_os.environ.get("SGLANG_X_KVEV_COMPACT", "0") == "1"
+        self._native_compact = bool(
+            hasattr(binding, "is_kvev_compact") and binding.is_kvev_compact()
+        )
+        self._compact = bool(enabled and compact_env and not dynamo_format)
+        self._host_blocks: set[int] = set()
+        if self._compact:
+            _x_kvev_log.info(
+                "Rust KV event compact mode enabled (SGLANG_X_KVEV_COMPACT=1, backend=%s)",
+                "rust_native" if self._native_compact else "python_fallback",
+            )
+
+    def reset(self) -> None:
+        self._host_blocks.clear()
 
     def record_all_cleared(self) -> None:
+        self._host_blocks.clear()
         self._binding.record_all_cleared_event()
 
     def take(self) -> list:
-        events = [
-            _kv_event_from_tagged(event, self._lora_names, self._dynamo_format)
-            for event in self._binding.take_events()
-        ]
+        raw_events = self._binding.take_events()
+        if not raw_events:
+            return []
+        if not self._compact or self._binding.is_write_back():
+            return [
+                _kv_event_from_tagged(event, self._lora_names, self._dynamo_format)
+                for event in raw_events
+            ]
+        lora_names = self._lora_names
+        if self._native_compact:
+            events: list = []
+            for event in raw_events:
+                tag = event[0]
+                if tag == "block_stored":
+                    if event[8] is not None:
+                        events.append(_kv_event_from_tagged(event, lora_names, False))
+                    else:
+                        events.append(
+                            BlockStored(
+                                block_hashes=event[1],
+                                parent_block_hash=event[2],
+                                token_ids=event[3],
+                                block_size=event[4],
+                                lora_id=None,
+                                medium=StorageMedium(event[5]),
+                                cache_salt=event[6],
+                                session_id=event[7],
+                            )
+                        )
+                elif tag == "block_removed":
+                    if event[3] is not None:
+                        events.append(_kv_event_from_tagged(event, lora_names, False))
+                    else:
+                        events.append(
+                            BlockRemoved(
+                                block_hashes=event[1],
+                                medium=StorageMedium(event[2]),
+                            )
+                        )
+                elif tag == "all_blocks_cleared":
+                    events.append(AllBlocksCleared())
+                else:
+                    raise ValueError(f"unknown kv event tag: {tag}")
+            return events
+
+        events = []
+        host_blocks = self._host_blocks
+        for event in raw_events:
+            tag = event[0]
+            if tag == "block_stored":
+                if event[8] is not None:
+                    events.append(_kv_event_from_tagged(event, lora_names, False))
+                    continue
+                hashes = event[1]
+                parent = event[2]
+                medium_str = event[5]
+                if medium_str == "CPU_PINNED":
+                    host_blocks.update(hashes)
+                elif medium_str == "GPU":
+                    k = 0
+                    n = len(hashes)
+                    while k < n and hashes[k] in host_blocks:
+                        k += 1
+                    if k == n:
+                        continue
+                    if k > 0:
+                        parent = hashes[k - 1]
+                        hashes = hashes[k:]
+                events.append(
+                    BlockStored(
+                        block_hashes=hashes,
+                        parent_block_hash=parent,
+                        token_ids=[],
+                        block_size=event[4],
+                        lora_id=None,
+                        medium=StorageMedium(medium_str),
+                        cache_salt=event[6],
+                        session_id=event[7],
+                    )
+                )
+            elif tag == "block_removed":
+                if event[3] is not None:
+                    events.append(_kv_event_from_tagged(event, lora_names, False))
+                    continue
+                hashes = event[1]
+                medium_str = event[2]
+                if medium_str == "CPU_PINNED":
+                    host_blocks.difference_update(hashes)
+                events.append(
+                    BlockRemoved(
+                        block_hashes=hashes,
+                        medium=StorageMedium(medium_str),
+                    )
+                )
+            elif tag == "all_blocks_cleared":
+                host_blocks.clear()
+                events.append(AllBlocksCleared())
+            else:
+                raise ValueError(f"unknown kv event tag: {tag}")
         return events
 
 
@@ -630,6 +745,25 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 for slot in params.tree_slots
             ],
         )
+        import logging as _kr_logging
+        import os as _kr_os
+
+        _kr_env = _kr_os.environ.get("SGLANG_X_MAMBA_KEEP_ROOT_STATE", "0")
+        if has_mamba and _kr_env not in ("", "0"):
+            if not hasattr(self._binding, "mamba_keep_root_states"):
+                raise RuntimeError(
+                    "SGLANG_X_MAMBA_KEEP_ROOT_STATE is set, but loaded mem_cache .so "
+                    "lacks mamba_keep_root_states(); install compiled .so via --install-so"
+                )
+            _kr_n = self._binding.mamba_keep_root_states()
+            _kr_logging.getLogger(__name__).info(
+                "Rust Mamba keep-root-state active (SGLANG_X_MAMBA_KEEP_ROOT_STATE=%s, "
+                "keep_root_states=%d, host_only=%s)",
+                _kr_env,
+                _kr_n,
+                host_only_mamba_checkpoint(),
+            )
+
         self.kv_events = _RustKVCacheEventRecorder(
             self._binding,
             enabled=params.enable_kv_cache_events,
@@ -640,6 +774,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self._empty_match_result = self._match_result_from_binding(
             self._binding.empty_match_result()
         )
+        self._has_mamba = has_mamba
+        _verify_wave4_mamba_binding(self, has_mamba)
 
     def _binding_class(self) -> type:
         """The extension binding class this core constructs."""
@@ -650,6 +786,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     # ==== Tree API ====
 
     def reset(self) -> None:
+        self.kv_events.reset()
         self._binding.reset()
         # Node handles are never re-minted, so the fresh root gets a new one.
         self._empty_match_result = self._match_result_from_binding(
@@ -1021,6 +1158,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def set_hicache_enabled(self) -> None:
         self._binding.set_hicache_enabled()
+        caller = sys._getframe(1).f_locals.get("self")
+        if getattr(caller, "tree_core", None) is self:
+            _install_wave4_mamba_hooks(self, caller)
 
     def set_host_memory_buffer_only(self) -> None:
         self._binding.set_host_memory_buffer_only()
@@ -1439,3 +1579,233 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def pretty_print(self) -> None:
         self._binding.pretty_print()
+
+
+def _verify_wave4_mamba_binding(adapter_self, has_mamba: bool) -> None:
+    import logging as _w4_logging
+    import os as _w4_os
+
+    eager_env = _w4_os.environ.get("SGLANG_X_MAMBA_L3_EAGER_ROOT_FORK", "0") == "1"
+    recent_raw = _w4_os.environ.get("SGLANG_X_MAMBA_KEEP_RECENT_STATES", "0")
+    try:
+        recent_k = int(recent_raw)
+    except ValueError:
+        recent_k = 0
+    if not has_mamba or (not eager_env and recent_k <= 0):
+        return
+
+    binding = adapter_self._binding
+    if not hasattr(binding, "should_eager_l3_mamba") or not hasattr(
+        binding, "mamba_keep_recent_states"
+    ):
+        raise RuntimeError(
+            "Wave-4 Mamba env (SGLANG_X_MAMBA_L3_EAGER_ROOT_FORK / "
+            "SGLANG_X_MAMBA_KEEP_RECENT_STATES) is set, but loaded mem_cache .so "
+            "lacks Wave-4 bindings; install superset .so via --install-so"
+        )
+
+    from sglang.srt.mem_cache.kv_cache_configurator import host_only_mamba_checkpoint
+
+    _w4_logging.getLogger(__name__).info(
+        "Rust Mamba Wave-4 active (eager_l3_root_fork=%s, keep_recent_states=%d, host_only=%s)",
+        binding.is_mamba_l3_eager_root_fork(),
+        binding.mamba_keep_recent_states(),
+        host_only_mamba_checkpoint(),
+    )
+
+
+def _install_wave4_mamba_hooks(adapter_self, cache) -> None:
+    import collections as _w4_collections
+    import logging as _w4_logging
+    import os as _w4_os
+    import types as _w4_types
+
+    eager_env = _w4_os.environ.get("SGLANG_X_MAMBA_L3_EAGER_ROOT_FORK", "0") == "1"
+    recent_raw = _w4_os.environ.get("SGLANG_X_MAMBA_KEEP_RECENT_STATES", "0")
+    try:
+        recent_k = int(recent_raw)
+    except ValueError:
+        recent_k = 0
+    if not getattr(adapter_self, "_has_mamba", False) or (
+        not eager_env and recent_k <= 0
+    ):
+        return
+    if cache is None or getattr(cache, "_x_w4_hooks_installed", False):
+        return
+
+    binding = adapter_self._binding
+    components = getattr(cache, "components", None)
+    mamba_comp = components.get(ComponentType.MAMBA) if components else None
+    if mamba_comp is None:
+        return
+
+    cache._x_w4_hooks_installed = True
+    cache._x_eager_l3_written = 0
+    log = _w4_logging.getLogger(__name__)
+
+    if eager_env:
+        from sglang.srt.runtime_context import get_schedule
+
+        orig_ckpt_into_tree = cache.checkpoint_into_tree
+
+        def _w4_checkpoint_into_tree(cache_self, req, *, up_to: int, **kwargs) -> None:
+            prev_prot = req.kv.cache_protected_len
+            if prev_prot == 0:
+                req._x_w4_cold_start = getattr(
+                    req, "cached_tokens", 0
+                ) == 0 and not getattr(req, "retracted_stain", False)
+            started_cold = bool(getattr(req, "_x_w4_cold_start", False))
+            is_fin = req.finished()
+            prompt_len = len(req.origin_input_ids)
+            page_sz = int(cache_self.page_size or 256)
+            reaches_prompt_last_page = (up_to // page_sz) >= (
+                prompt_len // page_sz
+            ) and (prompt_len // page_sz) > 0
+            tail_ck = int(getattr(mamba_comp, "tail_checkpoint_tokens", 0) or 0)
+            chunk_sz = int(get_schedule().chunked_prefill_size or 0)
+            is_tail_ck_chunk = (
+                not is_fin
+                and not reaches_prompt_last_page
+                and started_cold
+                and tail_ck >= 256
+                and chunk_sz > 0
+                and tail_ck <= (prompt_len - up_to) < (tail_ck + chunk_sz)
+                and (prompt_len - prev_prot) >= (tail_ck + chunk_sz)
+            )
+            b_seq = getattr(req, "mamba_branching_seqlen", None)
+            is_branch_ckpt = b_seq is not None and prev_prot < b_seq <= up_to
+            orig_ckpt_into_tree(req, up_to=up_to, **kwargs)
+            new_prot = req.kv.cache_protected_len
+            last_nid = getattr(req, "last_node", None)
+            is_cold_root_end = started_cold and (is_fin or reaches_prompt_last_page)
+            if last_nid is not None and (
+                is_cold_root_end
+                or (new_prot > prev_prot and (is_tail_ck_chunk or is_branch_ckpt))
+            ):
+                try:
+                    binding.mark_eager_l3_mamba(int(last_nid))
+                except KeyError:
+                    pass
+
+        cache.checkpoint_into_tree = _w4_types.MethodType(
+            _w4_checkpoint_into_tree, cache
+        )
+
+    from sglang.srt.utils.rank_consensus_checker import rank_consensus
+
+    @rank_consensus(same_results=True)
+    def _w4_write_delayed_state(cache_self, node_id) -> bool:
+        cache_self._x_state_seen += 1
+        skip_superseded = False
+        if recent_k >= 2:
+            try:
+                skip_superseded = bool(
+                    binding.is_superseded_interior_mamba(int(node_id))
+                )
+            except KeyError:
+                skip_superseded = True
+        if skip_superseded:
+            spec = None
+        else:
+            try:
+                spec = cache_self.tree_core.build_storage_backup_spec(
+                    node_id, cache_self.hicache_storage_pass_prefix_keys
+                )
+            except KeyError:
+                spec = None
+        wrote = spec is not None and any(
+            x.name == PoolName.MAMBA
+            for xfers in spec.comp_xfers.values()
+            for x in xfers
+        )
+        if wrote:
+            cache_self._x_state_written += 1
+            cache_self._write_storage_spec(node_id, spec, spec.comp_xfers)
+        if cache_self._x_state_seen <= 8 or cache_self._x_state_seen % 256 == 0:
+            log.info(
+                "HiCache delayed state writes: %d of %d held-back states written "
+                "(eager_l3=%d, clock %d tokens, %d waiting)",
+                cache_self._x_state_written,
+                cache_self._x_state_seen,
+                getattr(cache_self, "_x_eager_l3_written", 0),
+                cache_self._x_state_clock,
+                len(cache_self._x_state_due),
+            )
+        return wrote
+
+    @rank_consensus
+    def _w4_write_backup_storage(cache_self, node_id) -> None:
+        if not cache_self.enable_storage or cache_self.cache_controller is None:
+            return
+        spec = cache_self.tree_core.build_storage_backup_spec(
+            node_id, cache_self.hicache_storage_pass_prefix_keys
+        )
+        if spec is None:
+            return
+        delay = cache_self._x_state_delay_tokens
+        if delay <= 0:
+            cache_self._write_storage_spec(node_id, spec, spec.comp_xfers)
+            return
+        cache_self._x_state_clock += len(spec.hash_value) * cache_self.page_size
+        eager_now = False
+        if eager_env:
+            try:
+                eager_now = bool(binding.should_eager_l3_mamba(int(node_id)))
+            except KeyError:
+                eager_now = False
+        has_mamba_xfer = any(
+            x.name == PoolName.MAMBA
+            for xfers in spec.comp_xfers.values()
+            for x in xfers
+        )
+        if eager_now and has_mamba_xfer:
+            cache_self._x_eager_l3_written = (
+                getattr(cache_self, "_x_eager_l3_written", 0) + 1
+            )
+            cache_self._write_storage_spec(node_id, spec, spec.comp_xfers)
+            if (
+                cache_self._x_eager_l3_written <= 8
+                or cache_self._x_eager_l3_written % 128 == 0
+            ):
+                log.info(
+                    "HiCache eager L3 root/fork Mamba writes: %d (clock %d tokens)",
+                    cache_self._x_eager_l3_written,
+                    cache_self._x_state_clock,
+                )
+        else:
+            comp_xfers = {}
+            held_back = False
+            for ct, xfers in spec.comp_xfers.items():
+                kept = [x for x in xfers if x.name != PoolName.MAMBA]
+                held_back = held_back or len(kept) != len(xfers)
+                if kept:
+                    comp_xfers[ct] = kept
+            if held_back:
+                cache_self._x_state_due.append(
+                    (cache_self._x_state_clock + delay, node_id)
+                )
+            cache_self._write_storage_spec(node_id, spec, comp_xfers)
+
+        while (
+            cache_self._x_state_due
+            and cache_self._x_state_due[0][0] <= cache_self._x_state_clock
+        ):
+            cache_self._write_delayed_state(cache_self._x_state_due.popleft()[1])
+
+        if eager_env and cache_self._x_state_due:
+            rem_due = _w4_collections.deque()
+            while cache_self._x_state_due:
+                due_clk, due_nid = cache_self._x_state_due.popleft()
+                promote = False
+                try:
+                    promote = bool(binding.should_eager_l3_mamba(int(due_nid)))
+                except KeyError:
+                    promote = False
+                if promote:
+                    cache_self._write_delayed_state(due_nid)
+                else:
+                    rem_due.append((due_clk, due_nid))
+            cache_self._x_state_due = rem_due
+
+    cache._write_delayed_state = _w4_types.MethodType(_w4_write_delayed_state, cache)
+    cache.write_backup_storage = _w4_types.MethodType(_w4_write_backup_storage, cache)

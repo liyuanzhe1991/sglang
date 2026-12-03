@@ -28,6 +28,8 @@ pub struct MambaComponent {
     mamba_max_states_per_path: Option<usize>,
     /// Host checkpoints count as a device-prefix match.
     mamba_host_only_checkpoint: bool,
+    /// Shallowest resumed host-only root anchors exempted from single-path cap.
+    mamba_keep_root_states: usize,
     /// state_cost prefill cost coefficients (d, e); None keeps the LRU walk.
     state_cost: Option<(f64, f64)>,
 }
@@ -51,6 +53,9 @@ impl MambaComponent {
             mamba_checkpoint_grid: least_common_multiple(mamba_cache_chunk_size, params.page_size),
             mamba_max_states_per_path: params.mamba_max_states_per_path,
             mamba_host_only_checkpoint: params.mamba_host_only_checkpoint,
+            mamba_keep_root_states: crate::unified_tree_core::mamba_keep_root_states_from_env(
+                params.mamba_host_only_checkpoint,
+            ),
             state_cost: params.state_cost,
         }
     }
@@ -485,8 +490,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
-        let Some(cap) = self.mamba_max_states_per_path else {
+        let Some(base_cap) = self.mamba_max_states_per_path else {
             return;
+        };
+        let cap = if self.mamba_host_only_checkpoint && tree_core.mamba_keep_recent_states > base_cap {
+            tree_core.mamba_keep_recent_states
+        } else {
+            base_cap
         };
         // Mamba-value holders on the root path, tail-first.
         let mut holders: Vec<NodeIdx_> = Vec::new();
@@ -504,18 +514,40 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             }
             cursor = node.parent;
         }
-        let mut excess = holders.len().saturating_sub(cap);
+        let resumed_host_holders = if self.mamba_keep_root_states > 0 {
+            holders
+                .iter()
+                .filter(|&&nid| {
+                    let n = tree_core.arena.node(nid);
+                    !n.has_device_value(MAMBA)
+                        && n.has_host_value(MAMBA)
+                        && tree_core.resumed_mamba_anchors.contains(&nid)
+                })
+                .count()
+        } else {
+            0
+        };
+        let keep_root = resumed_host_holders.min(self.mamba_keep_root_states);
+        let mut excess = holders.len().saturating_sub(cap.saturating_add(keep_root));
         if excess == 0 {
             return;
         }
         // Cache-level apply: the counts are not reported, only the frees.
         let mut tracker: HashMap<ComponentType, usize> = HashMap::new();
+        let mut kept_root = 0usize;
         for &node_id in holders.iter().rev() {
             if excess == 0 || node_id == tail_node_id {
                 break;
             }
             let node = tree_core.arena.node(node_id);
             let host_only_holder = !node.has_device_value(MAMBA) && node.has_host_value(MAMBA);
+            if host_only_holder
+                && kept_root < keep_root
+                && tree_core.resumed_mamba_anchors.contains(&node_id)
+            {
+                kept_root += 1;
+                continue;
+            }
             if node.device_lock_ref(MAMBA) > 0 || node.children.len() != 1 {
                 continue;
             }
@@ -946,6 +978,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 // Host-only: the only transfer targets the request's slot,
                 // which must not become the node's value.
                 if self.mamba_host_only_checkpoint {
+                    if self.mamba_keep_root_states > 0 && !transfers.is_empty() {
+                        tree_core.resumed_mamba_anchors.insert(node_id);
+                    }
                     return;
                 }
                 let Some(transfer) = transfers.first() else {

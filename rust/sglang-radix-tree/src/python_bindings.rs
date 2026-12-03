@@ -1022,6 +1022,32 @@ macro_rules! tree_core_methods {
                 py.detach(|| self.core().reset());
             }
 
+            fn mamba_keep_recent_states(&self, py: Python<'_>) -> usize {
+                self.core_attached(py).mamba_keep_recent_states()
+            }
+
+            fn is_mamba_l3_eager_root_fork(&self, py: Python<'_>) -> bool {
+                self.core_attached(py).is_mamba_l3_eager_root_fork()
+            }
+
+            fn mark_eager_l3_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                self.core_attached(py)
+                    .mark_eager_l3_mamba(node_id)
+                    .map_err(node_access_error)
+            }
+
+            fn should_eager_l3_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                self.core_attached(py)
+                    .should_eager_l3_mamba(node_id)
+                    .map_err(node_access_error)
+            }
+
+            fn is_superseded_interior_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                self.core_attached(py)
+                    .is_superseded_interior_mamba(node_id)
+                    .map_err(node_access_error)
+            }
+
             /// Match a key against the tree.
             fn match_prefix(
                 &self,
@@ -2096,9 +2122,19 @@ macro_rules! tree_core_methods {
                 self.core_attached(py).is_write_back()
             }
 
+            /// Whether compact KV placement events are active on this core.
+            fn is_kvev_compact(&self, py: Python<'_>) -> bool {
+                self.core_attached(py).is_kvev_compact()
+            }
+
             /// Set the write-through backup hit threshold; decided at HiCache init.
             fn set_write_through_threshold(&self, py: Python<'_>, threshold: i64) {
                 py.detach(|| self.core().set_write_through_threshold(threshold));
+            }
+
+            /// Number of shallowest resumed host-only Mamba anchors exempted per root path.
+            fn mamba_keep_root_states(&self, py: Python<'_>) -> usize {
+                self.core_attached(py).mamba_keep_root_states()
             }
 
             /// The current write-through backup hit threshold.
@@ -2767,6 +2803,26 @@ macro_rules! tree_core_binding {
                     self.inner.reset(py);
                     Ok(())
                 })
+            }
+
+            fn mamba_keep_recent_states(&self, py: Python<'_>) -> PyResult<usize> {
+                catch_native_panic(|| Ok(self.inner.mamba_keep_recent_states(py)))
+            }
+
+            fn is_mamba_l3_eager_root_fork(&self, py: Python<'_>) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.is_mamba_l3_eager_root_fork(py)))
+            }
+
+            fn mark_eager_l3_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| self.inner.mark_eager_l3_mamba(py, node_id))
+            }
+
+            fn should_eager_l3_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| self.inner.should_eager_l3_mamba(py, node_id))
+            }
+
+            fn is_superseded_interior_mamba(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| self.inner.is_superseded_interior_mamba(py, node_id))
             }
 
             /// Match a key against the tree.
@@ -3453,12 +3509,22 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| Ok(self.inner.is_write_back(py)))
             }
 
+            /// Whether compact KV placement events are active on this core.
+            fn is_kvev_compact(&self, py: Python<'_>) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.is_kvev_compact(py)))
+            }
+
             /// Set the write-through backup hit threshold; decided at HiCache init.
             fn set_write_through_threshold(&self, py: Python<'_>, threshold: i64) -> PyResult<()> {
                 catch_native_panic(|| {
                     self.inner.set_write_through_threshold(py, threshold);
                     Ok(())
                 })
+            }
+
+            /// Number of shallowest resumed host-only Mamba anchors exempted per root path.
+            fn mamba_keep_root_states(&self, py: Python<'_>) -> PyResult<usize> {
+                catch_native_panic(|| Ok(self.inner.mamba_keep_root_states(py)))
             }
 
             /// The current write-through backup hit threshold.

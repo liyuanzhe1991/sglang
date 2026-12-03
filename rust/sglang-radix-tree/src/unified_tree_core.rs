@@ -7,6 +7,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
+fn kvev_compact_from_env() -> bool {
+    std::env::var("SGLANG_X_KVEV_COMPACT").is_ok_and(|v| v == "1")
+}
+
 use sha2::{Digest, Sha256};
 use tch::{Device, Kind, Tensor};
 
@@ -32,7 +36,35 @@ use crate::unified_lru_list::{JointLRU, UnifiedLRUList};
 // A 42-bit mask keeps digest multiplication by 1_000_003 within i64.
 const COEXIST_RECLAIM_DIGEST_MULTIPLIER: i64 = 1_000_003;
 const COEXIST_RECLAIM_DIGEST_MASK: i64 = (1 << 42) - 1;
+
+pub(crate) fn mamba_keep_recent_states_from_env(host_only: bool) -> usize {
+    if !host_only {
+        return 0;
+    }
+    std::env::var("SGLANG_X_MAMBA_KEEP_RECENT_STATES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn mamba_l3_eager_root_fork_from_env() -> bool {
+    std::env::var("SGLANG_X_MAMBA_L3_EAGER_ROOT_FORK").is_ok_and(|v| v == "1")
+}
 const COMPONENT_UUID_RANGE_SIZE: i64 = 100_000_000_000_000;
+
+pub(crate) fn mamba_keep_root_states_from_env(host_only: bool) -> usize {
+    if !host_only {
+        return 0;
+    }
+    match std::env::var("SGLANG_X_MAMBA_KEEP_ROOT_STATE").as_deref() {
+        Ok("1") => std::env::var("SGLANG_X_MAMBA_KEEP_ROOT_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1),
+        Ok(v) => v.parse::<usize>().ok().unwrap_or(0),
+        Err(_) => 0,
+    }
+}
 
 const fn component_uuid_initial_value(component_type: ComponentType) -> i64 {
     let range_index = match component_type {
@@ -669,10 +701,23 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) enable_external_cache_linker: bool,
     /// Whether the cache wired a host SWA pool (HiCache).
     pub(crate) has_swa_host_pool: bool,
+    /// Host-only recent Mamba checkpoints cap override (`SGLANG_X_MAMBA_KEEP_RECENT_STATES`).
+    pub(crate) mamba_keep_recent_states: usize,
+    /// Whether root/fork Mamba checkpoints bypass L3 storage delay (`SGLANG_X_MAMBA_L3_EAGER_ROOT_FORK=1`).
+    pub(crate) mamba_l3_eager_root_fork: bool,
+    /// Nodes marked for immediate L3 Mamba state persistence (cold root end, tailck, or branch).
+    pub(crate) eager_l3_mamba_nodes: HashSet<NodeIdx_>,
     /// Whether tree mutations emit BlockStored/BlockRemoved events.
     pub(crate) enable_kv_cache_events: bool,
+    /// Shallowest resumed host-only Mamba anchors exempted from single-path cap.
+    pub(crate) mamba_keep_root_states: usize,
+    /// Host-only Mamba checkpoints that have served as a resume anchor via LoadBack.
+    pub(crate) resumed_mamba_anchors: HashSet<NodeIdx_>,
     /// If true, events use the dynamo format: namespaced block hashes and extra_key.
     pub(crate) dynamo_kv_event_format: bool,
+    /// If true (SGLANG_X_KVEV_COMPACT=1), omit redundant base-model token_ids
+    /// and write-through load-back BlockStored(Gpu) events.
+    pub(crate) kvev_compact: bool,
     /// Queued placement events, drained by take_events.
     pub(crate) kv_event_queue: Vec<KvCacheEvent<K::Atom>>,
     /// Namespaced event hashes, seeded only by cache_salt; events omit extra_key.
@@ -1062,8 +1107,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             enable_storage: false,
             enable_external_cache_linker: false,
             has_swa_host_pool: params.has_swa_host_pool,
+            mamba_keep_recent_states: mamba_keep_recent_states_from_env(
+                params.mamba_host_only_checkpoint,
+            ),
+            mamba_l3_eager_root_fork: mamba_l3_eager_root_fork_from_env(),
+            eager_l3_mamba_nodes: HashSet::new(),
+            mamba_keep_root_states: mamba_keep_root_states_from_env(
+                params.mamba_host_only_checkpoint,
+            ),
+            resumed_mamba_anchors: HashSet::new(),
             enable_kv_cache_events: params.enable_kv_cache_events,
             dynamo_kv_event_format: params.dynamo_kv_event_format,
+            kvev_compact: kvev_compact_from_env(),
             kv_event_queue: Vec::new(),
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
@@ -1099,7 +1154,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.full_evict_host_heap = None;
         self.mamba_cost_heap.clear();
         self.mamba_cost_watermark = 0.0;
+        self.eager_l3_mamba_nodes.clear();
         self.namespaced_event_hashes.clear();
+        self.resumed_mamba_anchors.clear();
         self.ongoing_insert_walk_state = None;
         // Like the component walks above, a suspended joint walk ends here.
         self.joint_walk = None;
@@ -1136,6 +1193,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         namespace: KeyNamespaceRef<'_>,
     ) -> NodeIdx_ {
         let new_node_id = self.arena.alloc_detached(priority);
+        self.resumed_mamba_anchors.remove(&new_node_id);
         // Root children adopt the op namespace; deeper nodes inherit the parent's.
         let ns = if self.arena.node(parent_id).is_root() {
             namespace.to_owned()
@@ -1150,6 +1208,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if let Some(creation_counter) = creation_counter {
             new_node.creation_counter = creation_counter;
         }
+        self.eager_l3_mamba_nodes.remove(&new_node_id);
         new_node_id
     }
 
@@ -3701,6 +3760,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             *unbacked_tokens += device_freed;
         }
 
+        if target.contains(EvictLayer::Host) && component_type == MAMBA {
+            self.eager_l3_mamba_nodes.remove(&node_id);
+        }
         // Detach from the targeted LRU list(s).
         if target.contains(EvictLayer::Device) {
             let lru = self.device_lru_list_mut(component_type);
@@ -3714,6 +3776,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
         }
         if target.contains(EvictLayer::Host) {
+            if component_type == MAMBA {
+                self.resumed_mamba_anchors.remove(&node_id);
+            }
             let lru = self.host_lru_list_mut(component_type);
             if lru.in_list(Some(node_id)) {
                 lru.remove_node(node_id);
@@ -3899,12 +3964,66 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.is_write_back
     }
 
+    pub fn is_kvev_compact(&self) -> bool {
+        self.kvev_compact
+    }
+
     pub fn set_is_write_back(&mut self, value: bool) {
         self.is_write_back = value;
     }
 
+    pub fn mamba_keep_recent_states(&self) -> usize {
+        self.mamba_keep_recent_states
+    }
+
+    pub fn is_mamba_l3_eager_root_fork(&self) -> bool {
+        self.mamba_l3_eager_root_fork
+    }
+
+    pub fn mark_eager_l3_mamba(&mut self, node_id: NodeId) -> Result<bool, NodeAccessError> {
+        let idx = self.arena.resolve(node_id)?;
+        Ok(self.eager_l3_mamba_nodes.insert(idx))
+    }
+
+    pub fn should_eager_l3_mamba(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
+        let idx = self.arena.resolve(node_id)?;
+        if !self.mamba_l3_eager_root_fork {
+            return Ok(false);
+        }
+        let node = self.arena.node(idx);
+        let has_mamba = node.has_host_value(MAMBA) || node.has_device_value(MAMBA);
+        Ok(has_mamba && (self.eager_l3_mamba_nodes.contains(&idx) || node.children.len() > 1))
+    }
+
+    pub fn is_superseded_interior_mamba(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
+        let idx = self.arena.resolve(node_id)?;
+        if self.mamba_keep_recent_states <= 1 {
+            return Ok(false);
+        }
+        let node = self.arena.node(idx);
+        if node.children.len() != 1 || self.eager_l3_mamba_nodes.contains(&idx) {
+            return Ok(false);
+        }
+        let mut cur = node.parent;
+        while let Some(pid) = cur {
+            let p = self.arena.node(pid);
+            if p.is_root() {
+                break;
+            }
+            if p.has_host_value(MAMBA) || p.has_device_value(MAMBA) {
+                return Ok(true);
+            }
+            cur = p.parent;
+        }
+        Ok(false)
+    }
+
     pub fn write_through_threshold(&self) -> i64 {
         self.write_through_threshold
+    }
+
+    pub fn mamba_keep_root_states(&self) -> usize {
+        self.mamba_keep_root_states
     }
 
     pub fn set_write_through_threshold(&mut self, value: i64) {
@@ -4078,6 +4197,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if namespaced {
             self.ensure_namespaced_event_hashes_(node_id);
         }
+        let omit_tokens = self.kvev_compact
+            && !self.is_write_back
+            && !self.dynamo_kv_event_format
+            && extra_key.is_none();
         let namespace_seed = self.namespace_seed_(node_id);
         let events = {
             let node = self.arena.node(node_id);
@@ -4104,7 +4227,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 events.push(KvCacheEvent::BlockStored {
                     block_hashes: vec![block_hash],
                     parent_block_hash,
-                    token_ids: page.to_vec(),
+                    token_ids: if omit_tokens {
+                        Vec::new()
+                    } else {
+                        page.to_vec()
+                    },
                     block_size: page.len(),
                     medium,
                     cache_salt: cache_salt.clone(),
@@ -4991,7 +5118,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 /* insert_result = */ None,
                 /* pool_storage_result = */ None,
             );
+        let skip_load_back_store =
+            self.kvev_compact && !self.is_write_back && !self.dynamo_kv_event_format;
         for loaded_idx in loaded_node_indices {
+            if skip_load_back_store
+                && self.arena.node(loaded_idx).namespace.extra_key().is_none()
+            {
+                continue;
+            }
             self.record_store_event_(loaded_idx, StorageMedium::Gpu, /* session_id = */ None);
         }
         for (component_type, transfers) in comp_xfers {
