@@ -866,6 +866,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 torch.empty(mix_hc, hc_dim, dtype=torch.float32)
             )
 
+        object.__setattr__(self, "_x_next_mhc_layer", None)
+        self._x_allow_cross_mhc = False
+        self._x_cached_attn_pre = None
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
         if self.config.mhc:
@@ -945,6 +948,17 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
+        cached = self._x_cached_attn_pre
+        if cached is not None:
+            self._x_cached_attn_pre = None
+            res_ptr, res_shape, nw_ptr, attn_in, comb, post = cached
+            if (
+                out_norm_weight is not None
+                and hidden_states.data_ptr() == res_ptr
+                and hidden_states.shape == res_shape
+                and out_norm_weight.data_ptr() == nw_ptr
+            ):
+                return attn_in, comb, post, True
         return self._hc_pre(
             self.hc_attn_fn,
             self.hc_attn_scale,
@@ -972,7 +986,34 @@ class Glm5NextDecoderLayer(nn.Module):
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
         if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
-            return None
+            from sglang.kernels.ops.layernorm.mhc import x_mhc_post_pre_rows
+
+            hc_mult = self.config.hc_mult
+            rows = x_mhc_post_pre_rows(
+                hidden_states,
+                residual.view(num_tokens, hc_mult, hidden_size),
+                h_post.view(num_tokens, hc_mult),
+                h_res.view(num_tokens, hc_mult, hc_mult),
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.config.rms_norm_eps,
+                self.config.hc_eps,
+                _MHC_POST_MULT_VALUE,
+                self.config.hc_sinkhorn_iters,
+                out_norm_weight,
+                out_norm_eps,
+            )
+            if rows is None:
+                return None
+            next_residual, layer_input, post, comb = rows
+            return (
+                layer_input,
+                next_residual.reshape(num_tokens, -1),
+                comb,
+                post,
+                True,
+            )
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
             layer_input=hidden_states,
@@ -1006,6 +1047,45 @@ class Glm5NextDecoderLayer(nn.Module):
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
+        nxt = self._x_next_mhc_layer
+        if self._x_allow_cross_mhc and nxt is not None:
+            from sglang.kernels.ops.layernorm.mhc import (
+                x_mhc_cross_enabled,
+                x_mhc_post_pre_rows,
+            )
+
+            num_tokens, hidden_size = hidden_states.shape
+            if x_mhc_cross_enabled() and num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+                hc_mult = self.config.hc_mult
+                nw = nxt.input_layernorm.weight.data
+                neps = nxt.input_layernorm.variance_epsilon
+                rows = x_mhc_post_pre_rows(
+                    hidden_states,
+                    residual.view(num_tokens, hc_mult, hidden_size),
+                    h_post.view(num_tokens, hc_mult),
+                    h_res.view(num_tokens, hc_mult, hc_mult),
+                    nxt.hc_attn_fn,
+                    nxt.hc_attn_scale,
+                    nxt.hc_attn_base,
+                    nxt.config.rms_norm_eps,
+                    nxt.config.hc_eps,
+                    _MHC_POST_MULT_VALUE,
+                    nxt.config.hc_sinkhorn_iters,
+                    nw,
+                    neps,
+                )
+                if rows is not None:
+                    next_residual, next_attn_in, next_post, next_comb = rows
+                    flat_res = next_residual.reshape(num_tokens, -1)
+                    nxt._x_cached_attn_pre = (
+                        flat_res.data_ptr(),
+                        flat_res.shape,
+                        nw.data_ptr(),
+                        next_attn_in,
+                        next_comb,
+                        next_post,
+                    )
+                    return flat_res
         return _hc_post_fn(
             x=hidden_states,
             residual=residual,
@@ -1182,6 +1262,11 @@ class Glm5NextModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
+        if config.mhc:
+            for _li in range(self.start_layer, self.end_layer - 1):
+                object.__setattr__(
+                    self.layers[_li], "_x_next_mhc_layer", self.layers[_li + 1]
+                )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -1343,17 +1428,25 @@ class Glm5NextModel(nn.Module):
                     aux_hidden_states.capture(aux_hidden_state, owned=owned)
 
                 layer = self.layers[i]
-                (hidden_states, topk_indices) = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    gemm_output_zero_allocator,
-                    prev_topk_indices=topk_indices,
-                    capture_output=capture_output
-                    if i in self.layers_to_capture
-                    else None,
+                layer._x_allow_cross_mhc = (
+                    (i + 1 < normal_end_layer)
+                    and forward_batch.forward_mode.is_extend()
+                    and get_parallel().attn_tp_size == 1
                 )
+                try:
+                    (hidden_states, topk_indices) = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        gemm_output_zero_allocator,
+                        prev_topk_indices=topk_indices,
+                        capture_output=capture_output
+                        if i in self.layers_to_capture
+                        else None,
+                    )
+                finally:
+                    layer._x_allow_cross_mhc = False
 
         if normal_end_layer != self.end_layer:
             hidden_states = model_forward_stages(

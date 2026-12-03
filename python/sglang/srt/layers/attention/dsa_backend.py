@@ -184,6 +184,82 @@ _is_hip = is_hip()
 _X_DSA_SKIP_EMPTY_ROPE_CAT = (
     __import__("os").getenv("SGLANG_X_DSA_SKIP_EMPTY_ROPE_CAT", "0") == "1"
 )
+_X_DSA_TRITON_Q_FP8_CAST = (
+    __import__("os").getenv("SGLANG_X_DSA_TRITON_Q_FP8_CAST", "0") == "1"
+)
+_x_q_fp8_cast_logged = False
+_x_q_fp8_cast_kernel = None
+
+
+def _x_triton_cast_q_fp8(q_nope: torch.Tensor) -> torch.Tensor:
+    global _x_q_fp8_cast_kernel, _x_q_fp8_cast_logged
+    if _x_q_fp8_cast_kernel is None:
+        import triton as _x_triton
+        import triton.language as _x_tl
+
+        @_x_triton.jit(do_not_specialize=["M"])
+        def _kern(
+            src_ptr,
+            dst_ptr,
+            M,
+            stride_m,
+            stride_h,
+            N_HEADS: _x_tl.constexpr,
+            HEAD_DIM: _x_tl.constexpr,
+            BLOCK_M: _x_tl.constexpr,
+            BLOCK_D: _x_tl.constexpr,
+        ):
+            pid_m = _x_tl.program_id(0)
+            pid_h = _x_tl.program_id(1)
+            rows = pid_m * BLOCK_M + _x_tl.arange(0, BLOCK_M)
+            mask_m = rows < M
+            offs_d = _x_tl.arange(0, BLOCK_D)
+            rows_i64 = rows.to(_x_tl.int64)
+            h_i64 = pid_h.to(_x_tl.int64)
+            src_ptrs = (
+                src_ptr
+                + rows_i64[:, None] * stride_m
+                + h_i64 * stride_h
+                + offs_d[None, :]
+            )
+            dst_ptrs = (
+                dst_ptr
+                + (rows_i64[:, None] * N_HEADS + h_i64) * HEAD_DIM
+                + offs_d[None, :]
+            )
+            val = _x_tl.load(src_ptrs, mask=mask_m[:, None], other=0.0)
+            _x_tl.store(dst_ptrs, val.to(_x_tl.float8e4nv), mask=mask_m[:, None])
+
+        _x_q_fp8_cast_kernel = _kern
+
+    M, nh, hd = q_nope.shape
+    if not _x_q_fp8_cast_logged:
+        _x_q_fp8_cast_logged = True
+        import logging as _x_logging
+
+        _x_logging.getLogger(__name__).warning(
+            "SGLANG_X_DSA_TRITON_Q_FP8_CAST active: first shape=(%d, %d, %d)",
+            M,
+            nh,
+            hd,
+        )
+    out = torch.empty((M, nh, hd), dtype=torch.float8_e4m3fn, device=q_nope.device)
+    bm = 8
+    _x_q_fp8_cast_kernel[((M + bm - 1) // bm, nh)](
+        q_nope,
+        out,
+        M,
+        q_nope.stride(0),
+        q_nope.stride(1),
+        N_HEADS=nh,
+        HEAD_DIM=hd,
+        BLOCK_M=bm,
+        BLOCK_D=hd,
+        num_warps=8,
+    )
+    return out
+
+
 _is_xpu = is_xpu()
 
 if _is_hip:
@@ -2762,9 +2838,21 @@ class DeepseekSparseAttnBackend(
                 ):
                     # No rope columns (qk_rope_head_dim 0): the cat is a full copy of q_nope. Cast straight to
                     # the FP8 the kernel casts q to anyway (same values, one pass instead of copy + cast).
-                    q_all = q_nope.to(
-                        kv_cache.dtype, memory_format=torch.contiguous_format
-                    )
+                    if (
+                        _X_DSA_TRITON_Q_FP8_CAST
+                        and q_nope.is_cuda
+                        and q_nope.dtype == torch.bfloat16
+                        and q_nope.ndim == 3
+                        and q_nope.stride(-1) == 1
+                        and not q_nope.is_contiguous()
+                        and q_nope.shape[0] > 0
+                        and q_nope.shape[-1] == 512
+                    ):
+                        q_all = _x_triton_cast_q_fp8(q_nope)
+                    else:
+                        q_all = q_nope.to(
+                            kv_cache.dtype, memory_format=torch.contiguous_format
+                        )
                 elif q_all is None or not _is_hip:
                     q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(

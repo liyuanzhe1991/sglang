@@ -1343,6 +1343,158 @@ def mhc_post_tilelang(
             T.pdl_trigger()
 
 
+import os as _x_os
+
+# SGLANG_X_MHC_ROWS=auto:8 or <blocks>[:<splits>] (default "" = off):
+# L2-resident row-block execution of mhc_post + tf32_hc_prenorm_gemm + mhc_pre_big_fuse_with_norm.
+# With `auto:8`, block count is chosen as ceil(n / SGLANG_X_MHC_ROWS_MAX_BLOCK) (default max_block=2048 rows
+# = 67.1 MB <= SM120 L2: 1 block at 2048, 2 at 3840..4096, 3 at 6144, 4 at 8192) with 8 GEMM splits.
+_X_MHC_ROWS_SPEC = _x_os.environ.get("SGLANG_X_MHC_ROWS", "").strip()
+_X_MHC_ROWS_HEAD = _X_MHC_ROWS_SPEC.split(":")[0].lower() if _X_MHC_ROWS_SPEC else ""
+_X_MHC_ROWS_AUTO = _X_MHC_ROWS_HEAD == "auto"
+_X_MHC_ROWS_BLOCKS = (
+    1 if _X_MHC_ROWS_AUTO else (int(_X_MHC_ROWS_HEAD) if _X_MHC_ROWS_HEAD else 0)
+)
+_X_MHC_ROWS_SPLITS = (
+    int(_X_MHC_ROWS_SPEC.split(":")[1]) if ":" in _X_MHC_ROWS_SPEC else 0
+)
+_X_MHC_ROWS_MAX_BLOCK = int(_x_os.environ.get("SGLANG_X_MHC_ROWS_MAX_BLOCK", "2048"))
+_X_MHC_ROWS_MIN = int(_x_os.environ.get("SGLANG_X_MHC_ROWS_MIN_TOKENS", "2048"))
+_X_MHC_ROWS_CROSS = (
+    _X_MHC_ROWS_BLOCKS > 0 and _x_os.environ.get("SGLANG_X_MHC_ROWS_CROSS", "1") == "1"
+)
+_x_mhc_rows_logged = False
+
+
+def x_mhc_cross_enabled() -> bool:
+    return _X_MHC_ROWS_CROSS
+
+
+def x_mhc_post_pre_rows(
+    layer_out: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight,
+    norm_eps,
+):
+    """Run hc_post(layer_out, residual, post, comb) + hc_pre(fn, ...) on L2-sized row slices."""
+    n, hc_mult, hidden_size = residual.shape
+    if (
+        _X_MHC_ROWS_BLOCKS <= 0
+        or n < _X_MHC_ROWS_MIN
+        or norm_weight is None
+        or norm_eps is None
+        or not _use_tilelang_mhc_post()
+        or not _use_tilelang_mhc_pre()
+        or not _use_deep_gemm_hc_prenorm()
+        or _use_aiter_mhc()
+        or is_dsa_prefill_cp_interleave()
+        or residual.dtype != torch.bfloat16
+        or layer_out.dtype != torch.bfloat16
+        or fn.dtype != torch.float32
+        or not residual.is_contiguous()
+        or not layer_out.is_contiguous()
+        or not post.is_contiguous()
+        or not comb.is_contiguous()
+    ):
+        return None
+    from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
+
+    hc_hidden_size = hc_mult * hidden_size
+    hc_mult3 = hc_mult * 2 + hc_mult * hc_mult
+    device = residual.device
+    next_residual = torch.empty_like(residual)
+    post_mix = torch.empty(n, hc_mult, dtype=torch.float32, device=device)
+    comb_mix = torch.empty(n, hc_mult * hc_mult, dtype=torch.float32, device=device)
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
+        layer_input = torch.empty(n, hidden_size, dtype=torch.bfloat16, device=device)
+    norm_weight_bf = (
+        norm_weight.bfloat16() if norm_weight.dtype != torch.bfloat16 else norm_weight
+    )
+    if not norm_weight_bf.is_contiguous():
+        norm_weight_bf = norm_weight_bf.contiguous()
+    if _X_MHC_ROWS_AUTO:
+        blocks = max(1, (n + _X_MHC_ROWS_MAX_BLOCK - 1) // _X_MHC_ROWS_MAX_BLOCK)
+    else:
+        blocks = min(_X_MHC_ROWS_BLOCKS, n)
+    n_splits = _X_MHC_ROWS_SPLITS or _compute_num_split_for_mhc_pre(n, hc_hidden_size)
+    global _x_mhc_rows_logged
+    if not _x_mhc_rows_logged:
+        _x_mhc_rows_logged = True
+        logging.getLogger(__name__).warning(
+            "SGLANG_X_MHC_ROWS active: spec=%s cross=%s first_n=%d blocks=%d splits=%d",
+            _X_MHC_ROWS_SPEC,
+            _X_MHC_ROWS_CROSS,
+            n,
+            blocks,
+            n_splits,
+        )
+    max_m = (n + blocks - 1) // blocks
+    gm_flat = torch.empty(
+        n_splits * max_m * hc_mult3, dtype=torch.float32, device=device
+    )
+    gs_flat = torch.empty(n_splits * max_m, dtype=torch.float32, device=device)
+    for k in range(blocks):
+        s0 = k * n // blocks
+        s1 = (k + 1) * n // blocks
+        m = s1 - s0
+        if m <= 0:
+            continue
+        rows = slice(s0, s1)
+        mhc_post_tilelang(
+            comb[rows],
+            residual[rows],
+            post[rows],
+            layer_out[rows],
+            next_residual[rows],
+            hc_mult,
+            hidden_size,
+            num_h_blocks=1,
+        )
+        gemm_out_mul = gm_flat[: n_splits * m * hc_mult3].view(n_splits, m, hc_mult3)
+        gemm_out_sqrsum = gs_flat[: n_splits * m].view(n_splits, m)
+        tf32_hc_prenorm_gemm(
+            next_residual[rows].view(m, hc_hidden_size),
+            fn,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            n_splits,
+        )
+        mhc_pre_big_fuse_with_norm_tilelang(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            next_residual[rows],
+            post_mix[rows],
+            comb_mix[rows],
+            layer_input[rows],
+            norm_weight_bf,
+            hidden_size,
+            rms_eps,
+            hc_eps,
+            hc_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+            n_splits,
+            hc_mult,
+            hc_mult3,
+            False,
+        )
+    return next_residual, layer_input, post_mix, comb_mix
+
+
 def mhc_post(
     x: torch.Tensor,
     residual: torch.Tensor,
