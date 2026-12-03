@@ -540,6 +540,48 @@ class SchedulePolicy:
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        _fast_inbatch = (
+            os.environ.get("SGLANG_X_FAST_INBATCH_PREFIX_CHECK", "0") == "1"
+            and IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD > 0
+            and not envs.SGLANG_RADIX_FORCE_MISS.get()
+        )
+        if _fast_inbatch:
+            _deprio_thr = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            _seen_prefixes: set = set()
+            _use_memo = os.environ.get(
+                "SGLANG_X_EXACT_PREFIX_MATCH_MEMO", "0"
+            ) == "1" and (self._shortest_prefill_calls % 16 != 0)
+            _cur_epoch = (
+                getattr(self.tree_cache, "_x_mutation_epoch", 0) if _use_memo else None
+            )
+            for r in waiting_queue:
+                prefix_ids = (
+                    r.origin_input_ids + r.output_ids
+                    if r.output_ids
+                    else r.origin_input_ids
+                )
+                extra_key = r.extra_key
+                cache_salt = r.cache_salt
+                if (
+                    _cur_epoch is None
+                    or getattr(r, "_x_matched_epoch", None) != _cur_epoch
+                    or getattr(r, "_x_matched_len", None) != len(prefix_ids)
+                ):
+                    match_kv_cache(r, self.tree_cache, prefix_ids)
+                    if _cur_epoch is not None:
+                        r._x_matched_epoch = _cur_epoch
+                        r._x_matched_len = len(prefix_ids)
+                if (
+                    r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+                    and len(prefix_ids) >= _deprio_thr
+                ):
+                    _pkey = (extra_key, cache_salt, tuple(prefix_ids[:_deprio_thr]))
+                    if _pkey in _seen_prefixes:
+                        temporary_deprioritized.add(r.rid)
+                    else:
+                        _seen_prefixes.add(_pkey)
+            return temporary_deprioritized
+
         self.waiting_queue_radix_tree.reset()
 
         for r in waiting_queue:
@@ -548,13 +590,6 @@ class SchedulePolicy:
             cache_salt = r.cache_salt
             match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
 
-            # NOTE(sang): This logic is for in-batch prefix caching;
-            # If there are more than 1 request that have small matching prefix from
-            # existing cache, but all those requests share the same prefix, we prefer
-            # to schedule only one of them so that we can increase the cache hit rate.
-            # We prefer to set IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD > 0 because too small
-            # threshold means we cannot use in-batch prefix caching for short prefixes.
-            # It is kind of common when the engine is long running (e.g., imagine the prefix "the").
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 match_result = self.waiting_queue_radix_tree.match_prefix(
                     MatchPrefixParams(

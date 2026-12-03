@@ -51,6 +51,13 @@ logger = logging.getLogger(__name__)
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _RELEASE_VERDICT_TAG = 1
 
+_X_PP_PREWARM_ALL_RANKS = (
+    __import__("os").getenv("SGLANG_X_PP_PREWARM_ALL_RANKS", "0") == "1"
+)
+_X_PP_EARLY_SEND_NEXT_STAGE = (
+    __import__("os").getenv("SGLANG_X_PP_EARLY_SEND_NEXT_STAGE", "0") == "1"
+)
+
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
@@ -391,6 +398,14 @@ class SchedulerPPMixin:
                 if tmbs[next_mb_id] is not None:
                     next_release_rids = self._pp_recv_pyobj_from_prev_stage()
                 self._pp_commit_comm_work(send_release_work)
+                if _X_PP_EARLY_SEND_NEXT_STAGE and not self.pp_group.is_last_rank:
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    self._pp_send_capacity_digest()
+                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
+                        transferred_rids, async_send=True
+                    )
+                    if cur_batch:
+                        self._pp_send_proxy_to_next_stage(result)
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
@@ -402,7 +417,7 @@ class SchedulerPPMixin:
 
                 if tmbs[next_mb_id] is not None:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
-                if not self.pp_group.is_last_rank:
+                if not _X_PP_EARLY_SEND_NEXT_STAGE and not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
                     send_transfer_work = self._pp_send_pyobj_to_next_stage(
@@ -711,6 +726,91 @@ class SchedulerPPMixin:
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_release_verdict_send_work: List[P2PWork] = []
         self._pp_init_stage_capacity()
+        if _X_PP_PREWARM_ALL_RANKS:
+            self._x_pp_prewarm_stage_jit_kernels()
+
+    def _x_pp_prewarm_stage_jit_kernels(self: Scheduler) -> None:
+        """Load mHC prenorm/postnorm and DSA kpool Triton cubins into this rank's
+        CUDA context before any PP NCCL kernel is posted on GPU."""
+        import time as _t
+
+        t0 = _t.perf_counter()
+        try:
+            dev = self.device
+            with self.forward_stream_ctx, torch.inference_mode():
+                model = getattr(self.tp_worker.model_runner, "model", None)
+                inner = getattr(model, "model", model)
+                layers = getattr(inner, "layers", None)
+                layer0 = None
+                if layers is not None:
+                    for lyr in layers:
+                        if (
+                            hasattr(lyr, "hc_attn_pre")
+                            and getattr(lyr, "hc_attn_fn", None) is not None
+                        ):
+                            layer0 = lyr
+                            break
+                if layer0 is not None:
+                    from sglang.kernels.ops.layernorm.mhc import (
+                        get_mhc_pre_token_count_representatives,
+                        mhc_post,
+                    )
+
+                    hc_mult = int(layer0.config.hc_mult)
+                    hsz = int(layer0.config.hidden_size)
+                    max_nt = int(self.chunked_prefill_size or 8192)
+                    reps = get_mhc_pre_token_count_representatives(
+                        max_nt, hc_mult * hsz
+                    )
+                    nw = layer0.input_layernorm.weight.data
+                    neps = layer0.input_layernorm.variance_epsilon
+                    for nt in reps:
+                        xh = torch.zeros(
+                            (nt, hc_mult, hsz), dtype=torch.bfloat16, device=dev
+                        )
+                        layer0.hc_attn_pre(xh, nw, neps)
+                    mhc_post(
+                        x=torch.zeros((64, hsz), dtype=torch.bfloat16, device=dev),
+                        residual=torch.zeros(
+                            (64, hc_mult, hsz), dtype=torch.bfloat16, device=dev
+                        ),
+                        post_layer_mix=torch.zeros(
+                            (64, hc_mult, 1), dtype=torch.float32, device=dev
+                        ),
+                        comb_res_mix=torch.zeros(
+                            (64, hc_mult, hc_mult), dtype=torch.float32, device=dev
+                        ),
+                    )
+                from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                    kpool_build_ragged_layout,
+                )
+
+                kpool_build_ragged_layout(
+                    torch.zeros((4, 16), dtype=torch.int32, device=dev),
+                    torch.tensor([0, 2], dtype=torch.int32, device=dev),
+                    torch.tensor([2, 2], dtype=torch.int32, device=dev),
+                    torch.tensor([0, 64], dtype=torch.int32, device=dev),
+                    torch.tensor([64, 64], dtype=torch.int32, device=dev),
+                    torch.ones((128,), dtype=torch.int32, device=dev),
+                    index_page_size=256,
+                    total_pool_pages=4,
+                    total_q=128,
+                    kpool=64,
+                )
+                from sglang.srt.layers.logsumexp import row_logsumexp
+
+                for _dt in (torch.bfloat16, torch.float32):
+                    row_logsumexp(torch.zeros((4, 16384), dtype=_dt, device=dev))
+            torch.cuda.synchronize(dev)
+            if self.pp_group.world_size > 1:
+                torch.distributed.barrier(group=self.pp_group.cpu_group)
+            logger.info(
+                "PP stage %d JIT prewarm finished in %.2f s",
+                get_parallel().pp_rank,
+                _t.perf_counter() - t0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PP stage JIT prewarm skipped/warned: %r", exc)
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so

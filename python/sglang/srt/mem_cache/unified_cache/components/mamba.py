@@ -320,9 +320,24 @@ class MambaComponent(TreeComponent):
         completion = controller.l2_transfer_engine.submit_device_to_host(
             controller._l2_transfers(write_host, write_device, write_pools)
         )
-        # The transfer engine owns the layout lease. Finish before the host
-        # index is stored or the source slot is freed.
-        completion.finish_event.synchronize()
+        if __import__("os").getenv("SGLANG_X_MAMBA_ASYNC_HOST_BACKUP", "0") == "1":
+            # Stream-order subsequent GPU reuse of source device slots and H2D reads of
+            # host slots without stalling the Python scheduler thread on PCIe D2H DMA.
+            torch.cuda.current_stream().wait_event(completion.finish_event)
+            controller.l2_transfer_engine.host_to_device_stream.wait_event(
+                completion.finish_event
+            )
+            _pend_list = getattr(self, "_x_pending_mamba_backup_events", None)
+            if _pend_list is None:
+                _pend_list = []
+                self._x_pending_mamba_backup_events = _pend_list
+            elif len(_pend_list) >= 16:
+                _pend_list[:] = [ev for ev in _pend_list if not ev.query()]
+            _pend_list.append(completion.finish_event)
+        else:
+            # The transfer engine owns the layout lease. Finish before the host
+            # index is stored or the source slot is freed.
+            completion.finish_event.synchronize()
 
     def _stash_host_checkpoint_source(
         self, insert_params: InsertParams, slot: torch.Tensor
@@ -1350,6 +1365,11 @@ class MambaComponent(TreeComponent):
             return transfers if transfers else None
 
         if phase == CacheTransferPhase.BACKUP_STORAGE:
+            _pend_list = getattr(self, "_x_pending_mamba_backup_events", None)
+            if _pend_list:
+                for _ev in _pend_list:
+                    _ev.synchronize()
+                _pend_list.clear()
             cd = node.component_data[ct]
             if cd.host_value is None or not node.hash_value:
                 return None

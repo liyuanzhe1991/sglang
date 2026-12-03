@@ -412,7 +412,7 @@ class LogitsMetadata:
         else:
             draft_extend_select_index = None
 
-        return cls(
+        _ret_meta = cls(
             forward_mode=forward_mode,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
@@ -438,6 +438,17 @@ class LogitsMetadata:
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
         )
+        if (
+            __import__("os").getenv("SGLANG_X_SKIP_MID_CHUNK_LM_HEAD", "0") == "1"
+            and forward_mode.is_extend_without_speculative()
+            and not forward_batch.return_logprob
+            and not forward_batch.is_prefill_only
+            and forward_batch.extend_is_final_cpu is not None
+            and len(forward_batch.extend_is_final_cpu) > 0
+            and not any(forward_batch.extend_is_final_cpu)
+        ):
+            _ret_meta._x_skip_mid_chunk_lm_head = True
+        return _ret_meta
 
     def compute_dp_attention_metadata(self):
         cumtokens = torch.cumsum(self.global_num_tokens_for_logprob_gpu, dim=0)
@@ -725,6 +736,13 @@ class LogitsProcessor(nn.Module):
                         pruned_states, lm_head, logits_metadata
                     ),
                     next_token_logits_vocab_shard=vocab_shard,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
+            if getattr(logits_metadata, "_x_skip_mid_chunk_lm_head", False):
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,

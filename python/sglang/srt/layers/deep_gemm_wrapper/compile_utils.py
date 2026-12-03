@@ -107,7 +107,9 @@ def update_deep_gemm_config(gpu_id: int):
     # Default each rank will try compile all Ms to
     # load all symbols at the launch stages.
     # Avoid loading symbols at the serving stages.
-    _DO_COMPILE_ALL = _IS_FIRST_RANK_ON_NODE
+    _DO_COMPILE_ALL = (
+        _IS_FIRST_RANK_ON_NODE or os.getenv("SGLANG_X_PP_PREWARM_ALL_RANKS", "0") == "1"
+    )
 
 
 class DeepGemmKernelType(IntEnum):

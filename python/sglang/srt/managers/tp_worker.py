@@ -767,10 +767,22 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
-                # For normal requests, sample the next token ids.
-                batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
-                )
+                if (
+                    logits_output.next_token_logits is None
+                    and logits_output.next_token_logits_vocab_shard is None
+                    and __import__("os").getenv("SGLANG_X_SKIP_MID_CHUNK_LM_HEAD", "0")
+                    == "1"
+                ):
+                    batch_result.next_token_ids = torch.zeros(
+                        len(forward_batch.seq_lens),
+                        dtype=torch.long,
+                        device=forward_batch.input_ids.device,
+                    )
+                else:
+                    # For normal requests, sample the next token ids.
+                    batch_result.next_token_ids = self.model_runner.sample(
+                        logits_output, forward_batch
+                    )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
                 # The size should match the batch size (number of sequences), not total tokens

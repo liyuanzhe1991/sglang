@@ -531,6 +531,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
+        self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
         self.tree_core.reset()
@@ -799,6 +800,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
+        self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
         # Fail fast on re-entrancy without touching the in-flight walk.
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
@@ -1076,6 +1078,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> EvictResult:
         if self.disable:
             return EvictResult()
+        self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1638,6 +1641,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
+        self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
@@ -1935,6 +1939,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
         """Evict host resources for a specific component to free host pool space."""
+        self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
         if self.host_memory_mode == "buffer_only":
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
