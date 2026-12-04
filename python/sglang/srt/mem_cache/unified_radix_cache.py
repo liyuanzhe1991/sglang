@@ -532,6 +532,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
         self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
+        self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
+        if hasattr(self, "_x_page0_insert_epoch"):
+            self._x_page0_insert_epoch.clear()
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
         self.tree_core.reset()
@@ -801,6 +804,23 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return InsertResult(prefix_len=0)
         self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
+        _ins_ep = getattr(self, "_x_insert_epoch", 0) + 1
+        self._x_insert_epoch = _ins_ep
+        _p0_map = getattr(self, "_x_page0_insert_epoch", None)
+        if _p0_map is None:
+            _p0_map = {}
+            self._x_page0_insert_epoch = _p0_map
+        elif len(_p0_map) >= 4096:
+            _p0_map.clear()
+            self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
+        _ktoks = params.key.token_ids
+        _psz = self.page_size
+        if len(_ktoks) >= _psz:
+            _p0_map[
+                (params.key.extra_key, params.key.cache_salt, tuple(_ktoks[:_psz]))
+            ] = _ins_ep
+        else:
+            self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
         # Fail fast on re-entrancy without touching the in-flight walk.
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
@@ -1079,6 +1099,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return EvictResult()
         self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
+        self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
@@ -1642,6 +1663,21 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
+        _ins_ep = getattr(self, "_x_insert_epoch", 0) + 1
+        self._x_insert_epoch = _ins_ep
+        _p0_map = getattr(self, "_x_page0_insert_epoch", None)
+        if _p0_map is None:
+            _p0_map = {}
+            self._x_page0_insert_epoch = _p0_map
+        elif len(_p0_map) >= 4096:
+            _p0_map.clear()
+            self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
+        _ftoks = req.full_untruncated_fill_ids
+        _psz = self.page_size
+        if len(_ftoks) >= _psz:
+            _p0_map[(req.extra_key, req.cache_salt, tuple(_ftoks[:_psz]))] = _ins_ep
+        else:
+            self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
@@ -1940,6 +1976,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> int:
         """Evict host resources for a specific component to free host pool space."""
         self._x_mutation_epoch = getattr(self, "_x_mutation_epoch", 0) + 1
+        self._x_evict_epoch = getattr(self, "_x_evict_epoch", 0) + 1
         if self.host_memory_mode == "buffer_only":
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.

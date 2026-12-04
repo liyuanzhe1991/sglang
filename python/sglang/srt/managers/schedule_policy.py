@@ -548,12 +548,19 @@ class SchedulePolicy:
         if _fast_inbatch:
             _deprio_thr = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
             _seen_prefixes: set = set()
-            _use_memo = os.environ.get(
-                "SGLANG_X_EXACT_PREFIX_MATCH_MEMO", "0"
-            ) == "1" and (self._shortest_prefill_calls % 16 != 0)
+            _ovl_prep = os.environ.get("SGLANG_X_PP_OVERLAP_PREP", "0") == "1"
+            _refresh_period = 32 if _ovl_prep else 16
+            _use_memo = (
+                os.environ.get("SGLANG_X_EXACT_PREFIX_MATCH_MEMO", "0") == "1"
+                or _ovl_prep
+            ) and (self._shortest_prefill_calls % _refresh_period != 0)
             _cur_epoch = (
                 getattr(self.tree_cache, "_x_mutation_epoch", 0) if _use_memo else None
             )
+            _ev_ep = getattr(self.tree_cache, "_x_evict_epoch", 0)
+            _ins_ep = getattr(self.tree_cache, "_x_insert_epoch", 0)
+            _p0_map = getattr(self.tree_cache, "_x_page0_insert_epoch", None)
+            _psz = getattr(self.tree_cache, "page_size", 256)
             for r in waiting_queue:
                 prefix_ids = (
                     r.origin_input_ids + r.output_ids
@@ -562,24 +569,63 @@ class SchedulePolicy:
                 )
                 extra_key = r.extra_key
                 cache_salt = r.cache_salt
+                _plen = len(prefix_ids)
+                _hit_memo = False
                 if (
-                    _cur_epoch is None
-                    or getattr(r, "_x_matched_epoch", None) != _cur_epoch
-                    or getattr(r, "_x_matched_len", None) != len(prefix_ids)
+                    _cur_epoch is not None
+                    and getattr(r, "_x_matched_len", None) == _plen
                 ):
+                    if getattr(r, "_x_matched_epoch", None) == _cur_epoch:
+                        _hit_memo = True
+                    elif (
+                        _ovl_prep
+                        and _p0_map is not None
+                        and _plen >= _psz
+                        and getattr(r, "_x_matched_ev_ep", None) == _ev_ep
+                    ):
+                        _p0k = getattr(r, "_x_page0_key", None)
+                        if _p0k is None or getattr(r, "_x_page0_len", None) != _plen:
+                            _p0k = (extra_key, cache_salt, tuple(prefix_ids[:_psz]))
+                            r._x_page0_key = _p0k
+                            r._x_page0_len = _plen
+                        if _p0_map.get(_p0k, 0) <= getattr(r, "_x_matched_ins_ep", -1):
+                            _hit_memo = True
+                if not _hit_memo:
                     match_kv_cache(r, self.tree_cache, prefix_ids)
                     if _cur_epoch is not None:
                         r._x_matched_epoch = _cur_epoch
-                        r._x_matched_len = len(prefix_ids)
+                        r._x_matched_ev_ep = _ev_ep
+                        r._x_matched_ins_ep = _ins_ep
+                        r._x_matched_len = _plen
+                        if (
+                            _ovl_prep
+                            and _plen >= _psz
+                            and getattr(r, "_x_page0_len", None) != _plen
+                        ):
+                            r._x_page0_key = (
+                                extra_key,
+                                cache_salt,
+                                tuple(prefix_ids[:_psz]),
+                            )
+                            r._x_page0_len = _plen
                 if (
                     r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
-                    and len(prefix_ids) >= _deprio_thr
+                    and _plen >= _deprio_thr
                 ):
-                    _pkey = (extra_key, cache_salt, tuple(prefix_ids[:_deprio_thr]))
+                    _pkey = (
+                        getattr(r, "_x_inbatch_pkey", None)
+                        if (_ovl_prep and not r.output_ids)
+                        else None
+                    )
+                    if _pkey is None:
+                        _pkey = (extra_key, cache_salt, tuple(prefix_ids[:_deprio_thr]))
+                        if _ovl_prep and not r.output_ids:
+                            r._x_inbatch_pkey = _pkey
                     if _pkey in _seen_prefixes:
                         temporary_deprioritized.add(r.rid)
                     else:
                         _seen_prefixes.add(_pkey)
+            self._x_maybe_apply_dynamic_chunk(waiting_queue)
             return temporary_deprioritized
 
         self.waiting_queue_radix_tree.reset()
@@ -621,7 +667,120 @@ class SchedulePolicy:
                             value=torch.empty(len(prefix_ids), dtype=torch.bool),
                         )
                     )
+        self._x_maybe_apply_dynamic_chunk(waiting_queue)
         return temporary_deprioritized
+
+    def _x_prematch_waiting_queue_overlap(self, waiting_queue: List[Req]) -> None:
+        """Run prefix matching & tuple key pre-computation during the PP GPU forward window."""
+        if not waiting_queue or getattr(self.tree_cache, "disable", True):
+            return
+        _deprio_thr = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        _cur_epoch = getattr(self.tree_cache, "_x_mutation_epoch", 0)
+        _ev_ep = getattr(self.tree_cache, "_x_evict_epoch", 0)
+        _ins_ep = getattr(self.tree_cache, "_x_insert_epoch", 0)
+        _p0_map = getattr(self.tree_cache, "_x_page0_insert_epoch", None)
+        _psz = getattr(self.tree_cache, "page_size", 256)
+        for r in waiting_queue:
+            prefix_ids = (
+                r.origin_input_ids + r.output_ids
+                if r.output_ids
+                else r.origin_input_ids
+            )
+            _plen = len(prefix_ids)
+            if (
+                not r.output_ids
+                and _plen >= _deprio_thr
+                and getattr(r, "_x_inbatch_pkey", None) is None
+            ):
+                r._x_inbatch_pkey = (
+                    r.extra_key,
+                    r.cache_salt,
+                    tuple(prefix_ids[:_deprio_thr]),
+                )
+            if _plen >= _psz and getattr(r, "_x_page0_len", None) != _plen:
+                r._x_page0_key = (r.extra_key, r.cache_salt, tuple(prefix_ids[:_psz]))
+                r._x_page0_len = _plen
+            if getattr(r, "_x_matched_len", None) == _plen:
+                if getattr(r, "_x_matched_epoch", None) == _cur_epoch:
+                    continue
+                if (
+                    _p0_map is not None
+                    and _plen >= _psz
+                    and getattr(r, "_x_matched_ev_ep", None) == _ev_ep
+                    and _p0_map.get(r._x_page0_key, 0)
+                    <= getattr(r, "_x_matched_ins_ep", -1)
+                ):
+                    continue
+            match_kv_cache(r, self.tree_cache, prefix_ids)
+            r._x_matched_epoch = _cur_epoch
+            r._x_matched_ev_ep = _ev_ep
+            r._x_matched_ins_ep = _ins_ep
+            r._x_matched_len = _plen
+
+    def _x_maybe_apply_dynamic_chunk(self, waiting_queue: List[Req]) -> None:
+        """Deterministically select per-pass chunked_prefill_size from @rank_consensus queue depth."""
+        sched = getattr(self, "_x_owner_scheduler", None)
+        if sched is None:
+            return
+        tiers = getattr(sched, "_x_dyn_chunk_tiers", None)
+        if not tiers:
+            return
+        thrs = sched._x_dyn_chunk_thrs
+        q_max_t0 = sched._x_dyn_chunk_qmax_t0
+        creq = sched.chunked_req
+        rem_creq = 0
+        if creq is not None:
+            rem_creq = max(
+                0,
+                len(creq.origin_input_ids) + len(creq.output_ids) - creq.prefix_len,
+            )
+        w_len = len(waiting_queue)
+        waiting_unc = 0
+        min_wait_unc = 1 << 30
+        for r in waiting_queue:
+            r_unc = max(
+                1,
+                len(r.origin_input_ids)
+                + len(r.output_ids)
+                - r.num_matched_prefix_tokens,
+            )
+            waiting_unc += r_unc
+            if r_unc < min_wait_unc:
+                min_wait_unc = r_unc
+        pending_unc = rem_creq + waiting_unc
+        q_depth = w_len + (1 if creq is not None else 0)
+        if pending_unc <= tiers[0] or (
+            w_len > 0
+            and w_len <= q_max_t0
+            and min_wait_unc <= tiers[0]
+            and waiting_unc <= thrs[0]
+        ):
+            chosen = tiers[0]
+        else:
+            chosen = tiers[-1]
+            for idx in range(1, len(thrs)):
+                if pending_unc <= thrs[idx]:
+                    chosen = tiers[idx]
+                    break
+        sched.chunked_prefill_size = chosen
+        cnts = sched._x_dyn_chunk_counts
+        cnts[chosen] = cnts.get(chosen, 0) + 1
+        sched._x_dyn_chunk_steps += 1
+        if (
+            sched._x_dyn_chunk_steps in (1, 20, 60)
+            or sched._x_dyn_chunk_steps % 100 == 0
+        ):
+            __import__("logging").getLogger(__name__).info(
+                "Dynamic prefill chunk [PP%d step=%d]: chosen=%d q_depth=%d pending_unc=%d counts=%s",
+                __import__("sglang.srt.runtime_context", fromlist=["get_parallel"])
+                .get_parallel()
+                .pp_rank,
+                sched._x_dyn_chunk_steps,
+                chosen,
+                q_depth,
+                pending_unc,
+                cnts,
+            )
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is

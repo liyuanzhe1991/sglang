@@ -57,6 +57,10 @@ _X_PP_PREWARM_ALL_RANKS = (
 _X_PP_EARLY_SEND_NEXT_STAGE = (
     __import__("os").getenv("SGLANG_X_PP_EARLY_SEND_NEXT_STAGE", "0") == "1"
 )
+_X_PP_OVERLAP_PREP = __import__("os").getenv("SGLANG_X_PP_OVERLAP_PREP", "0") == "1"
+_X_DYNAMIC_PREFILL_CHUNK_SPEC = (
+    __import__("os").getenv("SGLANG_X_DYNAMIC_PREFILL_CHUNK", "").strip()
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
@@ -351,6 +355,12 @@ class SchedulerPPMixin:
                 self._process_hicache_events()
                 batch = None
                 if self.pause_state.may_launch():
+                    if (
+                        getattr(self, "_x_dyn_chunk_tiers", None)
+                        and len(self.waiting_queue) == 0
+                        and self.chunked_req is not None
+                    ):
+                        self.policy._x_maybe_apply_dynamic_chunk(self.waiting_queue)
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
@@ -407,6 +417,12 @@ class SchedulerPPMixin:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 # post-process the coming microbatch
+                if (
+                    _X_PP_OVERLAP_PREP
+                    and cur_batch is not None
+                    and len(self.waiting_queue) > 0
+                ):
+                    self.policy._x_prematch_waiting_queue_overlap(self.waiting_queue)
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
                     self._pp_process_batch_result(
@@ -726,8 +742,68 @@ class SchedulerPPMixin:
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_release_verdict_send_work: List[P2PWork] = []
         self._pp_init_stage_capacity()
+        self._x_init_dynamic_prefill_chunk()
         if _X_PP_PREWARM_ALL_RANKS:
             self._x_pp_prewarm_stage_jit_kernels()
+
+    def _x_init_dynamic_prefill_chunk(self: Scheduler) -> None:
+        self._x_dyn_chunk_tiers = None
+        if (
+            not _X_DYNAMIC_PREFILL_CHUNK_SPEC
+            or not self.chunked_prefill_size
+            or self.chunked_prefill_size <= 0
+        ):
+            return
+        ceiling = int(self.chunked_prefill_size)
+        align = max(
+            int(self.page_size or 256), int(self.truncation_align_size or 64), 64
+        )
+        raw_tiers = [
+            int(x) for x in _X_DYNAMIC_PREFILL_CHUNK_SPEC.split(":") if x.strip()
+        ]
+        tiers = []
+        for t in sorted(raw_tiers):
+            ta = max(align, min(ceiling, (t // align) * align))
+            if ta not in tiers:
+                tiers.append(ta)
+        if len(tiers) < 2:
+            logger.warning(
+                "SGLANG_X_DYNAMIC_PREFILL_CHUNK=%r clamped under ceiling=%d yielded <2 tiers (%s); keeping static %d",
+                _X_DYNAMIC_PREFILL_CHUNK_SPEC,
+                ceiling,
+                tiers,
+                ceiling,
+            )
+            return
+        thr_spec = (
+            __import__("os").getenv("SGLANG_X_DYNAMIC_CHUNK_THRESHOLDS", "").strip()
+        )
+        if thr_spec:
+            thrs = [int(x) for x in thr_spec.split(":") if x.strip()]
+        elif len(tiers) == 2:
+            thrs = [6 * tiers[0]]
+        else:
+            thrs = [6 * tiers[0]] + [6 * tiers[i] for i in range(1, len(tiers) - 1)]
+        assert len(thrs) == len(tiers) - 1, (
+            f"threshold count {len(thrs)} != len(tiers)-1 ({len(tiers) - 1})"
+        )
+        self._x_ceiling_chunk_size = ceiling
+        self._x_dyn_chunk_tiers = tiers
+        self._x_dyn_chunk_thrs = thrs
+        self._x_dyn_chunk_qmax_t0 = int(
+            __import__("os").getenv("SGLANG_X_DYNAMIC_CHUNK_QMAX_T0", "4")
+        )
+        self._x_dyn_chunk_counts = {t: 0 for t in tiers}
+        self._x_dyn_chunk_steps = 0
+        self.policy._x_owner_scheduler = self
+        logger.info(
+            "Dynamic prefill chunking initialized on PP%d: ceiling=%d tiers=%s thrs=%s qmax_t0=%d",
+            get_parallel().pp_rank,
+            ceiling,
+            tiers,
+            thrs,
+            self._x_dyn_chunk_qmax_t0,
+        )
 
     def _x_pp_prewarm_stage_jit_kernels(self: Scheduler) -> None:
         """Load mHC prenorm/postnorm and DSA kpool Triton cubins into this rank's
@@ -765,42 +841,118 @@ class SchedulerPPMixin:
                     nw = layer0.input_layernorm.weight.data
                     neps = layer0.input_layernorm.variance_epsilon
                     for nt in reps:
-                        xh = torch.zeros(
-                            (nt, hc_mult, hsz), dtype=torch.bfloat16, device=dev
+                        try:
+                            xh = torch.zeros(
+                                (nt, hc_mult * hsz), dtype=torch.bfloat16, device=dev
+                            )
+                            layer0.hc_attn_pre(xh, nw, neps)
+                        except Exception:
+                            try:
+                                xh3 = torch.zeros(
+                                    (nt, hc_mult, hsz), dtype=torch.bfloat16, device=dev
+                                )
+                                layer0.hc_attn_pre(xh3, nw, neps)
+                            except Exception:
+                                pass
+                    try:
+                        mhc_post(
+                            x=torch.zeros((64, hsz), dtype=torch.bfloat16, device=dev),
+                            residual=torch.zeros(
+                                (64, hc_mult, hsz), dtype=torch.bfloat16, device=dev
+                            ),
+                            post_layer_mix=torch.zeros(
+                                (64, hc_mult, 1), dtype=torch.float32, device=dev
+                            ),
+                            comb_res_mix=torch.zeros(
+                                (64, hc_mult, hc_mult), dtype=torch.float32, device=dev
+                            ),
                         )
-                        layer0.hc_attn_pre(xh, nw, neps)
-                    mhc_post(
-                        x=torch.zeros((64, hsz), dtype=torch.bfloat16, device=dev),
-                        residual=torch.zeros(
-                            (64, hc_mult, hsz), dtype=torch.bfloat16, device=dev
-                        ),
-                        post_layer_mix=torch.zeros(
-                            (64, hc_mult, 1), dtype=torch.float32, device=dev
-                        ),
-                        comb_res_mix=torch.zeros(
-                            (64, hc_mult, hc_mult), dtype=torch.float32, device=dev
-                        ),
+                    except Exception:
+                        pass
+                try:
+                    from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                        kpool_build_ragged_layout,
                     )
-                from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
-                    kpool_build_ragged_layout,
-                )
 
-                kpool_build_ragged_layout(
-                    torch.zeros((4, 16), dtype=torch.int32, device=dev),
-                    torch.tensor([0, 2], dtype=torch.int32, device=dev),
-                    torch.tensor([2, 2], dtype=torch.int32, device=dev),
-                    torch.tensor([0, 64], dtype=torch.int32, device=dev),
-                    torch.tensor([64, 64], dtype=torch.int32, device=dev),
-                    torch.ones((128,), dtype=torch.int32, device=dev),
-                    index_page_size=256,
-                    total_pool_pages=4,
-                    total_q=128,
-                    kpool=64,
-                )
-                from sglang.srt.layers.logsumexp import row_logsumexp
+                    kpool_build_ragged_layout(
+                        torch.zeros((4, 16), dtype=torch.int32, device=dev),
+                        torch.tensor([0, 2], dtype=torch.int32, device=dev),
+                        torch.tensor([2, 2], dtype=torch.int32, device=dev),
+                        torch.tensor([0, 64], dtype=torch.int32, device=dev),
+                        torch.tensor([64, 64], dtype=torch.int32, device=dev),
+                        torch.ones((128,), dtype=torch.int32, device=dev),
+                        index_page_size=256,
+                        total_pool_pages=4,
+                        total_q=128,
+                        kpool=64,
+                    )
+                except Exception:
+                    pass
+                try:
+                    from sglang.srt.layers.logsumexp import row_logsumexp
 
-                for _dt in (torch.bfloat16, torch.float32):
-                    row_logsumexp(torch.zeros((4, 16384), dtype=_dt, device=dev))
+                    for _dt in (torch.bfloat16, torch.float32):
+                        row_logsumexp(torch.zeros((4, 16384), dtype=_dt, device=dev))
+                except Exception:
+                    pass
+                if (
+                    layers is not None
+                    and int(self.chunked_prefill_size or 0) > 4096
+                    and __import__("os").getenv("SGLANG_X_PREWARM_W4A4_CEILING", "1")
+                    == "1"
+                ):
+                    try:
+                        from sglang.kernels.ops.gemm.sm120_nvfp4_w4a4_moe import (
+                            _bucket as _w4_bucket,
+                            nvfp4_w4a4_moe,
+                        )
+
+                        _ceil_nt = int(self.chunked_prefill_size)
+                        _w4_cnt = 0
+                        for _exp in model.modules():
+                            if hasattr(_exp, "sm120_w4a4_w13_scale") and hasattr(
+                                _exp, "w13_weight"
+                            ):
+                                _w4p = (
+                                    _exp.sm120_w4a4_w13_scale,
+                                    _exp.w13_input_scale_quant.reshape(1),
+                                    _exp.sm120_w4a4_w2_scale,
+                                    _exp.w2_input_scale_quant.reshape(1),
+                                    _exp._sm120_w4a4_swiglu_limit,
+                                )
+                                _tk = int(_exp.moe_runner_config.top_k)
+                                _wh = int(_exp.w2_weight.shape[1])
+                                _rc = 4096
+                                while _rc < _ceil_nt:
+                                    _rc = _w4_bucket(_rc + 1)
+                                    _xw = torch.zeros(
+                                        (_rc, _wh), dtype=torch.bfloat16, device=dev
+                                    )
+                                    _iw = torch.full(
+                                        (_rc, _tk), -1, dtype=torch.int32, device=dev
+                                    )
+                                    nvfp4_w4a4_moe(
+                                        _xw,
+                                        _exp.w13_weight,
+                                        _exp.w13_blockscale_swizzled,
+                                        _exp.w2_weight,
+                                        _exp.w2_blockscale_swizzled,
+                                        _w4p,
+                                        _iw,
+                                        _iw.float(),
+                                    )
+                                    _w4_cnt += 1
+                                logger.info(
+                                    "PP stage %d W4A4 ceiling prewarm compiled %d buckets up to %d rows",
+                                    get_parallel().pp_rank,
+                                    _w4_cnt,
+                                    _ceil_nt,
+                                )
+                                break
+                    except Exception as _w4e:  # noqa: BLE001
+                        logger.warning(
+                            "PP stage W4A4 ceiling prewarm skipped: %r", _w4e
+                        )
             torch.cuda.synchronize(dev)
             if self.pp_group.world_size > 1:
                 torch.distributed.barrier(group=self.pp_group.cpu_group)
