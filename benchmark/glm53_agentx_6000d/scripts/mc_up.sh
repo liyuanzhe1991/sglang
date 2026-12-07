@@ -33,7 +33,7 @@ case "${CMD}" in
       ip="${CLUSTER_SUBNET}.${n}"
       ssh ${SSH_OPTS} "root@${ip}" "mkdir -p ${HOST_WORK_DIR}/scripts"
       scp -q -o BatchMode=yes "${SCRIPT_DIR}/mc_node.sh" "root@${ip}:${HOST_WORK_DIR}/scripts/mc_node.sh"
-      ssh ${SSH_OPTS} "root@${ip}" "bash ${HOST_WORK_DIR}/scripts/mc_node.sh box && rm -rf ${HOST_MC_SSD_DIR}/${SUBDIR}"
+      ssh ${SSH_OPTS} "root@${ip}" "IMG='${IMG:-sglang-glm53f-6000d:repro}' bash ${HOST_WORK_DIR}/scripts/mc_node.sh box && rm -rf ${HOST_MC_SSD_DIR}/${SUBDIR}"
       avail="$(ssh ${SSH_OPTS} "root@${ip}" "df --output=avail -B1 ${HOST_MC_SSD_DIR} | tail -n 1")"
       need=$(( CAP_BYTES / 10 * 9 + 200000000000 ))
       if (( avail <= need )); then

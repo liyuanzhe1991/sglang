@@ -16,7 +16,8 @@ shift 7 || true
 
 CLUSTER_SUBNET="${CLUSTER_SUBNET:-10.33.1}"
 HOST_WORK_DIR="${HOST_WORK_DIR:-/root/glm53-wideep}"
-SGLANG_PY="${SGLANG_PY:-/work/sglang/python}"
+SGLANG_PY="${SGLANG_PY:-/opt/sglang-glm53-dev/python}"
+IB_MAP_PATH="${IB_MAP_PATH:-/opt/glm53-assets/ib_map.json}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/work/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8}"
 DRAFT_BLOCK_SIZE="${DRAFT_BLOCK_SIZE:-6}"
 EXTRA_SLOTS="${DECODE_EXTRA_SLOTS:-8}"
@@ -51,7 +52,7 @@ ALL_ENV="${COMMON_ENV} ${DFLASH_ENV} ${OPT_ENV} ${SIM_ENV} ${DECODE_EXTRA_ENV:-}
 
 PLACE_ARGS=""
 if [[ -n "${EXPERT_PLACEMENT_PATH:-}" ]]; then
-  PLACE_ARGS="--ep-dispatch-algorithm static --init-expert-location ${EXPERT_PLACEMENT_PATH}"
+  PLACE_ARGS="--init-expert-location ${EXPERT_PLACEMENT_PATH}"
 fi
 
 rank=0
@@ -59,8 +60,8 @@ for n in ${NODES}; do
   ip="${CLUSTER_SUBNET}.${n}"
   ssh ${SSH_OPTS} "root@${ip}" "mkdir -p ${HOST_WORK_DIR}/scripts"
   scp -q -o BatchMode=yes "${SCRIPT_DIR}/node_engine.sh" "${SCRIPT_DIR}/wait_ready.sh" "root@${ip}:${HOST_WORK_DIR}/scripts/"
-  ssh ${SSH_OPTS} "root@${ip}" "bash ${HOST_WORK_DIR}/scripts/node_engine.sh box"
-  ssh ${SSH_OPTS} "root@${ip}" "A2A=flashinfer_rdma ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-decode ${TAG} ${TOTAL_RANKS} ${NNODES} ${rank} ${NODE0_IP} ${BMAX} \
+  ssh ${SSH_OPTS} "root@${ip}" "IMG='${IMG:-sglang-glm53f-6000d:repro}' SGLANG_PY='${SGLANG_PY}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh box"
+  ssh ${SSH_OPTS} "root@${ip}" "SGLANG_PY='${SGLANG_PY}' A2A=flashinfer_rdma ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-decode ${TAG} ${TOTAL_RANKS} ${NNODES} ${rank} ${NODE0_IP} ${BMAX} \
     --disable-prefill-cuda-graph --disable-radix-cache \
     --max-mamba-cache-size $(( TOTAL_RANKS * (BMAX + EXTRA_SLOTS) )) \
     --chunked-prefill-size $(( TOTAL_RANKS * 1024 )) --dtype bfloat16 \
@@ -71,7 +72,7 @@ for n in ${NODES}; do
     --decode-log-interval 1 --expert-distribution-recorder-mode stat --expert-distribution-recorder-buffer-size 4096 \
     --stream-interval 20 --admin-api-key ${ADMIN_KEY} \
     --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-bootstrap-port 8998 \
-    --disaggregation-ib-device /work/ib_map.json --num-reserved-decode-tokens ${RES} \
+    --disaggregation-ib-device ${IB_MAP_PATH} --num-reserved-decode-tokens ${RES} \
     --disaggregation-decode-extra-slots ${EXTRA_SLOTS} --enable-cache-report ${PLACE_ARGS} $*"
   rank=$(( rank + 1 ))
 done

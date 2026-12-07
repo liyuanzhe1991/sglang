@@ -2,7 +2,7 @@
 # Node-local Mooncake L3 store container manager (isolated from engine container restarts).
 set -euo pipefail
 
-IMG="${IMG:-lmsysorg/sglang:nightly-dev-cu13-20261117-25c1c439}"
+IMG="${IMG:-sglang-glm53f-6000d:repro}"
 MC_CONTAINER="${MC_CONTAINER:-sglang-mc}"
 HOST_WORK_DIR="${HOST_WORK_DIR:-/root/glm53-wideep}"
 HOST_MC_SSD_DIR="${HOST_MC_SSD_DIR:-/data/sglang-mc}"
@@ -16,6 +16,7 @@ shift || true
 case "${cmd}" in
   box)
     docker rm -f "${MC_CONTAINER}" >/dev/null 2>&1 || true
+    docker stop -t 10 toklin-mc >/dev/null 2>&1 || true
     mkdir -p "${HOST_MC_SSD_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/mc"
     docker run -d --name "${MC_CONTAINER}" --gpus all --network host --ipc host --privileged \
       --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0 \
@@ -68,6 +69,7 @@ PY
     ;;
   down)
     docker rm -f "${MC_CONTAINER}" >/dev/null 2>&1 || true
+    docker stop -t 10 toklin-mc >/dev/null 2>&1 || true
     ;;
   *)
     echo "Usage: mc_node.sh {box|master|store|stop|down}" >&2; exit 2 ;;

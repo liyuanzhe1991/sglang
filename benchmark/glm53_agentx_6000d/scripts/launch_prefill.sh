@@ -15,11 +15,13 @@ BMAX="${6:-32}"
 CLUSTER_SUBNET="${CLUSTER_SUBNET:-10.33.1}"
 IP="${CLUSTER_SUBNET}.${NODE}"
 HOST_WORK_DIR="${HOST_WORK_DIR:-/root/glm53-wideep}"
-SGLANG_PY="${SGLANG_PY:-/work/sglang/python}"
+SGLANG_PY="${SGLANG_PY:-/opt/sglang-glm53-dev/python}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/work/models/GLM-5.3-Flash-DFlash2-ft-ctl-r8}"
 DRAFT_BLOCK_SIZE="${DRAFT_BLOCK_SIZE:-6}"
 CHUNK="${CHUNK:-4096}"
-HICACHE_GB="${HICACHE_GB:-130}"
+HICACHE_GB="${HICACHE_GB:-150}"
+PAGING="${PAGING:-0.05}"
+IB_MAP_PATH="${IB_MAP_PATH:-/opt/glm53-assets/ib_map.json}"
 CACHE_AWARE_ROUTING="${CACHE_AWARE_ROUTING:-0}"
 READY_TIMEOUT_SECS="${PREFILL_READY_TIMEOUT:-${READY_TIMEOUT_SECS:-1800}}"
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10"
@@ -32,7 +34,7 @@ COMMON_ENV="PYTHONPATH=${SGLANG_PY} NCCL_GIN_TYPE=3 NCCL_CUMEM_ENABLE=1 SGLANG_L
 
 ssh -n ${SSH_OPTS} "root@${IP}" "mkdir -p ${HOST_WORK_DIR}/scripts ${HOST_WORK_DIR}/mc"
 scp -q -o BatchMode=yes "${SCRIPT_DIR}/node_engine.sh" "${SCRIPT_DIR}/wait_ready.sh" "root@${IP}:${HOST_WORK_DIR}/scripts/"
-ssh -n ${SSH_OPTS} "root@${IP}" "bash ${HOST_WORK_DIR}/scripts/node_engine.sh box"
+ssh -n ${SSH_OPTS} "root@${IP}" "IMG='${IMG:-sglang-glm53f-6000d:repro}' SGLANG_PY='${SGLANG_PY}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh box"
 
 L3_ARGS_A=""
 L3_ARGS_B=""
@@ -79,19 +81,19 @@ BASE_ARGS="--max-running-requests ${BMAX} --cuda-graph-max-bs-decode ${BMAX} --d
   --speculative-algorithm DFLASH --speculative-draft-model-path ${DRAFT_MODEL_PATH} \
   --speculative-draft-attention-backend fa4 --speculative-num-draft-tokens ${DRAFT_BLOCK_SIZE} \
   --mem-fraction-static ${MEMF} --max-total-tokens ${MTT} --mamba-ssm-dtype float32 \
-  --enable-hierarchical-cache --hicache-size ${HICACHE_GB} --schedule-policy shortest-prefill-first --shortest-prefill-aging-factor 0.25 \
+  --enable-hierarchical-cache --hicache-size ${HICACHE_GB} --hicache-write-policy write_through --schedule-policy shortest-prefill-first --shortest-prefill-aging-factor ${PAGING} \
   --decode-log-interval 1 --enable-cache-report --admin-api-key ${ADMIN_KEY} \
-  --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device /work/ib_map.json"
+  --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device ${IB_MAP_PATH}"
 
 ALL_ENV="${COMMON_ENV} ${PP_ENV} ${OPT_ENV} ${DFLASH_ENV} ${MC_ENV} ${PREFILL_EXTRA_ENV:-}"
 
 PREFILL_BOOTSTRAP_PORT_A="${PREFILL_BOOTSTRAP_PORT_A:-9200}"
 PREFILL_BOOTSTRAP_PORT_B="${PREFILL_BOOTSTRAP_PORT_B:-9201}"
 
-ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30000 BASE_GPU=0 KV_EVENTS_PORT_PAIR='${KVEV_A}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-a pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_A} ${L3_ARGS_A} ${PREFILL_EXTRA_ARGS:-}"
+ssh -n ${SSH_OPTS} "root@${IP}" "SGLANG_PY='${SGLANG_PY}' PORT=30000 BASE_GPU=0 KV_EVENTS_PORT_PAIR='${KVEV_A}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-a pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_A} ${L3_ARGS_A} ${PREFILL_EXTRA_ARGS:-}"
 if [[ "${SKIP_ENGINE_B:-0}" != "1" ]]; then
   sleep 10
-  ssh -n ${SSH_OPTS} "root@${IP}" "PORT=30300 BASE_GPU=4 KV_EVENTS_PORT_PAIR='${KVEV_B}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-b pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_B} ${L3_ARGS_B} ${PREFILL_EXTRA_ARGS:-}"
+  ssh -n ${SSH_OPTS} "root@${IP}" "SGLANG_PY='${SGLANG_PY}' PORT=30300 BASE_GPU=4 KV_EVENTS_PORT_PAIR='${KVEV_B}' ENVS='${ALL_ENV}' bash ${HOST_WORK_DIR}/scripts/node_engine.sh serve-prefill ${TAG}-b pp 4 ${BASE_ARGS} --disaggregation-bootstrap-port ${PREFILL_BOOTSTRAP_PORT_B} ${L3_ARGS_B} ${PREFILL_EXTRA_ARGS:-}"
 fi
 
 ssh -n ${SSH_OPTS} "root@${IP}" "bash ${HOST_WORK_DIR}/scripts/wait_ready.sh ${HOST_WORK_DIR}/logs/${TAG}-a.node0.log ${READY_TIMEOUT_SECS} 30000"

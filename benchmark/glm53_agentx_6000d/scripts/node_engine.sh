@@ -3,7 +3,7 @@
 # Runs on a GPU worker node. Both prefill and decode mount and execute the SAME unified SGLang tree.
 set -euo pipefail
 
-IMG="${IMG:-lmsysorg/sglang:nightly-dev-cu13-20261117-25c1c439}"
+IMG="${IMG:-sglang-glm53f-6000d:repro}"
 CONTAINER_NAME="${CONTAINER_NAME:-sglang-glm53}"
 HOST_WORK_DIR="${HOST_WORK_DIR:-/root/glm53-wideep}"
 HOST_MODEL_DIR="${HOST_MODEL_DIR:-/root/models}"
@@ -11,7 +11,7 @@ HOST_L3_DIR="${HOST_L3_DIR:-/data/sglang-l3}"
 MODEL_PATH="${MODEL_PATH:-/root/models/GLM-5.3-Flash-NVFP4}"
 NET_IFACE="${NET_IFACE:-$(ip route show default 2>/dev/null | awk '{print $5}' | head -n 1 || echo bond0)}"
 IB_DEVS="${IB_DEVS:-mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8}"
-SGLANG_PY="${SGLANG_PY:-/work/sglang/python}"
+SGLANG_PY="${SGLANG_PY:-/opt/sglang-glm53-dev/python}"
 
 MY_IP="$(ip -4 -o addr show "${NET_IFACE}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || hostname -I | awk '{print $1}')"
 cmd="${1:-}"
@@ -20,6 +20,7 @@ shift || true
 case "${cmd}" in
   box)
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    docker stop -t 10 toklin-n2 >/dev/null 2>&1 || true
     mkdir -p "${HOST_L3_DIR}" "${HOST_WORK_DIR}/logs" "${HOST_WORK_DIR}/rec" "${HOST_WORK_DIR}/jit_cache"
     docker run -d --name "${CONTAINER_NAME}" --gpus all --network host --ipc host --privileged \
       --ulimit memlock=-1 --ulimit nofile=1048576 --ulimit core=0 \
@@ -38,7 +39,7 @@ case "${cmd}" in
       docker exec "${CONTAINER_NAME}" true 2>/dev/null && break
       sleep 1
     done
-    if [[ -d "${HOST_WORK_DIR}/overlay_rdma/flashinfer_overlay/flashinfer" ]]; then
+    if [[ "${SGLANG_PY}" != "/opt/sglang-glm53-dev/python" && -d "${HOST_WORK_DIR}/overlay_rdma/flashinfer_overlay/flashinfer" ]]; then
       docker exec "${CONTAINER_NAME}" bash -c '
         d=$(python3 -c "import flashinfer, os; print(os.path.dirname(flashinfer.__file__))")
         cp -r /work/overlay_rdma/flashinfer_overlay/flashinfer/. "$d"/
@@ -127,6 +128,7 @@ case "${cmd}" in
 
   down)
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    docker stop -t 10 toklin-n2 >/dev/null 2>&1 || true
     echo "container removed on ${MY_IP}"
     ;;
 

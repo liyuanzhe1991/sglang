@@ -32,9 +32,10 @@ cleanup() {
   echo "[cleanup] Stopping router, engines, and Mooncake L3..."
   "${SCRIPT_DIR}/launch_router.sh" stop || true
   for n in ${PREFILL_NODES} ${DECODE_NODES}; do
-    ssh -n -o BatchMode=yes "root@${CLUSTER_SUBNET}.${n}" "bash ${HOST_WORK_DIR:-/root/glm53-wideep}/scripts/node_engine.sh stop" || true
+    ssh -n -o BatchMode=yes "root@${CLUSTER_SUBNET}.${n}" "bash ${HOST_WORK_DIR:-/root/glm53-wideep}/scripts/node_engine.sh down" || true
   done
   "${SCRIPT_DIR}/mc_up.sh" stop "${STORE_NODES}" || true
+  for n in ${STORE_NODES}; do ssh -n -o BatchMode=yes "root@${CLUSTER_SUBNET}.${n}" "docker rm -f sglang-mc >/dev/null 2>&1 || true" || true; done
 }
 trap cleanup EXIT INT TERM
 
