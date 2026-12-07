@@ -56,8 +56,12 @@ PY
 import pathlib
 src = pathlib.Path("/opt/sglang/lib/python3.12/site-packages/mooncake/mooncake_store_service.py").read_text(encoding="utf-8")
 needle = 'web.TCPSite(runner, "0.0.0.0", port)'
-assert src.count(needle) == 1, f"Expected 1 occurrence of {needle!r}, got {src.count(needle)}"
-dst = src.replace(needle, 'web.TCPSite(runner, "127.0.0.1", port)', 1)
+already = 'web.TCPSite(runner, "127.0.0.1", port)'
+if already in src:
+    dst = src
+else:
+    assert src.count(needle) == 1, f"Expected 1 occurrence of {needle!r}, got {src.count(needle)}"
+    dst = src.replace(needle, already, 1)
 pathlib.Path("/work/mc/mc_store_service.py").write_text(dst, encoding="utf-8")
 PY
     ENV_FLAGS=()
