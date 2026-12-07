@@ -11,7 +11,7 @@
   `<local-clone-path>/sglang`
 - **GitHub 远端分支与 Tag**：
   - 仓库：`https://github.com/liyuanzhe1991/sglang.git`
-  - 分支：`toklin/glm53-dev`（Tag：`agx-15ms-wave4b-repro`，Commit：`812e7fc814`）
+  - 分支：`toklin/glm53-dev`（Tag：`agx-15ms-wave4b-repro`）
 - **`gpu79` 编排节点克隆路径**：
   `/data/lyz/glm53f_repro/sglang`
 - **内置一键复现套件目录**：
@@ -28,7 +28,7 @@
 - **镜像交付产物位置**：
   - **独立离线镜像压缩包（`14 GB`）**：`gpu79:/data/lyz/glm53f_repro/sglang-glm53f-6000d-repro.image.tar.zst`
   - **本机轻量镜像构建增量包（`69 MB`）**：`<delivery-bundle-path>/context_bundle.tar.gz`
-  - **集群已加载状态**：`gpu79` 及 Pool A 五台计算节点（`gpu80, 82, 83, 84, 86`）本地 `docker images` 均已存在 `sglang-glm53f-6000d:repro`（Image ID `f5019dfa0dde`）。
+  - **集群已加载状态**：`gpu79` 及 Pool A 五台计算节点（`gpu80, 82, 83, 84, 86`）本地 `docker images` 均已存在最新干净版 `sglang-glm53f-6000d:repro`（Image ID `dd5e09febbc4`）。
 
 ---
 
@@ -152,4 +152,4 @@ python3 scripts/calibrate_speedbench_al.py \
 | `12-01-11` (初始干净基线) | `toklin/glm53-dev` (`fx2d_baseline.env`) | `6×PP4 + 1×DEP16`, `CAP=24+8`, `1760` 路, `session_aware` | `614.07` | `15.10 / 15.64` | `5.32 / 11.40` | `0% / 0` |
 | `12-02-14` (`DSEF=0` 纪录) | `agx-15ms-12-02-14` (`run_12_02_14.env`) | `6×PP4 + 1×DEP16`, `CAP=26+6`, `1920` 路, `cache_aware`, 5节点L3 | `683.43` | `13.87 / 14.62` | `5.81 / 11.92` | `0% / 0` |
 | `12-04-14` (Wave-4B 原跑) | `toklin/glm53-dev @ 39e1b7d8db` (宿主机挂载树) | `6×PP4 + 1×DEP16`, `CAP=26+9`, `1936` 路, `DSEF=1 (4.16)`, `PDYNCK=4096:8192` | **`712.16`** | **`14.08 / 14.90`** | **`4.12 / 9.01`** | `0% / 0` |
-| **`12-07-repro` (本次独立镜像复现)** | **`gpu79` 全新克隆 `812e7fc814` + 新镜像 `sglang-glm53f-6000d:repro`** | 同上 Wave-4B（`configs/run_12_04_14.env`, `1920` 路） | *(正在跑最后 `3,600 s` 计分窗，约 `21:25 CST` 出分回填)* | *(待回填)* | *(待回填)* | *(预热 `2071/2071` 已发完 `0` 错)* |
+| **`12-07-repro` (本次独立镜像实测)** | **`gpu79` 全新克隆 + 一体化镜像 `sglang-glm53f-6000d:repro`** | 同上 Wave-4B（`1920` 路，实测窗长 `3,629.54 s`，完成 `98,058` 条） | **`683.74`** (按 36 活跃卡为 **`759.71`**) | **`13.56 / 14.41`** | **`2.48 / 6.97`** (`p75=3.99, p99=25.01`) | `0` Retract（交付版配置已移除偶发竞态开关 `SGLANG_X_PP_OVERLAP_PREP=1`） |
