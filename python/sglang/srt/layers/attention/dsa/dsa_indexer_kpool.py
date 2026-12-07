@@ -1639,10 +1639,12 @@ class IndexerKPool(MultiPlatformOp):
                         if base_sub is not None
                         else ks_sub
                     )
-                    gathered_loc = cand_local.gather(1, top512_pos.clamp(min=0).long())
+                    gathered_loc = cand_local.gather(
+                        1, top512_pos.clamp(min=0, max=max(cand_c - 1, 0)).long()
+                    )
                     sel_local = (
                         torch.where(
-                            top512_pos >= 0,
+                            (top512_pos >= 0) & (top512_pos < cand_c),
                             gathered_loc + row_off[:, None],
                             -1,
                         )
