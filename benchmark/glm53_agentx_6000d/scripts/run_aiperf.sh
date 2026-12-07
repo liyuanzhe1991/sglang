@@ -33,6 +33,7 @@ case "${CMD}" in
     shift 4 || true
     docker exec "${CLI_CONTAINER}" bash -c "rm -rf /work/out/agentx/${TAG} && mkdir -p /work/out/agentx/${TAG} /work/aiperf_mmap_cache /work/logs"
     docker exec -d "${OFF_ENV[@]}" "${AIP_ENV[@]}" "${CLI_CONTAINER}" bash -c "
+      echo \$\$ > /work/logs/agx-${TAG}.aiperf.pid
       exec ${AIPERF_VENV}/bin/aiperf profile \
         --scenario inferencex-agentx-mvp \
         --url http://127.0.0.1:29000 \
@@ -65,7 +66,7 @@ case "${CMD}" in
         echo "[aiperf] Completed ${TAG} after $(( $(date +%s) - t0 )) s."
         break
       fi
-      if ! docker exec "${CLI_CONTAINER}" pgrep -f "aiperf profile.*${TAG}" >/dev/null 2>&1; then
+      if ! docker exec "${CLI_CONTAINER}" bash -c "kill -0 \$(cat /work/logs/agx-${TAG}.aiperf.pid 2>/dev/null || echo 999999999)" >/dev/null 2>&1; then
         echo "[aiperf ERROR] aiperf exited before writing .aiperf_results_ready.json; tail of log:" >&2
         docker exec "${CLI_CONTAINER}" tail -n 30 "/work/logs/agx-${TAG}.aiperf.log" >&2 || true
         exit 1
