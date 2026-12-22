@@ -5,6 +5,7 @@ memory budget), the paged pool, or the published blocks of a sparse table."""
 from __future__ import annotations
 
 import functools
+import os
 from typing import Iterator, Optional, Tuple
 
 import torch
@@ -22,6 +23,12 @@ from .candidate_table import CANDIDATE_BLOCK_SIZE
 
 def _is_sm100() -> bool:
     return current_arch().is_sm(10)
+
+
+def use_prefill_sm120_sparse_indexer() -> bool:
+    return current_arch().is_sm(12) and os.environ.get(
+        "SGLANG_PREFILL_OPT_SM120_SPARSE_INDEXER", "0"
+    ).lower() in ("1", "true")
 
 
 @functools.cache

@@ -3,19 +3,35 @@ its best blocks, a consumer takes its top-k among them."""
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    amax8_varlen,
     amax_topk_blocks,
     candidate_block_mask,
+    candidate_row_lens,
     candidate_topk,
     select_candidate_block_ids,
     topk_among_blocks,
 )
-from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+from sglang.kernels.ops.attention.dsv4.candidate_table import (
+    CANDIDATE_BLOCK_SIZE,
+    sort_candidate_blocks,
+)
+from sglang.kernels.ops.attention.dsv4.index_logits import (
+    FLAT_LOGITS_WIDTH_ALIGN,
+    use_prefill_sm120_sparse_indexer,
+)
+from sglang.kernels.ops.attention.dsv4.topk import (
+    topk_transform_ragged_v2,
+    topk_transform_sparse,
+)
+from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 
 from .scoring import (
     DeepGEMMPrefillData,
@@ -23,6 +39,7 @@ from .scoring import (
     _try_c1_write,
     decode_scores,
     get_deep_gemm_prefill_data,
+    get_index_k_cache,
     prefill_requests,
     score_tiles,
     select_decode,
@@ -40,6 +57,36 @@ from .types import (
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
+logger = logging.getLogger(__name__)
+_DEFAULT_SM120_PREFILL_SPARSE_MAX_ROWS = 16384
+_LOGGED_SM120_PREFILL_SPARSE_CONFIG = False
+
+
+def sm120_prefill_sparse_max_rows() -> int:
+    raw = os.environ.get("SGLANG_SM120_PREFILL_SPARSE_MAX_ROWS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_SM120_PREFILL_SPARSE_MAX_ROWS
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return _DEFAULT_SM120_PREFILL_SPARSE_MAX_ROWS
+
+
+def _log_sm120_prefill_sparse_config(max_rows: int) -> None:
+    global _LOGGED_SM120_PREFILL_SPARSE_CONFIG
+    if _LOGGED_SM120_PREFILL_SPARSE_CONFIG:
+        return
+    is_rank0 = (
+        not torch.distributed.is_initialized()
+        or torch.distributed.get_rank() == 0
+    )
+    if is_rank0:
+        logger.info(
+            "Configured SM120 prefill M-thresholded sparse indexer (max_rows=%d)",
+            max_rows,
+        )
+    _LOGGED_SM120_PREFILL_SPARSE_CONFIG = True
+
 
 class BlockIds(CandidateMetadata, msgspec.Struct):
     # [rows, n] int32 block ids of each query row, unordered, -1 padded; n is the
@@ -49,6 +96,10 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     rows_per_request: Optional[List[int]] = None
     # Hopper decode materializes this once at the source and reuses it in consumers.
     decode_mask: Optional[torch.Tensor] = None
+    # SM120 CP prefill caches sorted blocks / phys_blocks / valid_lens across consumer layers.
+    sparse_sorted_blocks: Optional[torch.Tensor] = None
+    sparse_phys_blocks: Optional[torch.Tensor] = None
+    sparse_valid_lens: Optional[torch.Tensor] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -75,6 +126,13 @@ class DenseBlocksBackend:
         self.topk_blocks = candidate_topk_blocks
         self.block_size = candidate_block_size
         self.use_deep_gemm_prefill = use_deep_gemm_prefill
+        if use_deep_gemm_prefill and use_prefill_sm120_sparse_indexer():
+            from sglang.kernels.ops.attention.dsv4.sm120_sparse_mqa import (
+                warmup_sm120_sparse_mqa,
+            )
+
+            warmup_sm120_sparse_mqa(req_to_token.device)
+            _log_sm120_prefill_sparse_config(sm120_prefill_sparse_max_rows())
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_prefill:
@@ -101,12 +159,17 @@ class DenseBlocksBackend:
             return None
         if isinstance(d, PagedDecodeScores):
             assert self.block_size == 8
+            nblocks = ((d.lens + 7) // 8).to(torch.int32)
             blocks = amax_topk_blocks(
-                d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
+                d.scores, d.lens, nblocks, self.topk_blocks
             )
             published = BlockIds(
                 blocks=blocks,
-                decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                decode_mask=(
+                    candidate_block_mask(blocks, d.lmax, self.block_size)
+                    if d.build_decode_mask
+                    else None
+                ),
             )
         else:
             published = BlockIds(
@@ -188,6 +251,74 @@ class DenseBlocksBackend:
         if data is None:
             return
         assert published is not None
+        use_sparse = use_prefill_sm120_sparse_indexer()
+        sparse_max_rows = sm120_prefill_sparse_max_rows() if use_sparse else 0
+        if use_sparse:
+            _log_sm120_prefill_sparse_config(sparse_max_rows)
+        if (
+            use_sparse
+            and data.num_rows <= sparse_max_rows
+            and self.block_size == CANDIDATE_BLOCK_SIZE
+            and published.blocks.shape[1] > 0
+            and max(data.lens_per_request, default=0)
+            > published.blocks.shape[1] * CANDIDATE_BLOCK_SIZE
+            and inputs.kv_page_table is not None
+            and inputs.kv_page_table.shape[0] >= data.num_rows
+        ):
+            from sglang.kernels.ops.attention.dsv4.sm120_sparse_mqa import (
+                sm120_fp4_sparse_mqa,
+            )
+
+            index_page_size = self.token_to_kv_pool.get_index_k_page_size(
+                inputs.compress_ratio
+            )
+            if (
+                published.sparse_phys_blocks is None
+                or published.sparse_sorted_blocks is None
+                or published.sparse_valid_lens is None
+                or published.sparse_phys_blocks.shape[0] != data.num_rows
+            ):
+                index_page_table = expand_index_page_table(
+                    inputs.kv_page_table[: data.num_rows],
+                    full_page_size=self.token_to_kv_pool.page_size,
+                    compress_ratio=inputs.compress_ratio,
+                    index_page_size=index_page_size,
+                ).contiguous()
+                sorted_blocks = published.blocks[: data.num_rows].clone().contiguous()
+                _, valid_lens = candidate_row_lens(
+                    data.compress_lens, sorted_blocks.shape[1]
+                )
+                phys_blocks = sort_candidate_blocks(
+                    sorted_blocks,
+                    data.compress_lens,
+                    index_page_table,
+                    index_page_size,
+                )
+                published.sparse_sorted_blocks = sorted_blocks
+                published.sparse_phys_blocks = phys_blocks
+                published.sparse_valid_lens = valid_lens
+            k_cache = get_index_k_cache(
+                token_to_kv_pool=self.token_to_kv_pool,
+                layer_id=inputs.layer_id,
+                page_size=index_page_size,
+            )
+            logits = sm120_fp4_sparse_mqa(
+                data.q_fp4,
+                data.q_sf,
+                k_cache,
+                data.weights,
+                published.sparse_phys_blocks,
+                published.sparse_valid_lens,
+                page_size=index_page_size,
+            )
+            topk_transform_sparse(
+                logits,
+                published.sparse_valid_lens,
+                published.sparse_sorted_blocks,
+                inputs.out_raw_indices[: data.num_rows],
+            )
+            data.write_page_indices(inputs)
+            return
         selected = _consume_prefill_blocks(
             data=data,
             kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
@@ -308,6 +439,30 @@ def _publish_tile_blocks(
     block_size: int,
 ) -> None:
     lens = data.compress_lens[tile]
+    if (
+        use_prefill_sm120_sparse_indexer()
+        and block_size == CANDIDATE_BLOCK_SIZE
+        and blocks.shape[1] > 0
+        and max(data.lens_per_request, default=0)
+        > blocks.shape[1] * CANDIDATE_BLOCK_SIZE
+        and logits.stride(0) % CANDIDATE_BLOCK_SIZE == 0
+    ):
+        nblocks = (lens + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+        width_blocks = (
+            logits.shape[1] + CANDIDATE_BLOCK_SIZE - 1
+        ) // CANDIDATE_BLOCK_SIZE
+        keys = logits.new_empty(
+            logits.shape[0], (width_blocks + 3) // 4 * 4, dtype=torch.float32
+        )
+        amax8_varlen(logits, lens, out=keys)
+        zero_offsets = torch.zeros_like(lens)
+        topk_transform_ragged_v2(
+            keys,
+            nblocks,
+            out_offsets=zero_offsets,
+            out_indices=blocks,
+        )
+        return
     for rows, lc in _requests_in_tile(data, tile):
         scores = logits[rows, :lc]
         scores.masked_fill_(

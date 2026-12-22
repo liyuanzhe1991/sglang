@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
 import logging
+import math
 import os
 import re
 import tempfile
 import threading
 from typing import Any, Dict
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from starlette.routing import Mount
 
@@ -30,6 +33,7 @@ from sglang.srt.environ import envs
 from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.runtime_context import describe_kv_events_publisher, get_serving
 from sglang.srt.server_args import redact_server_args_secrets
+from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
 logger = logging.getLogger(__name__)
@@ -53,18 +57,188 @@ def set_prometheus_multiproc_dir():
             dir=os.environ["PROMETHEUS_MULTIPROC_DIR"]
         )
     else:
-        prometheus_multiproc_dir = tempfile.TemporaryDirectory()
+        shm_dir = (
+            "/dev/shm"
+            if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK)
+            else None
+        )
+        try:
+            prometheus_multiproc_dir = tempfile.TemporaryDirectory(
+                prefix="sglang_prom_", dir=shm_dir
+            )
+        except OSError:
+            prometheus_multiproc_dir = tempfile.TemporaryDirectory(
+                prefix="sglang_prom_"
+            )
         os.environ["PROMETHEUS_MULTIPROC_DIR"] = prometheus_multiproc_dir.name
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
+_COMPACT_RANK_LABELS = frozenset(
+    {"dp_rank", "tp_rank", "pp_rank", "moe_ep_rank", "pid"}
+)
+_COMPACT_MAX_GAUGES = frozenset(
+    {
+        "sglang:is_cuda_graph",
+        "sglang:startup_time_seconds",
+        "sglang:startup_cuda_graph_time_seconds",
+    }
+)
+_COMPACT_MEAN_GAUGE_EXACT = frozenset(
+    {"sglang:page_size", "sglang:context_len", "sglang:utilization"}
+)
+_COMPACT_MEAN_GAUGE_SUFFIXES = (
+    "_rate",
+    "_ratio",
+    "_usage",
+    "_occupancy",
+    "_utilization",
+    "_length",
+    "_seconds",
+    "_gb",
+)
+
+
+def _aggregate_compact_values(metric_name: str, metric_type: str, values: list[float]) -> float:
+    finite = [v for v in values if not math.isnan(v)]
+    if not finite:
+        return float("nan")
+    if metric_type != "gauge":
+        return sum(finite)
+    if metric_name in _COMPACT_MAX_GAUGES:
+        return max(finite)
+    if metric_name in _COMPACT_MEAN_GAUGE_EXACT or metric_name.endswith(
+        _COMPACT_MEAN_GAUGE_SUFFIXES
+    ):
+        return sum(finite) / len(finite)
+    return sum(finite)
+
+
+def _strip_help_lines(output: bytes) -> bytes:
+    return b"".join(
+        line
+        for line in output.splitlines(keepends=True)
+        if not line.startswith(b"# HELP ")
+    )
+
+
+class _CompactMultiProcessCollector:
+    def __init__(self, collector):
+        self._collector = collector
+
+    def describe(self):
+        return []
+
+    def collect(self):
+        from prometheus_client.samples import Sample
+
+        for metric in self._collector.collect():
+            grouped: dict[tuple[str, tuple[tuple[str, str], ...]], list[float]] = {}
+            for sample in metric.samples:
+                if metric.type == "histogram" and sample.name.endswith("_bucket"):
+                    continue
+                labels = tuple(
+                    (k, v)
+                    for k, v in sample.labels.items()
+                    if k not in _COMPACT_RANK_LABELS
+                )
+                grouped.setdefault((sample.name, labels), []).append(float(sample.value))
+            metric.samples = [
+                Sample(
+                    name=sname,
+                    labels=dict(labels),
+                    value=_aggregate_compact_values(metric.name, metric.type, vals),
+                )
+                for (sname, labels), vals in grouped.items()
+            ]
+            if metric.samples:
+                yield metric
+
+
+def _gzip_accepted(accept_encoding: str) -> bool:
+    for part in accept_encoding.split(","):
+        token, *params = (p.strip() for p in part.split(";"))
+        if token.lower() != "gzip":
+            continue
+        for param in params:
+            if param.lower().startswith("q="):
+                try:
+                    if float(param[2:]) <= 0.0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from prometheus_client import CollectorRegistry, exposition, multiprocess
 
+    compact = get_bool_env_var("SGLANG_COMPACT_PROMETHEUS_METRICS", "false")
     registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    mp_collector = multiprocess.MultiProcessCollector(None)
+    if compact:
+        registry.register(_CompactMultiProcessCollector(mp_collector))
+        logger.info(
+            "Enabled compact off-thread Prometheus metrics (multiproc_dir=%s)",
+            os.environ.get("PROMETHEUS_MULTIPROC_DIR", ""),
+        )
+    else:
+        registry.register(mp_collector)
+
+    def _render_metrics(
+        accept_header: str,
+        accept_encoding_header: str,
+        names: list[str] | None,
+    ) -> tuple[bytes, bytes, bool]:
+        encoder, content_type = exposition.choose_encoder(accept_header)
+        target_registry = registry.restricted_registry(names) if names else registry
+        output = encoder(target_registry)
+        if compact and content_type.startswith("text/plain"):
+            output = _strip_help_lines(output)
+        use_gzip = _gzip_accepted(accept_encoding_header)
+        if use_gzip:
+            output = gzip.compress(output, compresslevel=1)
+        return output, content_type.encode("latin-1"), use_gzip
+
+    async def metrics_app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", ())
+        }
+        query_string = scope.get("query_string", b"").decode("latin-1")
+        names = parse_qs(query_string).get("name[]") if query_string else None
+        body, content_type, use_gzip = await asyncio.to_thread(
+            _render_metrics,
+            headers.get("accept", ""),
+            headers.get("accept-encoding", ""),
+            names,
+        )
+        resp_headers = [
+            (b"content-type", content_type),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"vary", b"Accept-Encoding"),
+        ]
+        if use_gzip:
+            resp_headers.append((b"content-encoding", b"gzip"))
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": resp_headers,
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b"" if scope.get("method") == "HEAD" else body,
+            }
+        )
+
+    metrics_route = Mount("/metrics", metrics_app)
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")

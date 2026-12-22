@@ -7,8 +7,10 @@ NARROW = os.getenv("AX41_C1_WIDTH32") == "1"
 WRITE = os.getenv("AX41_C1_WRITE") == "1"
 WRITE18 = os.getenv("AX41_C1_WRITE18", "1" if WRITE else "0") == "1"
 COMPACT = os.getenv("AX41_C1_COMPACT", "1" if ENABLED else "0") == "1"
+L20_PAGED = os.getenv("AX41_C1_L20_PAGED", "1" if COMPACT else "0") == "1"
 HEAD_48_24 = os.getenv("AX41_B3_HEAD_48_24", "1" if ENABLED else "0") == "1"
 MLA_CPB5 = os.getenv("AX41_B3_MLA_CPB5", "0") == "1"
+MIXED_CPB5 = MLA_CPB5 and os.getenv("AX41_B3_MIXED_CPB5", "0") == "1"
 # Static serving (real PD / non-simulated decode) uses the existing bounded 32K
 # full graphs on full BS2/BS3 steps even without a prior EXTEND step.
 STATIC_C1 = os.getenv("AX41_B3_STATIC_C1", "1" if (ENABLED and NARROW) else "0") == "1"
@@ -19,8 +21,10 @@ FLAGS = (
     WRITE,
     WRITE18,
     COMPACT,
+    L20_PAGED,
     HEAD_48_24,
     MLA_CPB5,
+    MIXED_CPB5,
     STATIC_C1,
     os.getenv("AX41_HEAD_TP4") == "1",
     os.getenv("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1",
@@ -119,8 +123,9 @@ def labels(role, size, attention):
     return [prefix + g for g in groups] + ["idle_" + g for g in groups] + ["idle_empty"]
 
 
-def expected_c1(rows, width, compact):
-    return [[20, rows, width, 6, "direct"]] + [
+def expected_c1(rows, width, compact, l20_paged=False):
+    l20_mode = "direct_paged" if (l20_paged and width > 32768) else "direct"
+    return [[20, rows, width, 6, l20_mode]] + [
         [layer, rows, 16384, 6, "direct_compact"] if compact
         else [layer, rows, width, 6, "direct"]
         for layer in (24, 28, 32, 36)
@@ -261,7 +266,8 @@ def extra(head, runner, key, run_once, hook, n):
     """All ranks capture the same keys. Mixed C1 always keeps the full logical range."""
     global capturing
     from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
-    from sglang.srt.models import decodeproj
+    from sglang.srt.models import decodeproj, early_shared, m18_move6, t11_route_probe
+    from sglang.kernels.ops.attention import b3att18
     from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import FullCudaGraphBackend
 
     role = "draft" if runner.model_runner.is_draft_worker else "target"
@@ -281,43 +287,97 @@ def extra(head, runner, key, run_once, hook, n):
     existing = runners.setdefault(role, runner)
     if existing is not runner:
         raise RuntimeError(f"Mismatched runner for role {role}")
-    for name in labels(role, key.size, attn):
-        candidate = dataclasses.replace(key, variant_label=name)
+    capture_items = [(name, name, False) for name in labels(role, key.size, attn)]
+    if MIXED_CPB5 and role == "target" and key.size == 3:
+        for base_name in labels(role, key.size, attn):
+            cpb_name = b3att18.mixed_variant_for(base_name, attn)
+            if cpb_name is not None:
+                capture_items.append((base_name, cpb_name, True))
+    for base_name, variant_name, is_cpb5 in capture_items:
+        candidate = dataclasses.replace(key, variant_label=variant_name)
         try:
-            capturing = name
+            capturing = base_name
             head.capture = role
             head.capture_rows = n
             head.called.clear()
+            b3att18.capturing_cpb5 = is_cpb5
             decodeproj.begin("single_swa256" if role == "target" else "head_single")
-            scoring._DIRECT_C1 = name.startswith("direct_")
+            scoring._DIRECT_C1 = base_name.startswith("direct_")
             scoring._C1_COMPACT = COMPACT and scoring._DIRECT_C1
+            scoring._C1_L20_PAGED = L20_PAGED and scoring._DIRECT_C1
             scoring._C1_ROWS = n if scoring._DIRECT_C1 else None
             assert not scoring._C1_WIDTH32 and not scoring.c1shadow.enabled
             scoring._c1_trace = []
-            runner.backend.capture_one(candidate, run_once, capture_inputs=None, post_warmup_hook=hook)
+            move6_on = m18_move6.begin_capture(role, variant_name, n)
+            t11_route_probe.begin_capture(role, n)
+            if move6_on:
+                grid_val = 0
+                use_early = bool(m18_move6.EARLY_SHARED and not base_name.startswith("idle_"))
+            else:
+                grid_val, use_early = head.u375_grid_for(role, n, base_name, mixed=True)
+            grid_ext, previous_grid = head._enter_u375_grid(role, n, grid_val)
+            try:
+                tok_early = early_shared.enabled.set(use_early)
+                tok_draft = early_shared.allow_draft.set(use_early and role == "draft")
+                try:
+                    runner.backend.capture_one(candidate, run_once, capture_inputs=None, post_warmup_hook=hook)
+                finally:
+                    early_shared.allow_draft.reset(tok_draft)
+                    early_shared.enabled.reset(tok_early)
+            finally:
+                if grid_ext is not None:
+                    grid_ext.set_u375_gridcap(previous_grid)
+                move6_layers = m18_move6.end_capture()
+                t11_route_probe.end_capture()
+            if move6_on and move6_layers != list(range(40)):
+                raise RuntimeError(f"M18 MOVE6 captured incomplete layers for {candidate}: {len(move6_layers)}")
+            if move6_on:
+                head._emit(
+                    "move6_capture",
+                    key=str(candidate),
+                    rows=n,
+                    layers=len(move6_layers),
+                    coop=m18_move6.COOP,
+                    grid=m18_move6.GRID,
+                    early_shared=use_early,
+                    cpb5=is_cpb5,
+                )
             assert head.called == [role]
             if idle_attention():
                 assert not scoring._c1_trace
             if scoring._DIRECT_C1:
-                assert scoring._c1_trace == expected_c1(n, 1048843, scoring._C1_COMPACT)
-            m = head_rows(name, n, role)
+                assert scoring._c1_trace == expected_c1(
+                    n, 1048843, scoring._C1_COMPACT, scoring._C1_L20_PAGED
+                )
+            m = head_rows(base_name, n, role)
             head._emit(
-                "mixed_capture",
+                "mixed_cpb_capture" if is_cpb5 else "mixed_capture",
                 role=role,
                 key=str(candidate),
                 rows=n,
                 head_rows=m,
                 head_parts=head.head_parts.get(m, 0),
+                u375_grid=m18_move6.GRID if move6_on else grid_val,
+                move6=move6_on,
+                early_shared=use_early,
                 c1=scoring._c1_trace,
                 projection_calls=decodeproj.check(),
                 swa_calls=decodeproj.swa_check(candidate, role),
             )
-            keys[role, key.size, attn, name] = candidate
+            if is_cpb5:
+                assert variant_name not in b3att18.mixed_keys
+                b3att18.mixed_keys[variant_name] = candidate
+            else:
+                keys[role, key.size, attn, base_name] = candidate
         finally:
+            m18_move6.end_capture()
+            t11_route_probe.end_capture()
             decodeproj.begin("head_tp4")
+            b3att18.capturing_cpb5 = False
             scoring._c1_trace = None
             scoring._DIRECT_C1 = False
             scoring._C1_COMPACT = False
+            scoring._C1_L20_PAGED = False
             scoring._C1_ROWS = None
             capturing = head.capture = head.capture_rows = None
 
@@ -337,12 +397,19 @@ def replay(head, runner, key, batch):
         head.state["direct"] = bool(rows and key.attention_variant == "candidate_filtered")
     assert head_rows(name, key.size * WIDTH[role], role) == p["head"] * WIDTH[role]
     key = keys[role, key.size, key.attention_variant, name]
+    chosen_name = name
+    if role == "target" and MIXED_CPB5:
+        from sglang.kernels.ops.attention import b3att18
+        key, chosen_name = b3att18.override_mixed(head.state, runner, name, key, batch)
     result = runner.backend.replay(key, batch)
+    from sglang.srt.models import t11_route_probe
+    if t11_route_probe.ENABLED:
+        t11_route_probe.after_replay(role, head.state, key.size * WIDTH[role], chosen_name, key.size)
     entry = dict(
         key=str(key),
         rows=rows,
         size=key.size,
-        variant=name,
+        variant=chosen_name,
         head_rows=p["head"] * WIDTH[role],
         padded_rows=key.size * WIDTH[role],
     )

@@ -55,12 +55,19 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    is_xpu,
+)
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_SM120_MHC_BF16_MID = get_bool_env_var("SGLANG_OPT_SM120_MHC_BF16_MID", "true")
 
 
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
@@ -382,17 +389,27 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
         )
-        and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+        and (
+            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+            or (get_platform().is_sm120 and _SM120_MHC_BF16_MID)
+        )
         and not is_batch_invariant_mode_enabled()
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
 
+    sm120_medium = (
+        bf16_parts is not None
+        and get_platform().is_sm120
+        and _SM120_MHC_BF16_MID
+        and 32 <= x_flat.shape[0] < 4096
+        and x_flat.shape[1] % 4096 == 0
+    )
     bf16_decode_grid = (
         bf16_parts is not None
         and get_platform().is_sm100
         and get_platform().device_sm != 107
         and x_flat.shape[0] <= 256
-    )
+    ) or sm120_medium
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
     )

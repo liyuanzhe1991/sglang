@@ -78,7 +78,7 @@ from sglang.srt.server_args import (
     ServerArgs,
 )
 from sglang.srt.utils import numa_utils
-from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.common import TypeBasedDispatcher, get_bool_env_var
 from sglang.srt.utils.device import maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
@@ -126,6 +126,7 @@ class DPBudget:
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self._rr_cursor = 0
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -133,20 +134,55 @@ class DPBudget:
             if load.timestamp == self.last_timestamp[load.dp_rank]:
                 continue
             self.last_timestamp[load.dp_rank] = load.timestamp
-            self.total_requests[load.dp_rank] = (
-                load.num_running_reqs + load.num_waiting_reqs
-            )
+            waiting_reqs = load.num_waiting_reqs
+            disagg = getattr(load, "disaggregation", None)
+            if disagg is not None and disagg.mode == "decode":
+                pd_inflight = (
+                    disagg.decode_prealloc_queue_reqs
+                    + disagg.decode_transfer_queue_reqs
+                    + disagg.decode_retracted_queue_reqs
+                )
+                queues = getattr(load, "queues", None)
+                base_waiting = queues.waiting if queues is not None else waiting_reqs
+                waiting_reqs = max(waiting_reqs, base_waiting + pd_inflight)
+            self.total_requests[load.dp_rank] = load.num_running_reqs + waiting_reqs
             self.total_tokens[load.dp_rank] = load.num_total_tokens
 
-    def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
+    def dispatch(
+        self,
+        method: LoadBalanceMethod,
+        estimated_tokens: int = 0,
+        *,
+        active_ranks: list[int] | None = None,
+    ):
+        candidates = (
+            active_ranks if active_ranks is not None else range(self.num_dp_ranks)
+        )
+        if not candidates:
+            raise RuntimeError("No active DP workers are available for routing.")
+        cursor = self._rr_cursor
+        n = self.num_dp_ranks
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
-            target_rank = self.total_requests.index(min(self.total_requests))
+            target_rank = min(
+                candidates,
+                key=lambda i: (
+                    self.total_requests[i],
+                    self.total_tokens[i],
+                    (i - cursor) % n,
+                ),
+            )
+            self._rr_cursor = (target_rank + 1) % n
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
             # Use total_requests as a tie-breaker when total_tokens are equal
             target_rank = min(
-                range(self.num_dp_ranks),
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
+                candidates,
+                key=lambda i: (
+                    self.total_tokens[i],
+                    self.total_requests[i],
+                    (i - cursor) % n,
+                ),
             )
+            self._rr_cursor = (target_rank + 1) % n
         else:
             return None
 
@@ -185,6 +221,20 @@ class DataParallelController:
             )
 
         # Dispatch method
+        self._dp_context_waterfill = (
+            get_bool_env_var("SGLANG_DP_CONTEXT_WATERFILL")
+            and get_disagg().disaggregation_mode == "decode"
+            and get_exec().moe.elastic_ep_backend is None
+            and get_parallel().num_dp_ranks > 1
+        )
+        if self._dp_context_waterfill:
+            self.load_balance_method = LoadBalanceMethod.TOTAL_REQUESTS
+            logger.info(
+                "Enabled PD decode DP context water-filling "
+                "(num_dp_ranks=%d, load_balance_method=%s)",
+                get_parallel().num_dp_ranks,
+                self.load_balance_method.name,
+            )
         self.round_robin_counter = 0
         self.health_round_robin_counter = 0
         dispatch_lookup = {
@@ -899,21 +949,48 @@ class DataParallelController:
         target_rank = req.bootstrap_room % len(self.workers)
         sock_send(self.workers[target_rank], req)
 
+    @staticmethod
+    def _estimate_req_tokens(req: Req) -> int:
+        input_ids = getattr(req, "input_ids", None)
+        if input_ids is not None:
+            return len(input_ids)
+        input_embeds = getattr(req, "input_embeds", None)
+        if input_embeds is not None:
+            return len(input_embeds)
+        return 0
+
     def total_requests_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
+        if not self._dp_context_waterfill and self.maybe_external_dp_rank_routing(req):
             return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        estimated_tokens = self._estimate_req_tokens(req)
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            estimated_tokens=estimated_tokens,
+            active_ranks=self._active_workers,
+        )
+        if (
+            self._dp_context_waterfill
+            and getattr(req, "routed_dp_rank", None) is not None
+        ):
+            req.routed_dp_rank = target_worker
+        before = time.perf_counter_ns()
         sock_send(self.workers[target_worker], req)
+        _obs.emit(
+            "dispatch",
+            rid=req.rid,
+            rank=int(target_worker),
+            before=before,
+            sent=time.perf_counter_ns(),
+        )
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        # input_embeds requests carry input_ids=None.
-        estimated_tokens = (
-            len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
-        )
+        estimated_tokens = self._estimate_req_tokens(req)
         target_worker = self.dp_budget.dispatch(
-            LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+            LoadBalanceMethod.TOTAL_TOKENS,
+            estimated_tokens=estimated_tokens,
+            active_ranks=self._active_workers,
         )
         sock_send(self.workers[target_worker], req)
 

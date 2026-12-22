@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import atexit
 import ctypes
 import ctypes.util
 import json
 import logging
 import math
+import mmap
 import os
 import resource
+import threading
 import time
 import weakref
 from collections import defaultdict
@@ -31,6 +34,77 @@ _is_hip = is_hip()
 
 _CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
 _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
+_MADV_DONTNEED = getattr(mmap, "MADV_DONTNEED", 4)
+_PAGE_SIZE = mmap.PAGESIZE
+
+_CUDA_HOST_REGISTERED_LOCK = threading.Lock()
+_CUDA_HOST_REGISTERED_ENTRIES: list[
+    tuple[weakref.ref | None, list[tuple[int, int]], bool]
+] = []
+_CUDA_HOST_ATEXIT_REGISTERED = False
+
+
+def _madvise_dontneed_ranges(ranges: list[tuple[int, int]]) -> None:
+    try:
+        lib = _libc()
+    except OSError:
+        return
+    for ptr, size in ranges:
+        if not ptr or size < _PAGE_SIZE:
+            continue
+        aligned_start = (ptr + _PAGE_SIZE - 1) & ~(_PAGE_SIZE - 1)
+        aligned_end = (ptr + size) & ~(_PAGE_SIZE - 1)
+        if aligned_end > aligned_start:
+            lib.madvise(
+                ctypes.c_void_p(aligned_start),
+                ctypes.c_size_t(aligned_end - aligned_start),
+                _MADV_DONTNEED,
+            )
+
+
+def _track_cuda_host_registered_ranges(
+    buffer: torch.Tensor, registered_ranges: list[tuple[int, int]]
+) -> None:
+    global _CUDA_HOST_ATEXIT_REGISTERED
+    try:
+        buf_ref = weakref.ref(buffer)
+    except TypeError:
+        buf_ref = None
+    is_hugepage = tensor_uses_hugepage(buffer)
+    with _CUDA_HOST_REGISTERED_LOCK:
+        _CUDA_HOST_REGISTERED_ENTRIES.append((buf_ref, registered_ranges, is_hugepage))
+        if not _CUDA_HOST_ATEXIT_REGISTERED:
+            atexit.register(_unregister_all_cuda_host_ranges_atexit)
+            _CUDA_HOST_ATEXIT_REGISTERED = True
+
+
+def _unregister_all_cuda_host_ranges_atexit() -> None:
+    with _CUDA_HOST_REGISTERED_LOCK:
+        pending: list[tuple[list[tuple[int, int]], bool]] = []
+        for buf_ref, ranges, is_hugepage in reversed(_CUDA_HOST_REGISTERED_ENTRIES):
+            if not ranges:
+                continue
+            if buf_ref is not None and buf_ref() is None:
+                ranges.clear()
+                continue
+            pending.append((list(ranges), is_hugepage))
+            ranges.clear()
+        _CUDA_HOST_REGISTERED_ENTRIES.clear()
+    if not pending:
+        return
+    try:
+        cudart = torch.cuda.cudart()
+    except Exception:
+        return
+    for ranges, is_hugepage in pending:
+        try:
+            remaining = _cuda_host_unregister_ranges(
+                cudart, ranges, operation="atexit cleanup"
+            )
+            if not remaining and not is_hugepage:
+                _madvise_dontneed_ranges(ranges)
+        except Exception:
+            pass
 
 
 class HostTensorAllocator:
@@ -45,6 +119,15 @@ class HostTensorAllocator:
         )
         self.dtype = dtype
         self.dims = dims
+        if (
+            not envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.is_set()
+            and envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get() == 0
+        ):
+            default_threads = min(8, max(1, (os.cpu_count() or 8) // 8))
+            with envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.override(
+                default_threads
+            ):
+                return alloc_mmap(dims, dtype)
         return alloc_mmap(dims, dtype)
 
     @classmethod
@@ -262,6 +345,8 @@ def _cuda_host_register(
         # cudaHostUnregister to receive each base pointer, not just the tensor's
         # original base once after several independent registrations.
         setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, registered_ranges)
+        if registered_ranges:
+            _track_cuda_host_registered_ranges(buffer, registered_ranges)
     except Exception:
         remaining_ranges = _cuda_host_unregister_ranges(
             cudart, registered_ranges, operation="registration rollback"
@@ -269,8 +354,6 @@ def _cuda_host_register(
         if remaining_ranges:
             setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
         raise
-    if total > 0:
-        _mlock_host_buffer(buffer)
 
 
 def _cuda_host_unregister_ranges(
@@ -305,12 +388,29 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     if not registered_ranges:
         return
 
+    with _CUDA_HOST_REGISTERED_LOCK:
+        ranges_to_unregister = list(registered_ranges)
+        registered_ranges.clear()
+
+    if not ranges_to_unregister:
+        return
+
     remaining_ranges = _cuda_host_unregister_ranges(
-        cudart, registered_ranges, operation="host-pool destroy"
+        cudart, ranges_to_unregister, operation="host-pool destroy"
     )
+    with _CUDA_HOST_REGISTERED_LOCK:
+        registered_ranges.extend(remaining_ranges)
+        if not registered_ranges:
+            _CUDA_HOST_REGISTERED_ENTRIES[:] = [
+                entry
+                for entry in _CUDA_HOST_REGISTERED_ENTRIES
+                if entry[1] is not registered_ranges
+            ]
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
     if not remaining_ranges:
         _munlock_host_buffer(buffer)
+        if not tensor_uses_hugepage(buffer):
+            _madvise_dontneed_ranges(ranges_to_unregister)
 
 
 @lru_cache(maxsize=1)
@@ -320,6 +420,8 @@ def _libc() -> ctypes.CDLL:
     lib.mlock.restype = ctypes.c_int
     lib.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.munlock.restype = ctypes.c_int
+    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    lib.madvise.restype = ctypes.c_int
     return lib
 
 

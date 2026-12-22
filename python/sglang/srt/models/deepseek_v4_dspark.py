@@ -54,6 +54,8 @@ from sglang.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _sm120_draft_wo_a_enabled,
+    _sm120_wo_a_fuse_mxfp8_enabled,
     hc_head_torch,
     make_hc_head_params,
 )
@@ -359,16 +361,28 @@ class DSparkAttention(MqaAttentionBase):
         )
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
+            draft_pack = (
+                getattr(self, "_wo_a_fp8_pack", None)
+                if _sm120_draft_wo_a_enabled()
+                else None
+            )
+            fuse_mxfp8_quant = (
+                draft_pack is not None
+                and _sm120_wo_a_fuse_mxfp8_enabled()
+                and self.use_flashinfer_mxfp8_wo_b
+            )
             o = _apply_wo_a_bf16_matmul(
                 o,
                 wo_a,
                 is_decode=forward_batch.forward_mode.is_decode(),
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
+                fuse_mxfp8_quant=fuse_mxfp8_quant,
                 fast_path=self.is_dsv41,
+                wo_a_fp8_pack=draft_pack,
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2]) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)
@@ -1118,6 +1132,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+            if _sm120_draft_wo_a_enabled() and hasattr(
+                stage.self_attn, "prepare_sm120_grouped_wo_a"
+            ):
+                stage.self_attn.prepare_sm120_grouped_wo_a()
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

@@ -52,7 +52,7 @@ class Inbox:
         self.ptr=ct.c_void_p()
         self.remote=ct.c_void_p()
         self.sent=self.got=0
-        self.quiet=False
+        self.quiet=os.environ.get("AX41_FOLD_DEBUG")!="1"
         self.pending=None
         self.lock=threading.RLock()
         self.closed=False
@@ -213,7 +213,7 @@ class Inbox:
                     self.close()
                     (root/f'closed{self.rank}').write_text('ok\n')
                     return
-                if not self.quiet and (root/'QUIET').exists():
+                if (root/'QUIET').exists() and not (root/f'quiet{self.rank}').exists():
                     with self.lock:
                         self.drain()
                         self.quiet=True

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -2234,6 +2235,62 @@ def _cudnn_mxfp8_reuses_graphs() -> bool:
     return getattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)()
 
 
+_B12X_TILE64_RUNNERS: dict = {}
+_B12X_TILE64_EMPTY_CACHE: dict = {}
+
+
+def _maybe_b12x_tile64_mxfp8(
+    q_input: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale_u8: torch.Tensor,
+    weight_scale_t: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Bitwise-exact b12x tile=(16/32, 64) / (32, 128) selector for SM120 decode shapes.
+    Keeps identical K=128 reduction order (100% bit-exact vs default b12x) while doubling
+    CTA count across the 156 SMs on RTX 6000D for wo_b (N=5120, K=8192) & wqkv_a (N=1792, K=5120)."""
+    mode = os.environ.get("AX41_B12X_TILE64", "1").strip().lower()
+    if mode not in ("1", "true", "on", "wob", "wob_wqb", "all"):
+        return None
+    if output_dtype != torch.bfloat16:
+        return None
+    m, k = q_input.shape
+    n = weight.shape[0]
+    if m > 32 or (k & 127) != 0 or (n & 63) != 0:
+        return None
+    tmn = None
+    if n == 5120 and k == 8192:  # wo_b: N=5120 -> 80 CTAs instead of 40
+        tmn = (16, 64) if m <= 16 else (32, 64)
+    elif mode in ("1", "true", "on", "wob_wqb", "all") and n == 32768 and k == 1280:  # wq_b
+        tmn = (16, 64) if m <= 16 else (32, 128)
+    elif mode in ("1", "true", "on", "all") and n <= 4096 and k == 5120:  # wqkv_a / narrow
+        tmn = (16, 64) if m <= 16 else (32, 64)
+    if tmn is None:
+        return None
+    dev = q_input.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    runner = _B12X_TILE64_RUNNERS.get(output_dtype)
+    if runner is None:
+        from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _b12x_gemm_mxfp8_runner
+
+        runner = _b12x_gemm_mxfp8_runner(12, 0, False, output_dtype)
+        _B12X_TILE64_RUNNERS[output_dtype] = runner
+    empties = _B12X_TILE64_EMPTY_CACHE.get(dev_idx)
+    if empties is None:
+        empties = (
+            torch.empty((0,), dtype=torch.float32, device=dev),
+            torch.empty((0,), dtype=torch.uint8, device=dev),
+        )
+        _B12X_TILE64_EMPTY_CACHE[dev_idx] = empties
+    out = torch.empty((m, n), dtype=output_dtype, device=dev)
+    tactic = (tmn, (1, 1), False, False, "sm120", None)
+    runner.forward(
+        [q_input, weight.t(), x_scale_u8, weight_scale_t, empties[0], out, empties[1]],
+        tactic=tactic,
+    )
+    return out
+
+
 def flashinfer_mxfp8_blockscaled_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2290,7 +2347,15 @@ def flashinfer_mxfp8_blockscaled_linear(
     else:
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
 
-    if pin_tactic:
+    output = None
+    if backend == "b12x" and get_platform().is_sm120:
+        output = _maybe_b12x_tile64_mxfp8(
+            q_input, weight, x_scale_u8, weight_scale_t, output_dtype
+        )
+
+    if output is not None:
+        pass
+    elif pin_tactic:
         from flashinfer.autotuner import autotune
 
         with autotune(False, skip_ops={"mxfp8_gemm"}):

@@ -525,12 +525,23 @@ def _sm120_grouped_wo_a_enabled() -> bool:
     return os.environ.get("SGLANG_OPT_SM120_GROUPED_WO_A", "0") == "1"
 
 
+def _sm120_wo_a_fuse_mxfp8_enabled() -> bool:
+    return os.environ.get("AX41_WO_A_FUSE_MXFP8", "1") == "1"
+
+
+def _sm120_draft_wo_a_enabled() -> bool:
+    return os.environ.get("AX41_DRAFT_WO_A_W8A16", "1") == "1"
+
+
 def _log_sm120_grouped_wo_a_once() -> None:
     global _SM120_GROUPED_WO_A_LOGGED
     if _SM120_GROUPED_WO_A_LOGGED:
         return
     _SM120_GROUPED_WO_A_LOGGED = True
-    log_info_on_rank0(logger, "Enabled SM120 grouped split-K wo_a")
+    log_info_on_rank0(
+        logger,
+        f"Enabled SM120 grouped split-K wo_a (fuse_mxfp8={_sm120_wo_a_fuse_mxfp8_enabled()}, draft_w8a16={_sm120_draft_wo_a_enabled()})",
+    )
 
 
 def _apply_wo_a_bf16_matmul(
@@ -548,10 +559,11 @@ def _apply_wo_a_bf16_matmul(
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
     global _wo_a_aiter_batched_gemm_disabled
+    use_w8_fused = fuse_mxfp8_quant and _sm120_wo_a_fuse_mxfp8_enabled()
     if (
         wo_a_fp8_pack is not None
         and (is_decode or is_target_verify)
-        and not fuse_mxfp8_quant
+        and (not fuse_mxfp8_quant or use_w8_fused)
         and fast_path
         and _is_cuda
         and get_platform().is_blackwell
@@ -567,6 +579,10 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         _log_sm120_grouped_wo_a_once()
+        if use_w8_fused:
+            return Mxfp8SwizzledInput(
+                *wo_a_w8a16_small_batch(o, *wo_a_fp8_pack, fuse_mxfp8=True)
+            )
         return wo_a_w8a16_small_batch(o, *wo_a_fp8_pack, fuse_mxfp8=False)
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
@@ -1270,9 +1286,12 @@ class MqaAttentionBase(nn.Module):
         """Whether wo_b consumes FlashInfer-swizzled MXFP8, so wo_a can fuse the
         quantization into its epilogue. Not known until wo_b's weights load."""
         quant_method = getattr(self.wo_b, "quant_method", None)
-        return getattr(
-            quant_method, "mxfp8_dense_backend", None
-        ) == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL and (
+        backend = getattr(quant_method, "mxfp8_dense_backend", None)
+        backend_ok = backend == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL or (
+            _sm120_wo_a_fuse_mxfp8_enabled()
+            and backend == Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS
+        )
+        return backend_ok and (
             getattr(quant_method, "use_mxfp8", False)
             or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
         )
@@ -3458,6 +3477,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         )
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.models.deepseek_v4_mhc import _SM120_MHC_BF16_MID
 
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
@@ -3470,7 +3490,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 or get_platform().is_sm120
             )
             and self.hc_attn_fn.shape == (24, 20480)
-            and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+            and (
+                envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+                or (get_platform().is_sm120 and _SM120_MHC_BF16_MID)
+            )
             and getattr(self.config, "model_type", None) == "deepseek_v41"
             and not is_batch_invariant_mode_enabled()
         ):

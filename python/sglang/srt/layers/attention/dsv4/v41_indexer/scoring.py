@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 # Set only while capturing the bounded K5 verification graph.
 _C1_WIDTH32 = False
 _C1_COMPACT = False  # Only enabled while capturing eligible filtered graphs.
+_C1_L20_PAGED = False  # Only enabled while capturing eligible filtered 1M graphs.
 _C1_ROWS = None
 _C1_LIMIT = 32768
 
@@ -562,6 +563,7 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     ratio: int
     plan: Optional[torch.Tensor]  # None when the caller skips the top-k v2 plan
     has_candidate_mask: bool
+    build_decode_mask: bool = True
 
 
 def decode_scores(
@@ -649,6 +651,43 @@ def decode_scores(
             return DecodeScores(
                 bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores,
                 req_to_token=req_to_token, compact=True,
+            )
+        if (
+            _C1_L20_PAGED
+            and not c1shadow.enabled
+            and inputs.layer_id == 20
+            and indexer.is_candidate_source
+            and lmax > _C1_LIMIT
+        ):
+            lens_i32 = lens.to(torch.int32)
+            plan = plan_topk_v2(lens_i32) if compute_topk_plan else None
+            scores = fp4_index_logits_paged(
+                q,
+                weights,
+                req,
+                req_to_token,
+                lens_i32,
+                table,
+                table.shape[1] // 68,
+                lmax,
+                ratio,
+                None,
+            )
+            if _c1_trace is not None and torch.cuda.is_current_stream_capturing():
+                _c1_trace.append(
+                    [inputs.layer_id, bs, lmax, metadata.rows_per_request, "direct_paged"]
+                )
+            return PagedDecodeScores(
+                bs=bs,
+                lmax=lmax,
+                lens=lens_i32,
+                scores=scores,
+                req=req,
+                req_to_token=req_to_token,
+                ratio=ratio,
+                plan=plan,
+                has_candidate_mask=False,
+                build_decode_mask=False,
             )
         scores = fp4_index_logits_decode(
             q, weights, req_to_token, lens, table, table.shape[1] // 68,

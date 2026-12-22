@@ -15,7 +15,12 @@ from sglang.srt.models import dplocal
 _CAPTURE_C1_32K = os.environ.get("AX41_C1_WIDTH32") == "1"
 _C1_NARROW = "single_swa256_32k"
 _u375_grid = 0
+_u375_grid_b3 = 0
+_u375_grid_draft = 0
+_early_shared_enabled = False
 enabled = os.environ.get("AX41_HEAD_TP4", "0") == "1"
+_HEAD_MXFP8_MODE = os.environ.get("AX41_HEAD_TP4_MXFP8", "0").strip().lower()
+_head_mxfp8_shard = None  # tuple (w_q [N//P, H] fp8, w_sf uint8, backend str, tiles list)
 seen = set()
 P = 4
 N = 129280
@@ -102,8 +107,62 @@ def _mm(y, shard, m, parts):
     return torch.cat([torch.mm(block, shard) for block in y.chunk(parts, 0)], dim=0)
 
 
+def _parse_u375_grid(raw: str, name: str) -> int:
+    val = int(raw or "0")
+    if val != 0 and not (256 <= val <= 312 and val % 2 == 0):
+        raise RuntimeError(f"Invalid {name}={raw!r}; expected 0 or even integer in [256, 312]")
+    return val
+
+
+def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) -> tuple[int, bool]:
+    """Return (gridcap, use_early_shared) for a captured graph.
+
+    Preserves legacy M12 behavior (AX41_U375_GRID=304 + AX41_EARLY_SHARED=1 on
+    full M12 single_swa256_32k), and enables B3/mixed/draft generalization only
+    when AX41_U375_GRID_B3 or AX41_U375_GRID_DRAFT is explicitly set non-zero.
+    """
+    if role == "target":
+        if not mixed and variant == _C1_NARROW and rows == 12 and _u375_grid:
+            return _u375_grid, _early_shared_enabled
+        if _u375_grid_b3 and rows in (12, 18):
+            if mixed:
+                return _u375_grid_b3, _early_shared_enabled
+            if variant != _SHADOW:
+                return _u375_grid_b3, _early_shared_enabled
+        return 0, False
+    if role == "draft":
+        if _u375_grid_draft and rows in (10, 15):
+            return _u375_grid_draft, _early_shared_enabled
+        return 0, False
+    return 0, False
+
+
+def _enter_u375_grid(role: str, rows: int, grid_val: int):
+    if not grid_val:
+        return None, 0
+    from sglang.srt.layers.moe.sm120_fp4_mega import _state
+    fmt = "nvfp4" if role == "target" else "w4a8"
+    grid_buf = _state["buffer", fmt]
+    if (not dplocal.ENABLED or _head_exchange is None or
+            torch.cuda.get_device_capability() != (12, 0) or
+            grid_buf.transport != "host_p2p" or grid_buf.world != 16 or grid_buf.shared_expert or
+            grid_buf.ext.grid_size(2) != 312 or torch.cuda.get_device_properties(
+                torch.cuda.current_device()).multi_processor_count != 156):
+        raise RuntimeError(f"U375 gridcap={grid_val} requires EP16 host_p2p native grid 312 ({role} M{rows})")
+    if role == "target" and rows not in (12, 18):
+        raise RuntimeError(f"Unsupported target rows {rows} for U375 gridcap")
+    if role == "draft" and rows not in (10, 15):
+        raise RuntimeError(f"Unsupported draft rows {rows} for U375 gridcap")
+    grid_ext = grid_buf.ext
+    previous_grid = grid_ext.set_u375_gridcap(grid_val)
+    if previous_grid:
+        grid_ext.set_u375_gridcap(previous_grid)
+        raise RuntimeError("Nested grid selection")
+    return grid_ext, previous_grid
+
+
 def init(model):
-    global group, subrank, rank, _u375_grid
+    global group, subrank, rank, _u375_grid, _u375_grid_b3, _u375_grid_draft, _early_shared_enabled
     from sglang.srt.runtime_context import get_parallel
     p = get_parallel()
     if group is not None:
@@ -122,12 +181,29 @@ def init(model):
         if dist.get_backend(grid_group) != "gloo" or dist.get_process_group_ranks(grid_group) != list(range(16)):
             raise RuntimeError("U375 grid control requires an EP16 Gloo group")
         grids = [None] * 16
-        request = (os.getenv("AX41_U375_GRID", "0"), os.getenv("AX41_EARLY_SHARED", "0"))
+        request = (
+            os.getenv("AX41_U375_GRID", "0"),
+            os.getenv("AX41_EARLY_SHARED", "0"),
+            os.getenv("AX41_U375_GRID_B3", "0"),
+            os.getenv("AX41_U375_GRID_DRAFT", "0"),
+        )
         dist.all_gather_object(grids, request, group=grid_group)
-        if len(set(grids)) != 1 or grids[0] not in (("0", "0"), ("304", "1")):
+        if len(set(grids)) != 1:
             raise RuntimeError(f"Inconsistent U375 grid and shared expert settings {grids!r}")
-        _u375_grid = int(grids[0][0])
+        g_main, es_flag, g_b3, g_draft = grids[0]
+        if es_flag not in ("0", "1"):
+            raise RuntimeError(f"Invalid AX41_EARLY_SHARED={es_flag!r}")
+        _u375_grid = _parse_u375_grid(g_main, "AX41_U375_GRID")
+        _u375_grid_b3 = _parse_u375_grid(g_b3, "AX41_U375_GRID_B3")
+        _u375_grid_draft = _parse_u375_grid(g_draft, "AX41_U375_GRID_DRAFT")
+        _early_shared_enabled = es_flag == "1"
+        if (_u375_grid > 0) != _early_shared_enabled and not _u375_grid_b3 and not _u375_grid_draft:
+            raise RuntimeError(f"Inconsistent U375 grid and shared expert settings {grids[0]!r}")
         dplocal.init(sys.modules[__name__], p, model.lm_head.weight)
+        from sglang.srt.models import m18_move6
+        if m18_move6.ENABLED:
+            from sglang.srt.layers.moe.sm120_fp4_mega import _state as _u375_state
+            m18_move6.verify_startup(_u375_state["buffer", "nvfp4"], rank)
     for start in range(0, 16, P):
         ranks = list(range(start, start + P))
         mesh = dist.new_group(ranks=ranks, backend="nccl", timeout=timedelta(seconds=90))
@@ -167,6 +243,66 @@ def init(model):
                         if not trial(full[:m], w.detach(), head_parts[m], cpu_group, full):
                             raise ValueError(f"TP4 compact rows {m}/{len(full)} disagree with parent BF16")
         _prepare_head_pipe(w.detach())
+        _prepare_head_mxfp8(w.detach(), cpu_group)
+
+
+def _head_mxfp8_active_for(role: str) -> bool:
+    if _head_mxfp8_shard is None:
+        return False
+    if _HEAD_MXFP8_MODE in ("1", "true", "on", "both", "mxfp8"):
+        return True
+    if _HEAD_MXFP8_MODE in ("draft_only", "draft"):
+        return role == "draft"
+    if _HEAD_MXFP8_MODE in ("target_only", "target"):
+        return role == "target"
+    return False
+
+
+def _prepare_head_mxfp8(w, cpu_group):
+    global _head_mxfp8_shard
+    modes = [None] * 16
+    dist.all_gather_object(modes, _HEAD_MXFP8_MODE, group=cpu_group)
+    if len(set(modes)) != 1:
+        raise RuntimeError(f"Inconsistent AX41_HEAD_TP4_MXFP8 across ranks: {modes!r}")
+    if _HEAD_MXFP8_MODE in ("", "0", "false", "off", "none"):
+        _head_mxfp8_shard = None
+        return
+    if _HEAD_MXFP8_MODE not in ("1", "true", "on", "both", "mxfp8", "draft_only", "draft", "target_only", "target"):
+        raise ValueError(f"Unsupported AX41_HEAD_TP4_MXFP8={_HEAD_MXFP8_MODE!r}")
+    from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
+
+    shard_bf16 = w.chunk(P, 0)[subrank].contiguous()  # [32320, 5120]
+    n_s, k_s = shard_bf16.shape
+    assert n_s % 64 == 0 and k_s % 128 == 0, (n_s, k_s)
+    w_q, w_sf_lin = mxfp8_quantize(shard_bf16, is_sf_swizzled_layout=False)
+    w_sf = block_scale_interleave(
+        w_sf_lin.view(torch.uint8).reshape(n_s, k_s // 32).contiguous()
+    ).contiguous()
+    backend = "b12x"
+    # Warm up FlashInfer b12x 1-shot kernels outside CUDA graph capture for all TP4 row counts
+    for rows in (20, 24, 40, 48, 60, 72):
+        dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
+        hq, hsf = mxfp8_quantize(dummy, is_sf_swizzled_layout=True, alignment=32)
+        _ = mm_mxfp8(hq, w_q.t(), hsf, w_sf, out_dtype=torch.bfloat16, backend=backend)
+    # Check numerical sanity on real resident shard
+    gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
+    y_chk = torch.randn((72, k_s), device=w.device, dtype=torch.bfloat16, generator=gen)
+    ref = torch.mm(y_chk, shard_bf16.T)
+    hq, hsf = mxfp8_quantize(y_chk, is_sf_swizzled_layout=True, alignment=32)
+    got = mm_mxfp8(hq, w_q.t(), hsf, w_sf, out_dtype=torch.bfloat16, backend=backend)
+    cos = float(torch.nn.functional.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0))
+    rel = float(torch.linalg.norm(ref.float() - got.float()) / (torch.linalg.norm(ref.float()) + 1e-12))
+    assert cos > 0.998 and torch.isfinite(got).all().item(), (cos, rel)
+    _head_mxfp8_shard = (w_q, w_sf, backend, [])
+    _emit("head_mxfp8", mode=_HEAD_MXFP8_MODE, backend=backend, shard_shape=[n_s, k_s], cos_sim=round(cos, 6), rel_l2=round(rel, 6), oneshot_b2=True)
+
+
+def _mm_mxfp8(y):
+    from flashinfer import mm_mxfp8, mxfp8_quantize
+
+    w_q, w_sf, backend, _ = _head_mxfp8_shard
+    hq, hsf = mxfp8_quantize(y, is_sf_swizzled_layout=True, alignment=32)
+    return mm_mxfp8(hq, w_q.t(), hsf, w_sf, out_dtype=torch.bfloat16, backend=backend)
 
 
 # Keep K intact. These four output tiles were checked for both B2 graph shapes.
@@ -285,12 +421,15 @@ def project(x, w, role):
     shard = w.chunk(P, 0)[subrank].T
     from sglang.srt.models import decodeproj as dp
     variant = dp.swa_variant
-    if _head_exchange is not None and not dplocal.capturing and (role, variant, m) in (
+    use_mxfp8 = _head_mxfp8_active_for(role)
+    if not use_mxfp8 and _head_exchange is not None and not dplocal.capturing and (role, variant, m) in (
         ("target", "single_swa256", 12), ("draft", "head_single", 10)
     ):
         result = _project_head_pipe(y, shard, m)
     else:
-        if variant in dp.SINGLE:
+        if use_mxfp8:
+            z = _mm_mxfp8(y)
+        elif variant in dp.SINGLE:
             z = _mm(y, shard, m, head_parts[m])
         else:
             z = torch.cat([torch.mm(block, shard) for block in y.chunk(2, 0)], dim=0)
@@ -314,11 +453,18 @@ def project(x, w, role):
         called.append(role)
     elif (role, m, variant, capture_rows) not in warmed:
         ref = torch.mm(full, w.T)[:m]
-        bad = int((ref.view(torch.int16) != result.view(torch.int16)).sum())
-        _emit("warm", role=role, variant=variant, bad=bad, total=result.numel())
-        warmed.add((role, m, variant, capture_rows))
-        if bad:
-            raise ValueError("Captured-head warmup disagrees with local BF16")
+        if use_mxfp8:
+            cos = float(torch.nn.functional.cosine_similarity(ref.float().flatten(), result.float().flatten(), dim=0))
+            _emit("warm_mxfp8", role=role, variant=variant, m=m, cos_sim=round(cos, 6), total=result.numel())
+            warmed.add((role, m, variant, capture_rows))
+            if not (torch.isfinite(result).all().item() and (cos > 0.99 or float(ref.float().abs().max()) == 0.0)):
+                raise ValueError(f"Captured-head MXFP8 warmup invalid: cos={cos}")
+        else:
+            bad = int((ref.view(torch.int16) != result.view(torch.int16)).sum())
+            _emit("warm", role=role, variant=variant, bad=bad, total=result.numel())
+            warmed.add((role, m, variant, capture_rows))
+            if bad:
+                raise ValueError("Captured-head warmup disagrees with local BF16")
     if m < capture_rows:
         restored = full.new_zeros((capture_rows, N))
         restored[:m].copy_(result)
@@ -363,6 +509,7 @@ def extra(runner, key, run_once, hook, n):
             scoring._C1_ROWS = n if use_slots else None
             scoring._C1_WIDTH32 = is_narrow
             scoring._C1_COMPACT = dplocal.COMPACT and use_slots and variant != _SHADOW
+            scoring._C1_L20_PAGED = dplocal.L20_PAGED and use_slots and variant != _SHADOW
             scoring._C1_WRITE18 = dplocal.WRITE18 and n == 18 and is_narrow
             scoring._c1_write_trace = [] if (dplocal.WRITE18 and n == 18 and use_slots) else None
             scoring.c1shadow.enabled = variant == _SHADOW
@@ -372,30 +519,44 @@ def extra(runner, key, run_once, hook, n):
             scoring._DIRECT_C1 = use_slots
             u375_capture.begin_capture(role, candidate)
             scoring._c1_trace = []
-            from sglang.srt.models import early_shared
-            grid_ext = None
-            if _u375_grid and role == "target" and variant == _C1_NARROW and n == 12:
-                from sglang.srt.layers.moe.sm120_fp4_mega import _state
-                grid_buf = _state["buffer", "nvfp4"]
-                if (not use_slots or n != 12 or not dplocal.ENABLED or _head_exchange is None or
-                        not scoring._C1_WRITE or torch.cuda.get_device_capability() != (12, 0) or
-                        grid_buf.transport != "host_p2p" or grid_buf.world != 16 or grid_buf.shared_expert or
-                        grid_buf.ext.grid_size(2) != 312 or torch.cuda.get_device_properties(
-                            torch.cuda.current_device()).multi_processor_count != 156):
-                    raise RuntimeError("U375 requires full M12 filtered graph, native grid 312 and separate shared experts")
-                grid_ext = grid_buf.ext
-                previous_grid = grid_ext.set_u375_gridcap(_u375_grid)
+            from sglang.srt.models import early_shared, m18_move6, t11_route_probe
+            move6_on = m18_move6.begin_capture(role, variant, n)
+            t11_route_probe.begin_capture(role, n)
+            if move6_on:
+                grid_val = 0
+                use_early = bool(m18_move6.EARLY_SHARED)
+            else:
+                grid_val, use_early = u375_grid_for(role, n, variant, mixed=False)
+            if grid_val and role == "target" and variant == _C1_NARROW and n == 12:
+                if not use_slots or not scoring._C1_WRITE:
+                    raise RuntimeError("U375 M12 narrow graph requires filtered C1 write")
+            grid_ext, previous_grid = _enter_u375_grid(role, n, grid_val)
             try:
-                if grid_ext is not None and previous_grid:
-                    raise RuntimeError("Nested grid selection")
-                token = early_shared.enabled.set(grid_ext is not None)
+                tok_early = early_shared.enabled.set(use_early)
+                tok_draft = early_shared.allow_draft.set(use_early and role == "draft")
                 try:
                     runner.backend.capture_one(candidate, run_once, capture_inputs=None, post_warmup_hook=hook)
                 finally:
-                    early_shared.enabled.reset(token)
+                    early_shared.allow_draft.reset(tok_draft)
+                    early_shared.enabled.reset(tok_early)
             finally:
                 if grid_ext is not None:
                     grid_ext.set_u375_gridcap(previous_grid)
+                move6_layers = m18_move6.end_capture()
+                t11_route_probe.end_capture()
+            if move6_on and move6_layers != list(range(40)):
+                raise RuntimeError(f"M18 MOVE6 captured incomplete layers for {candidate}: {len(move6_layers)}")
+            if move6_on:
+                _emit(
+                    "move6_capture",
+                    key=str(candidate),
+                    rows=n,
+                    layers=len(move6_layers),
+                    coop=m18_move6.COOP,
+                    grid=m18_move6.GRID,
+                    early_shared=use_early,
+                    cpb5=is_cpb5,
+                )
             assert called == [role], (role, called)
             if scoring.c1shadow.enabled:
                 scoring.c1shadow.check_capture()
@@ -419,6 +580,10 @@ def extra(runner, key, run_once, hook, n):
                 role=role,
                 key=str(candidate),
                 rows=n,
+                u375_grid=m18_move6.GRID if move6_on else grid_val,
+                move6=move6_on,
+                early_shared=use_early,
+                head_mxfp8=_head_mxfp8_active_for(role),
                 c1=scoring._c1_trace,
                 stamp_layers=seen_layers,
                 projection_calls=decodeproj.check(),
@@ -430,9 +595,12 @@ def extra(runner, key, run_once, hook, n):
                 assert len(scoring._c1_trace) == 5, scoring._c1_trace
                 width = scoring._C1_LIMIT if scoring._C1_WIDTH32 else 1048843
                 assert scoring._c1_trace == dplocal.expected_c1(
-                    n, width, scoring._C1_COMPACT
+                    n, width, scoring._C1_COMPACT, scoring._C1_L20_PAGED
                 ), scoring._c1_trace
         finally:
+            from sglang.srt.models import m18_move6, t11_route_probe
+            m18_move6.end_capture()
+            t11_route_probe.end_capture()
             decodeproj.begin("head_tp4")
             u375_capture.end_capture()
             b3att18.capturing_cpb5 = False
@@ -443,6 +611,7 @@ def extra(runner, key, run_once, hook, n):
             scoring._c1_write_trace = None
             scoring._C1_WIDTH32 = False
             scoring._C1_COMPACT = False
+            scoring._C1_L20_PAGED = False
             scoring._DIRECT_C1 = False
             capture = None
             capture_rows = None
@@ -541,8 +710,10 @@ def replay(runner, key, batch):
         if role == "target" and dplocal.MLA_CPB5:
             from sglang.kernels.ops.attention import b3att18
             key = b3att18.override(state, runner, key, batch)
-    from sglang.srt.models import u375_capture
+    from sglang.srt.models import u375_capture, t11_route_probe
     result = u375_capture.replay(runner, key, batch, state)
+    if t11_route_probe.ENABLED and state is not None:
+        t11_route_probe.after_replay(role, state, runner.raw_num_token, str(key.variant_label), key.size)
     if record and key.variant_label == _SHADOW:
         from sglang.srt.layers.attention.dsv4.v41_indexer import c1shadow
         state["c1_reference_width"] = 32768 if (dplocal.WRITE18 and key.size == 3) else 1048843

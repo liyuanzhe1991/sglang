@@ -10,6 +10,7 @@ import os
 import torch
 
 ENABLED = os.environ.get("AX41_B3_MLA_CPB5", "0") == "1"
+MIXED_ENABLED = ENABLED and os.environ.get("AX41_B3_MIXED_CPB5", "0") == "1"
 
 # Active only during capture of M18 CPB5 target graph variants.
 capturing_cpb5 = False
@@ -22,8 +23,16 @@ PAIRS = {
     ("single_swa256", "candidate_unfiltered"): "cpb5_short",
 }
 PRIVATE = tuple(PAIRS.values())
+# Map (mixed_variant_label, attention_variant) -> cpb5_mixed_label for size=3 mixed graphs
+# where local==3 (so group max head width == 3 -> label == "direct_group" or "group").
+MIXED_PAIRS = {
+    ("direct_group", "candidate_filtered"): "cpb5_direct_group",
+    ("group", "candidate_unfiltered"): "cpb5_group",
+}
+MIXED_PRIVATE = tuple(MIXED_PAIRS.values())
 VOTE_BIT = 1 << 30
 keys = {}
+mixed_keys = {}
 
 
 def full_variants(attention_variant, capture_c1_32k):
@@ -84,9 +93,14 @@ def vote_bit(batch, n, target_runner):
     if not enough_history(batch):
         return 0
     backend = target_runner.backend
-    if all(label in keys and backend.can_run(None, keys[label]) for label in PRIVATE):
-        return VOTE_BIT
-    return 0
+    if not all(label in keys and backend.can_run(None, keys[label]) for label in PRIVATE):
+        return 0
+    if MIXED_ENABLED and not all(
+        label in mixed_keys and backend.can_run(None, mixed_keys[label])
+        for label in MIXED_PRIVATE
+    ):
+        return 0
+    return VOTE_BIT
 
 
 def choose(plan_dict, raw_votes):
@@ -98,6 +112,69 @@ def choose(plan_dict, raw_votes):
     if len(raw_votes) != 16:
         return False
     return all((v & VOTE_BIT) != 0 and ((v & ~VOTE_BIT) % 4) == 2 for v in raw_votes)
+
+
+def mixed_variant_for(name, attention_variant):
+    """Return mixed M18 CPB5 label for a base mixed label if enabled, else None."""
+    if not MIXED_ENABLED:
+        return None
+    return MIXED_PAIRS.get((name, attention_variant))
+
+
+def choose_mixed(plan_dict, raw_votes, rank):
+    """In a size=3 mixed step, allow CPB5 locally on ranks with local==3 that voted VOTE_BIT.
+
+    MLA is strictly DP-local (no cross-rank communication). The TP4 LM-head and
+    EP16 U375 collectives are identical between direct_group and cpb5_direct_group.
+    Ranks with local in (0, 1, 2) never take CPB5.
+    """
+    if not MIXED_ENABLED or not plan_dict:
+        return False
+    if plan_dict["full"] or plan_dict["size"] != 3 or plan_dict["local"] != 3:
+        return False
+    if len(raw_votes) != 16 or not (0 <= rank < 16):
+        return False
+    v = raw_votes[rank]
+    return (v & VOTE_BIT) != 0 and ((v & ~VOTE_BIT) % 4) == 2
+
+
+def override_mixed(state, runner, base_name, key, batch=None):
+    """Swap a size=3 mixed target graph key to its CPB5 twin on local==3 ranks."""
+    if not MIXED_ENABLED or not state or not state.get("cpb5_ok"):
+        return key, base_name
+    cpb_label = MIXED_PAIRS.get((base_name, key.attention_variant))
+    if cpb_label is None or batch is None:
+        return key, base_name
+    dp_local = state.get("dp_local")
+    if not (
+        dp_local
+        and not dp_local["full"]
+        and dp_local["size"] == 3
+        and dp_local["local"] == 3
+        and dp_local["head"] == 3
+        and key.size == runner.raw_bs == batch.batch_size == 3
+        and runner.raw_num_token == batch.positions.numel() == batch.input_ids.numel() == 18
+        and runner.captured_req_width == 6
+        and not runner.ragged_verify_mode
+        and batch.forward_mode.is_target_verify()
+        and not runner.model_runner.is_draft_worker
+    ):
+        return key, base_name
+    spec_info = getattr(batch, "spec_info", None)
+    if not live_ok(getattr(spec_info, "live_seq_lens_cpu", None)) or not live_ok(
+        getattr(batch, "seq_lens_cpu", None)
+    ):
+        return key, base_name
+    cand = mixed_keys.get(cpb_label)
+    if (
+        cand is None
+        or cand.attention_variant != key.attention_variant
+        or cand.size != key.size
+        or cand.logits_variant != key.logits_variant
+        or not runner.backend.can_run(batch, cand)
+    ):
+        return key, base_name
+    return cand, cpb_label
 
 
 def override(state, runner, key, batch=None):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -34,6 +35,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_size
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -535,6 +537,125 @@ def build_hybrid_swa_stack(
     return host_pool_group, cache_controller
 
 
+def _deepseek_v4_host_page_bytes(
+    *,
+    params: CacheInitParams,
+    kvcache: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    page_size: int,
+    num_draft_swa_layers: int,
+) -> tuple[int, int, int]:
+    """Return ``(full_bytes_per_page, swa_bytes_per_page, c128_bytes_per_page)``."""
+    full_bpp = 0
+    swa_bpp = 0
+    c128_bpp = 0
+
+    def paged_bpp(name: PoolName, extra_layers: int = 0) -> int:
+        info = infos.get(name)
+        if info is None:
+            return 0
+        region = info.buffer_info
+        return region.page_bytes * (len(region.buffers) + extra_layers)
+
+    swa_bpp += paged_bpp(PoolName.SWA, num_draft_swa_layers)
+
+    c4 = infos.get(PoolName.DEEPSEEK_V4_C4)
+    if c4 is not None and c4.layer_ids:
+        for name in (
+            PoolName.DEEPSEEK_V4_C4,
+            PoolName.DEEPSEEK_V4_C4_INDEXER,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+            PoolName.DEEPSEEK_V4_C4_ROPE,
+        ):
+            full_bpp += paged_bpp(name)
+        for name in (
+            PoolName.DEEPSEEK_V4_C4_STATE,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+        ):
+            checkpoint = infos.get(name)
+            if checkpoint is not None:
+                swa_bpp += sum(
+                    state.pages.shape[1] for state in checkpoint.buffer_info.states
+                )
+
+    c128 = infos.get(PoolName.DEEPSEEK_V4_C128)
+    if c128 is not None and c128.layer_ids:
+        c128_bpp += paged_bpp(PoolName.DEEPSEEK_V4_C128)
+        c128_bpp += paged_bpp(PoolName.DEEPSEEK_V4_C128_ROPE)
+
+    for _, _, buffers, _ in _dsv4_low_ratio_regions(kvcache, infos, page_size):
+        if buffers:
+            full_bpp += (
+                len(buffers) * buffers[0].shape[1] * buffers[0].element_size()
+            )
+
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if isinstance(kvcache, DeepSeekV4TokenToKVPool):
+        draft_layer_counts: dict[PoolName, int] = {}
+        for pool in params.mtp_draft_device_pools:
+            if isinstance(pool, DeepSeekV4TokenToKVPool):
+                for region in pool.extra_host_regions():
+                    draft_layer_counts[region.pool_name] = (
+                        draft_layer_counts.get(region.pool_name, 0)
+                        + len(region.device_buffers)
+                    )
+        for region in kvcache.extra_host_regions():
+            layers = len(region.device_buffers) + draft_layer_counts.get(
+                region.pool_name, 0
+            )
+            full_bpp += region.item_bytes * layers
+
+    return full_bpp, swa_bpp, c128_bpp
+
+
+def _deepseek_v4_device_bytes_for_host_sizing(
+    *,
+    params: CacheInitParams,
+    kvcache: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    page_size: int,
+    device_full_pages: int,
+    device_swa_pages: int,
+    device_c128_pages: int,
+    num_draft_swa_layers: int,
+) -> int:
+    full_bpp, swa_bpp, c128_bpp = _deepseek_v4_host_page_bytes(
+        params=params,
+        kvcache=kvcache,
+        infos=infos,
+        page_size=page_size,
+        num_draft_swa_layers=num_draft_swa_layers,
+    )
+    return (
+        max(0, device_full_pages) * full_bpp
+        + max(0, device_swa_pages) * swa_bpp
+        + max(0, device_c128_pages) * c128_bpp
+    )
+
+
+def _parse_env_nonneg_int(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r (expected non-negative int)", name, raw)
+        return default
+
+
+def _parse_env_nonneg_float(name: str, default: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r (expected non-negative float)", name, raw)
+        return default
+
+
 def _deepseek_v4_num_host_pages(
     *,
     params: CacheInitParams,
@@ -542,17 +663,165 @@ def _deepseek_v4_num_host_pages(
     page_size: int,
     swa_page_size: int,
     c128_attn_allocator: Any,
+    infos: dict[PoolName, DevicePoolInfo] | None = None,
+    num_draft_swa_layers: int = 0,
 ) -> tuple[int, int, int]:
     device_full_size = params.token_to_kv_pool_allocator.size_full
     device_full_pages = (device_full_size + page_size - 1) // page_size
 
     device_swa_pages = (kvcache.swa_size + swa_page_size - 1) // swa_page_size
+    device_c128_pages = (
+        c128_attn_allocator.num_pages
+        if c128_attn_allocator is not None
+        else device_full_pages
+    )
 
-    if get_memory().hicache_size > 0:
-        raise ValueError(
-            "DeepSeek V4 HiCache currently does not support --hicache-size; "
-            "use --hicache-ratio instead."
+    hicache_size = get_memory().hicache_size
+    if hicache_size > 0:
+        pool_infos = _dsv4_pool_infos(kvcache) if infos is None else infos
+        full_bpp, swa_bpp, c128_bpp = _deepseek_v4_host_page_bytes(
+            params=params,
+            kvcache=kvcache,
+            infos=pool_infos,
+            page_size=page_size,
+            num_draft_swa_layers=num_draft_swa_layers,
         )
+        device_bytes = (
+            max(0, device_full_pages) * full_bpp
+            + max(0, device_swa_pages) * swa_bpp
+            + max(0, device_c128_pages) * c128_bpp
+        )
+        if device_bytes <= 0:
+            raise ValueError(
+                "Cannot size DeepSeek V4 HiCache from --hicache-size: "
+                "mirrored device pool byte size is zero."
+            )
+        budget_bytes = hicache_size * 1e9
+        # Prevent large --max-total-tokens (big device_full_pages with small device_swa_pages)
+        # from starving swa_host_pages under a fixed --hicache-size budget, while strictly
+        # keeping per-rank host allocation <= hicache_size GB and synced across all PP ranks.
+        if os.environ.get("SGLANG_HICACHE_SWA_TO_FULL_RATIO") is not None:
+            swa_min_ratio = _parse_env_nonneg_float(
+                "SGLANG_HICACHE_SWA_TO_FULL_RATIO", 0.20
+            )
+        else:
+            swa_min_ratio = _parse_env_nonneg_float(
+                "SGLANG_HICACHE_SWA_MIN_RATIO", 0.20
+            )
+        explicit_min_swa = max(
+            _parse_env_nonneg_int("SGLANG_HICACHE_MIN_SWA_HOST_PAGES", 0),
+            _parse_env_nonneg_int("SGLANG_HICACHE_SWA_HOST_PAGES", 0),
+        )
+        c128_per_full = (
+            (device_c128_pages / device_full_pages)
+            if (c128_attn_allocator is not None and device_full_pages > 0)
+            else 1.0
+        )
+        full_unit_bytes = full_bpp + c128_per_full * c128_bpp
+
+        if device_swa_pages > 0:
+            natural_swa_per_full = (
+                device_swa_pages / device_full_pages if device_full_pages > 0 else 0.0
+            )
+            eff_swa_per_full = max(natural_swa_per_full, swa_min_ratio)
+            combined_unit_bytes = full_unit_bytes + eff_swa_per_full * swa_bpp
+            if device_full_pages > 0 and combined_unit_bytes > 0:
+                full_cand = max(1, int(budget_bytes // combined_unit_bytes))
+                swa_cand = max(1, int(full_cand * eff_swa_per_full))
+            else:
+                full_cand = 0
+                swa_cand = max(1, int(budget_bytes // swa_bpp)) if swa_bpp > 0 else 1
+
+            if explicit_min_swa > swa_cand:
+                if swa_bpp > 0:
+                    max_swa_budget = (
+                        budget_bytes * 0.5 if device_full_pages > 0 else budget_bytes
+                    )
+                    swa_cap = max(1, int(max_swa_budget // swa_bpp))
+                    swa_target = min(explicit_min_swa, swa_cap)
+                    if swa_target < explicit_min_swa:
+                        logger.warning(
+                            "Capped requested SWA host pages (%d -> %d) to respect "
+                            "--hicache-size=%.2f GB host RAM budget.",
+                            explicit_min_swa,
+                            swa_target,
+                            hicache_size,
+                        )
+                    rem_bytes = max(0.0, budget_bytes - swa_target * swa_bpp)
+                    full_cand = (
+                        max(1, int(rem_bytes // full_unit_bytes))
+                        if (device_full_pages > 0 and full_unit_bytes > 0)
+                        else 0
+                    )
+                    swa_cand = swa_target
+                else:
+                    swa_cand = explicit_min_swa
+        else:
+            swa_cand = 0
+            full_cand = (
+                max(1, int(budget_bytes // full_unit_bytes))
+                if (device_full_pages > 0 and full_unit_bytes > 0)
+                else 0
+            )
+
+        full_host_pages = sync_fixed_hicache_size(full_cand, hicache_size)
+        synced_ratio = (
+            full_host_pages / device_full_pages
+            if device_full_pages > 0
+            else (budget_bytes / device_bytes)
+        )
+        if device_swa_pages > 0:
+            # Keep every rank within budget after PP min-sync on both full and SWA pages.
+            if swa_bpp > 0:
+                rem_after_full = max(
+                    0.0, budget_bytes - full_host_pages * full_unit_bytes
+                )
+                swa_rank = min(swa_cand, max(1, int(rem_after_full // swa_bpp)))
+            else:
+                swa_rank = swa_cand
+            swa_host_pages = sync_fixed_hicache_size(swa_rank, hicache_size)
+        else:
+            swa_host_pages = 0
+
+        c128_host_pages = (
+            max(1, int(c128_attn_allocator.num_pages * synced_ratio))
+            if c128_attn_allocator is not None
+            else full_host_pages
+        )
+        actual_host_bytes = (
+            full_host_pages * full_bpp
+            + swa_host_pages * swa_bpp
+            + c128_host_pages * c128_bpp
+        )
+        logger.info(
+            "DeepSeek V4 HiCache sized from --hicache-size=%.2f GB: "
+            "full_host_pages=%d (%d tokens), swa_host_pages=%d, c128_host_pages=%d, "
+            "device_full_pages=%d (device=%.2f GB/rank, host=%.2f GB/rank, synced_ratio=%.4f)",
+            hicache_size,
+            full_host_pages,
+            full_host_pages * page_size,
+            swa_host_pages,
+            c128_host_pages,
+            device_full_pages,
+            device_bytes / 1e9,
+            actual_host_bytes / 1e9,
+            synced_ratio,
+        )
+        if full_host_pages <= device_full_pages:
+            logger.warning(
+                "DeepSeek V4 HiCache host pool (%d full pages = %d tokens, %.2f GB budget/rank) "
+                "is not larger than the device pool (%d full pages = %d tokens, %.2f GB/rank); "
+                "L2 cache effectiveness is reduced. Consider increasing --hicache-size "
+                "(or --hicache-ratio).",
+                full_host_pages,
+                full_host_pages * page_size,
+                hicache_size,
+                device_full_pages,
+                device_full_pages * page_size,
+                device_bytes / 1e9,
+            )
+        return full_host_pages, swa_host_pages, c128_host_pages
+
     ratio = get_memory().hicache_ratio
     full_host_pages = int(device_full_pages * ratio)
     swa_host_pages = int(device_swa_pages * ratio)
@@ -871,6 +1140,8 @@ def build_deepseek_v4_hicache_stack(
         page_size=page_size,
         swa_page_size=kvcache.swa_page_size,
         c128_attn_allocator=c128_attn_allocator,
+        infos=infos,
+        num_draft_swa_layers=len(mtp_swa_device_buffers),
     )
 
     reserve_dsv4_paged_host_memory(

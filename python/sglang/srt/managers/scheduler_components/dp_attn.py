@@ -384,7 +384,11 @@ def _update_gather_batch(
         batch.direct_c1 = False
         if dplocal.MLA_CPB5 and p and mlp_sync_info.tp0_info_cpu is not None:
             from sglang.kernels.ops.attention import b3att18
-            batch.cpb5_ok = b3att18.choose(p, mlp_sync_info.tp0_info_cpu[:, 13].tolist())
+            raw_votes = mlp_sync_info.tp0_info_cpu[:, 13].tolist()
+            if p["full"]:
+                batch.cpb5_ok = b3att18.choose(p, raw_votes)
+            elif dplocal.MIXED_CPB5:
+                batch.cpb5_ok = b3att18.choose_mixed(p, raw_votes, get_parallel().tp_rank)
     else:
         # Decide from the same all-rank metadata, before local-only count truncation.
         batch.head_tp4 = bool(

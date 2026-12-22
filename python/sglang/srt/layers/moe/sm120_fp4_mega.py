@@ -91,7 +91,12 @@ def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
         from sglang.srt.distributed.parallel_state import get_parallel
 
         transport, tile = _transport_and_tile()
-        group = get_parallel().moe_ep_group.device_group
+        from sglang.srt.models import m18_move6
+        group = (
+            m18_move6.primary_group()
+            if (m18_move6.ENABLED and fmt == "nvfp4")
+            else get_parallel().moe_ep_group.device_group
+        )
         buffer = _fp4().Sm120Fp4MegaMoeBuffer(
             group,
             fmt,
@@ -127,8 +132,10 @@ def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
         layer.num_experts, layer.top_k, hidden, intermediate
     ):
         raise ValueError(f"Inconsistent SM120 {fmt} expert geometry")
-    from sglang.srt.models import u375_capture
+    from sglang.srt.models import u375_capture, t11_route_probe
     u375_capture.prepare(buf,layer.w13_weight.device)
+    if fmt == "nvfp4":
+        t11_route_probe.init(buf.rank, layer.w13_weight.device)
     layer._sm120_fp4_buffer = buf
     return buf
 
@@ -210,6 +217,9 @@ def build_layer_weights(layer, up_first: bool) -> None:
     layer.w13_blockscale_swizzled = layer.w13_weight_scale
     layer.w2_blockscale_swizzled = layer.w2_weight_scale
     layer._mega_moe_nvfp4 = True  # the fused MoE path refuses these weights
+    from sglang.srt.models import m18_move6
+    if m18_move6.ENABLED:
+        m18_move6.attach_layer(layer, buffer, fp4)
 
 
 def run_routed_experts(layer, hidden_states: torch.Tensor, topk_output) -> torch.Tensor:
@@ -259,13 +269,16 @@ def run_routed_experts(layer, hidden_states: torch.Tensor, topk_output) -> torch
 
 def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
     rows = hidden_states.shape[0]
-    if rows == 0:  # a rank without rows still enters the kernel: one unrouted row
-        hidden_states = hidden_states.new_zeros((1, hidden_states.shape[1]))
+    from sglang.srt.models import u375_capture, m18_move6, t11_route_probe
+    use_move6 = buffer.fmt == "nvfp4" and m18_move6.active()
+    if rows == 0:  # a rank without rows still enters the kernel: unrouted -1 rows
+        pad_rows = 18 if use_move6 else 1
+        hidden_states = hidden_states.new_zeros((pad_rows, hidden_states.shape[1]))
         topk_ids = torch.full(
-            (1, layer.top_k), -1, dtype=torch.int32, device=hidden_states.device
+            (pad_rows, layer.top_k), -1, dtype=torch.int32, device=hidden_states.device
         )
         topk_weights = torch.zeros(
-            (1, layer.top_k), dtype=torch.float32, device=hidden_states.device
+            (pad_rows, layer.top_k), dtype=torch.float32, device=hidden_states.device
         )
     if buffer.fmt == "w4a8":
         s13, s2 = layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
@@ -275,21 +288,32 @@ def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
     from sglang.srt.models import epaudit
     if epaudit.enabled:
         epaudit.u375(layer, buffer, topk_ids)
-    from sglang.srt.models import u375_capture
     sample=u375_capture.slot(int(layer.layer_id),buffer,tile,topk_ids)
-    _fp4().fp4_mega_moe_sm120(
-        output,
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        (layer.w13_weight.data, s13.data),
-        (layer.w2_weight.data, s2.data),
-        buffer,
-        layer._sm120_fp4_global_scales,
-        activation_clamp=layer.moe_runner_config.swiglu_limit,
-        tile_tokens=tile,
-        stamps=sample,
-    )
+    if use_move6:
+        m18_move6.run_layer(
+            int(layer.layer_id),
+            output,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            layer.moe_runner_config.swiglu_limit,
+        )
+    else:
+        _fp4().fp4_mega_moe_sm120(
+            output,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            (layer.w13_weight.data, s13.data),
+            (layer.w2_weight.data, s2.data),
+            buffer,
+            layer._sm120_fp4_global_scales,
+            activation_clamp=layer.moe_runner_config.swiglu_limit,
+            tile_tokens=tile,
+            stamps=sample,
+        )
+    if buffer.fmt == "nvfp4" and t11_route_probe.ENABLED:
+        t11_route_probe.record_layer(int(layer.layer_id), topk_ids)
     if sample is not None:
         u375_capture.keep_ids(int(layer.layer_id),topk_ids)
     if not layer.__dict__.get("_u375_audited", False):

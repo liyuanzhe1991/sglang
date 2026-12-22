@@ -17,6 +17,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
+from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
     get_device,
     is_gfx95_supported,
@@ -233,17 +234,34 @@ def handle_load_balance_method(server_args: Any):
         # Default behavior:
         # - non-PD: round_robin
         # - PD prefill: follow_bootstrap_room
-        # - PD decode: round_robin
+        # - non-elastic PD decode: total_requests (elastic EP requires round_robin)
+        if cfg.disaggregation_mode == "prefill":
+            method = "follow_bootstrap_room"
+        elif (
+            cfg.disaggregation_mode == "decode"
+            and cfg.elastic_ep_backend is None
+        ):
+            method = "total_requests"
+        else:
+            method = "round_robin"
         declare_resolution(
             server_args,
             "_handle_load_balance_method",
-            load_balance_method=(
-                "follow_bootstrap_room"
-                if cfg.disaggregation_mode == "prefill"
-                else "round_robin"
-            ),
+            load_balance_method=method,
         )
         return
+
+    if (
+        get_bool_env_var("SGLANG_DP_CONTEXT_WATERFILL")
+        and cfg.disaggregation_mode == "decode"
+        and cfg.elastic_ep_backend is None
+        and cfg.load_balance_method != "total_requests"
+    ):
+        declare_resolution(
+            server_args,
+            "_handle_load_balance_method",
+            load_balance_method="total_requests",
+        )
 
 
 def handle_grammar_backend(server_args: Any):
