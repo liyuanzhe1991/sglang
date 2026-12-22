@@ -38,6 +38,12 @@ FLAGS = (
     os.getenv("AX41_D_WQB_SKIP", "16,32,34,36"),
     os.getenv("AX41_D_WOB_SKIP", "16,17,18,22,23,27,31,37"),
     os.getenv("AX41_D_WOB_CUTEDSL", "1"),
+    os.getenv("AX41_C1_FAST", "0"),
+    os.getenv("AX41_C2_PAGED", "0"),
+    os.getenv("AX41_L20_PAGED_ALL", "0"),
+    os.getenv("AX41_HEAD_TP4_DRAFT_NVFP4", "0"),
+    os.getenv("AX41_WQKV_TILE16", "0"),
+    os.getenv("AX41_PROJ_FLEX_FAST", "0"),
 )
 
 SIZES = (1, 2, 3)
@@ -131,7 +137,8 @@ def labels(role, size, attention):
 
 
 def expected_c1(rows, width, compact, l20_paged=False):
-    l20_mode = "direct_paged" if (l20_paged and width > 32768) else "direct"
+    l20_all = os.getenv("AX41_L20_PAGED_ALL", "0") == "1"
+    l20_mode = "direct_paged" if (l20_paged and (width > 32768 or l20_all)) else "direct"
     return [[20, rows, width, 6, l20_mode]] + [
         [layer, rows, 16384, 6, "direct_compact"] if compact
         else [layer, rows, width, 6, "direct"]

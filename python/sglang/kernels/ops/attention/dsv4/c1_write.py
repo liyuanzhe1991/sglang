@@ -68,6 +68,72 @@ def _write_c1(
     tl.store(Pages + row * PAGE_ROW + col * PAGE_COL, page)
 
 
+@triton.jit
+def _write_c1_topk_v2(
+    Picks,
+    Scores,
+    Blocks,
+    Lengths,
+    Requests,
+    Table,
+    Pages,
+    PICK_ROW: tl.constexpr,
+    SCORE_ROW: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+    LENGTH_STRIDE: tl.constexpr,
+    REQ_STRIDE: tl.constexpr,
+    TABLE_ROW: tl.constexpr,
+    PAGE_ROW: tl.constexpr,
+    PAGE_COL: tl.constexpr,
+    SENTINEL: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, 512)
+    length = tl.load(Lengths + row * LENGTH_STRIDE).to(tl.int32)
+    req = tl.load(Requests + row * REQ_STRIDE).to(tl.int64)
+    pick = tl.load(Picks + row * PICK_ROW + col).to(tl.int32)
+    in_range = (pick >= 0) & (pick < SCORE_ROW)
+    val = tl.load(
+        Scores + row * SCORE_ROW + tl.where(in_range, pick, 0),
+        in_range,
+        -float("inf"),
+    )
+    blk_idx = tl.where(in_range, pick // 8, 0)
+    block = tl.load(Blocks + row * BLOCK_ROW + blk_idx, in_range, -1)
+    idx = tl.where(
+        (~in_range) | (val == -float("inf")) | (block < 0),
+        SENTINEL,
+        block * 8 + (pick & 7),
+    )
+    idx = tl.sort(idx, descending=False)
+    valid = (idx >= 0) & (idx < length) & (idx < SENTINEL)
+    page = tl.load(Table + req * TABLE_ROW + idx, valid, -1)
+    tl.store(Pages + row * PAGE_ROW + col * PAGE_COL, page)
+
+
+def write_topk_v2(picks, scores, blocks, lens, req, table, pages, *, sentinel):
+    """Map topk_v2 compact candidate column picks -> sorted physical page indices."""
+    _write_c1_topk_v2[(picks.shape[0],)](
+        picks,
+        scores,
+        blocks,
+        lens,
+        req,
+        table,
+        pages,
+        picks.stride(0),
+        scores.stride(0),
+        blocks.stride(0),
+        lens.stride(0),
+        req.stride(0),
+        table.stride(0),
+        pages.stride(0),
+        pages.stride(1),
+        sentinel,
+        num_warps=4,
+    )
+
+
 def gather(scores, blocks, lens):
     rows = scores.shape[0]
     candidates = scores.new_empty((rows, 16384))

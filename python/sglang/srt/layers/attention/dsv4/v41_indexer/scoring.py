@@ -52,6 +52,22 @@ _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
 _C1_REQUESTED = os.environ.get("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1"
 _DIRECT_C1 = False  # The isolated harness enables this only for its paired capture.
 _c1_trace = None
+_C1_FAST = os.environ.get("AX41_C1_FAST", "0") == "1"
+_C2_PAGED = os.environ.get("AX41_C2_PAGED", "0") == "1"
+_L20_PAGED_ALL = os.environ.get("AX41_L20_PAGED_ALL", "0") == "1"
+_TOPK_V2_FIXED_LENS: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_fixed_topk_v2_plan(rows: int, width: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, rows, width)
+    cached = _TOPK_V2_FIXED_LENS.get(key)
+    if cached is not None:
+        return cached
+    lens = torch.full((rows,), width, dtype=torch.int32, device=device)
+    plan = plan_topk_v2(lens)
+    _TOPK_V2_FIXED_LENS[key] = (lens, plan)
+    return lens, plan
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -657,7 +673,7 @@ def decode_scores(
             and not c1shadow.enabled
             and inputs.layer_id == 20
             and indexer.is_candidate_source
-            and lmax > _C1_LIMIT
+            and (lmax > _C1_LIMIT or _L20_PAGED_ALL)
         ):
             lens_i32 = lens.to(torch.int32)
             plan = plan_topk_v2(lens_i32) if compute_topk_plan else None
@@ -700,6 +716,41 @@ def decode_scores(
         return DecodeScores(
             bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores, req_to_token=req_to_token
         )
+    if (
+        _C2_PAGED
+        and get_platform().is_sm120
+        and inputs.is_verify
+        and ratio == 2
+        and candidate_mask is None
+        and req_to_token.stride(1) == 1
+        and not c1shadow.enabled
+    ):
+        lens_i32 = lens.to(torch.int32)
+        plan = plan_topk_v2(lens_i32) if compute_topk_plan else None
+        scores = fp4_index_logits_paged(
+            q,
+            weights,
+            req,
+            req_to_token,
+            lens_i32,
+            table,
+            table.shape[1] // 68,
+            lmax,
+            ratio,
+            None,
+        )
+        return PagedDecodeScores(
+            bs=bs,
+            lmax=lmax,
+            lens=lens_i32,
+            scores=scores,
+            req=req,
+            req_to_token=req_to_token,
+            ratio=ratio,
+            plan=plan,
+            has_candidate_mask=False,
+            build_decode_mask=False,
+        )
     j = torch.arange(lmax, device=pos.device)
     valid = j[None, :] < lens[:, None]
     slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
@@ -731,6 +782,15 @@ def select_decode(
             d.ratio,
             d.has_candidate_mask,
         )
+        if (
+            _c1_write_trace is not None
+            and torch.cuda.is_current_stream_capturing()
+            and _C1_WRITE18
+            and _C1_WIDTH32
+            and d.bs == 18
+            and inputs.layer_id == 20
+        ):
+            _c1_write_trace.append([inputs.layer_id, d.bs, "direct"])
     else:
         write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
 
@@ -738,6 +798,57 @@ def select_decode(
 _C1_WRITE = os.environ.get("AX41_C1_WRITE") == "1"
 _C1_WRITE18 = False  # Enabled during bounded 18-row capture (AX41_C1_WRITE18=1 or AX41_C1_WRITE=1).
 _c1_write_trace = None
+
+
+def _try_c1_compact_topk_v2(inputs, d, *, blocks, block_size):
+    """Bitwise-exact topk_v2 + Triton sorted writeback for compact C1 consumer layers (L24/28/32/36).
+    Works for BOTH 32K narrow graphs and 1M mixed/long graphs (rows in 6/12/18)."""
+    if not (
+        _C1_FAST
+        and d.compact
+        and d.slots is None
+        and not c1shadow.enabled
+        and inputs.is_verify
+        and inputs.compress_ratio == 1
+        and inputs.indexer.index_topk == 512
+        and inputs.layer_id in (24, 28, 32, 36)
+        and block_size == 8
+        and blocks is not None
+        and blocks.shape == (d.bs, 2048)
+        and blocks.stride(1) == 1
+        and blocks.dtype == torch.int32
+        and d.scores.is_cuda
+        and get_platform().is_sm120
+        and d.scores.dtype == torch.float32
+        and d.scores.shape == (d.bs, 16384)
+        and d.scores.stride(1) == 1
+        and d.req_to_token is not None
+        and d.req_to_token.ndim == 2
+        and d.req_to_token.dtype == torch.int32
+        and d.req_to_token.stride(1) == 1
+        and inputs.out_page_indices.shape == (d.bs, 512)
+        and inputs.out_page_indices.dtype == torch.int32
+    ):
+        return False
+
+    from sglang.kernels.ops.attention.dsv4 import c1_write
+
+    lens_16k, plan_16k = _get_fixed_topk_v2_plan(d.bs, 16384, d.scores.device)
+    idx_v2 = torch.empty((d.bs, 512), dtype=torch.int32, device=d.scores.device)
+    topk_transform_paged_v2(d.scores, lens_16k, None, idx_v2, 1, plan_16k)
+    c1_write.write_topk_v2(
+        idx_v2,
+        d.scores,
+        blocks,
+        d.lens,
+        inputs.req_rows,
+        d.req_to_token,
+        inputs.out_page_indices,
+        sentinel=d.lmax,
+    )
+    if _c1_write_trace is not None and torch.cuda.is_current_stream_capturing() and _C1_WRITE18 and _C1_WIDTH32 and d.bs == 18:
+        _c1_write_trace.append([inputs.layer_id, d.bs, "map"])
+    return True
 
 
 def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):

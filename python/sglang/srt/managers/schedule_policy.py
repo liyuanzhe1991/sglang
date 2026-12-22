@@ -690,6 +690,39 @@ class SchedulePolicy:
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 
+    def shortest_prefill_should_yield_chunked(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+    ) -> bool:
+        """When AX41_SPF_ALLOW_ZERO_CHUNK=1 (default OFF), yield the active
+        chunked request for this pass whenever shorter waiting requests exist
+        that can consume the chunk budget directly (or would be starved by a
+        non-zero chunk reservation). Aging on `chunked_rank` ensures the
+        chunked request eventually outranks waiting requests and never starves."""
+        if (
+            self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            or not waiting_queue
+            or budget < page_size
+            or os.environ.get("AX41_SPF_ALLOW_ZERO_CHUNK", "0") != "1"
+        ):
+            return False
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
+        chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
+        # Yield only if the top waiting request strictly outranks chunked_req
+        # AND fits whole inside `budget` (so it actually finishes in 1 pass!).
+        first = waiting_queue[0]
+        if self._shortest_prefill_rank(first, processed_tokens) >= chunked_rank:
+            return False
+        work = self._shortest_prefill_work(first)
+        charge = _ceil_div(work, page_size) * page_size
+        return charge <= budget
+
     @staticmethod
     def _sort_by_longest_prefix(
         waiting_queue: List[Req], temporary_deprioritized: Set[int]

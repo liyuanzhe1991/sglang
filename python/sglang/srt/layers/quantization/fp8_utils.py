@@ -2264,7 +2264,10 @@ def _maybe_b12x_tile64_mxfp8(
     elif mode in ("1", "true", "on", "wob_wqb", "all") and n == 32768 and k == 1280:  # wq_b
         tmn = (16, 64) if m <= 16 else (32, 128)
     elif mode in ("1", "true", "on", "all") and n <= 4096 and k == 5120:  # wqkv_a / narrow
-        tmn = (16, 64) if m <= 16 else (32, 64)
+        if os.environ.get("AX41_WQKV_TILE16", "0") == "1":
+            tmn = (16, 64)
+        else:
+            tmn = (16, 64) if m <= 16 else (32, 64)
     if tmn is None:
         return None
     dev = q_input.device

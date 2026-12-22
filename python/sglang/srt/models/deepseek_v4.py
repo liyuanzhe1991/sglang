@@ -44,6 +44,11 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_small_batch_mxfp8,
     wo_a_w8a16_small_batch,
 )
+from sglang.kernels.ops.gemm.dsv4_wo_a_prefill_mxfp8 import (
+    pack_prefill_mxfp8_wo_a,
+    prefill_sm120_wo_a_mxfp8_enabled,
+    run_prefill_mxfp8_wo_a,
+)
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope,
@@ -555,10 +560,23 @@ def _apply_wo_a_bf16_matmul(
     fp8_grid: bool = False,
     emit_fp8: bool = False,
     wo_a_fp8_pack: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    wo_a_prefill_mxfp8_pack: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
     global _wo_a_aiter_batched_gemm_disabled
+    if (
+        wo_a_prefill_mxfp8_pack is not None
+        and is_prefill
+        and not is_decode
+        and not is_target_verify
+        and fast_path
+        and _is_cuda
+        and get_platform().is_sm120
+    ):
+        y_mx = run_prefill_mxfp8_wo_a(o, wo_a_prefill_mxfp8_pack)
+        if y_mx is not None:
+            return y_mx
     use_w8_fused = fuse_mxfp8_quant and _sm120_wo_a_fuse_mxfp8_enabled()
     if (
         wo_a_fp8_pack is not None
@@ -1298,9 +1316,9 @@ class MqaAttentionBase(nn.Module):
 
     def prepare_sm120_grouped_wo_a(self) -> None:
         self._wo_a_fp8_pack = None
+        self._wo_a_prefill_mxfp8_pack = None
         if (
-            not _sm120_grouped_wo_a_enabled()
-            or not _is_cuda
+            not _is_cuda
             or not get_platform().is_sm120
             or self.wo_a_fp8
             or self.use_npu_arch35_mxfp8_wo_a
@@ -1311,14 +1329,18 @@ class MqaAttentionBase(nn.Module):
             wo_a_weight is None
             or wo_a_weight.dtype != torch.bfloat16
             or not wo_a_weight.is_cuda
-            or self.n_local_groups != 8
             or self.o_lora_rank != 1024
             or wo_a_weight.shape != (self.n_local_groups * 1024, 4096)
         ):
             return
-        self._wo_a_fp8_pack = pack_lossless_fp8_wo_a(
-            wo_a_weight.data.view(self.n_local_groups, 1024, 4096)
-        )
+        if _sm120_grouped_wo_a_enabled() and self.n_local_groups == 8:
+            self._wo_a_fp8_pack = pack_lossless_fp8_wo_a(
+                wo_a_weight.data.view(self.n_local_groups, 1024, 4096)
+            )
+        if prefill_sm120_wo_a_mxfp8_enabled() and self.n_local_groups in (1, 2, 4, 8):
+            self._wo_a_prefill_mxfp8_pack = pack_prefill_mxfp8_wo_a(
+                wo_a_weight.data.view(self.n_local_groups, 1024, 4096)
+            )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
         if self.attn_tp_size == 1:
@@ -3254,6 +3276,9 @@ class MQALayer(MqaAttentionBase):
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                             wo_a_fp8_pack=getattr(self, "_wo_a_fp8_pack", None),
+                            wo_a_prefill_mxfp8_pack=getattr(
+                                self, "_wo_a_prefill_mxfp8_pack", None
+                            ),
                         )
                 else:
                     o = _apply_gguf_grouped_wo_a(

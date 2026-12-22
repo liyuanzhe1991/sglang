@@ -430,7 +430,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 and cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"
                 and cfg.attn_dp_size == cfg.dcp_size == cfg.moe_dp_size == 1
                 and os.getenv("AX41_FOLD") == "1"
-                and os.getenv("SGLANG_PP_LAYER_PARTITION") == "5,5,5,5,5,5,5,5"
+                and os.getenv("SGLANG_PP_LAYER_PARTITION") in (
+                    "5,5,5,5,5,5,5,5",
+                    "5,5,5,6,4,5,5,5",
+                )
                 and cfg.speculative_dspark_block_size == 5
                 and cfg.skip_server_warmup
                 and not cfg.enable_return_hidden_states

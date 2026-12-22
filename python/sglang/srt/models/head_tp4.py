@@ -21,6 +21,8 @@ _early_shared_enabled = False
 enabled = os.environ.get("AX41_HEAD_TP4", "0") == "1"
 _HEAD_MXFP8_MODE = os.environ.get("AX41_HEAD_TP4_MXFP8", "0").strip().lower()
 _head_mxfp8_shard = None  # tuple (w_q [N//P, H] fp8, w_sf uint8, backend str, tiles list)
+_HEAD_DRAFT_NVFP4_MODE = os.environ.get("AX41_HEAD_TP4_DRAFT_NVFP4", "0").strip().lower()
+_head_draft_nvfp4_shard = None  # tuple (Nvfp4Linear, mode: "resmx"|"w", backend: str)
 seen = set()
 P = 4
 N = 129280
@@ -247,9 +249,80 @@ def init(model):
                             raise ValueError(f"TP4 compact rows {m}/{len(full)} disagree with parent BF16")
         _prepare_head_pipe(w.detach())
         _prepare_head_mxfp8(w.detach(), cpu_group)
+        _prepare_head_draft_nvfp4(w.detach(), cpu_group)
         from sglang.srt.models import t21_proj
         if t21_proj.target_enabled():
             t21_proj.install_target(model, _emit)
+
+
+def _head_draft_nvfp4_active_for(role: str) -> bool:
+    return role == "draft" and _head_draft_nvfp4_shard is not None
+
+
+def _prepare_head_draft_nvfp4(w, cpu_group):
+    global _head_draft_nvfp4_shard
+    modes = [None] * 16
+    dist.all_gather_object(modes, _HEAD_DRAFT_NVFP4_MODE, group=cpu_group)
+    if len(set(modes)) != 1:
+        raise RuntimeError(f"Inconsistent AX41_HEAD_TP4_DRAFT_NVFP4 across ranks: {modes!r}")
+    if _HEAD_DRAFT_NVFP4_MODE in ("", "0", "false", "off", "none"):
+        _head_draft_nvfp4_shard = None
+        return
+    if _HEAD_DRAFT_NVFP4_MODE not in ("1", "true", "on", "resmx", "w", "plain"):
+        raise ValueError(f"Unsupported AX41_HEAD_TP4_DRAFT_NVFP4={_HEAD_DRAFT_NVFP4_MODE!r}")
+    from sglang.srt.models import dp4linear, t21_proj
+
+    mode = "w" if _HEAD_DRAFT_NVFP4_MODE in ("w", "plain") else "resmx"
+    shard_bf16 = w.chunk(P, 0)[subrank].contiguous()  # [32320, 5120]
+    n_s, k_s = shard_bf16.shape
+    assert n_s % 64 == 0 and k_s % 128 == 0, (n_s, k_s)
+    # Conservative amax bound for normalized draft hidden states before lm_head
+    amax = float(os.environ.get("AX41_HEAD_TP4_DRAFT_NVFP4_AMAX", "24.0"))
+    orig = dp4linear.Nvfp4Linear.prepare(shard_bf16, amax)
+    if mode == "resmx":
+        w_q, s_q = t21_proj._pack_flex(shard_bf16, orig.w_mul, 0)
+        q = dataclasses.replace(orig, weight=w_q, scales=s_q.view_as(orig.scales))
+    else:
+        q = orig
+    backend = "cute-dsl"
+    # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, 60)
+    for rows in (20, 40, 60):
+        dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
+        _ = _mm_draft_nvfp4_with(dummy, q, mode, backend)
+    gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
+    y_chk = torch.randn((60, k_s), device=w.device, dtype=torch.bfloat16, generator=gen) * 1.5
+    ref = torch.mm(y_chk, shard_bf16.T)
+    got = _mm_draft_nvfp4_with(y_chk, q, mode, backend)
+    cos = float(torch.nn.functional.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0))
+    rel = float(torch.linalg.norm(ref.float() - got.float()) / (torch.linalg.norm(ref.float()) + 1e-12))
+    assert cos > 0.990 and torch.isfinite(got).all().item(), (cos, rel)
+    _head_draft_nvfp4_shard = (q, mode, backend)
+    _emit(
+        "head_draft_nvfp4",
+        mode=mode,
+        backend=backend,
+        amax=amax,
+        shard_shape=[n_s, k_s],
+        cos_sim=round(cos, 6),
+        rel_l2=round(rel, 6),
+    )
+
+
+def _mm_draft_nvfp4_with(y, q, mode: str, backend: str):
+    if mode == "resmx":
+        from sglang.srt.models import t21_proj
+        m = y.shape[0]
+        a, s = t21_proj._pack_flex(y, q.a_mul, 2)
+        out2 = q._gemm(a, s, q.weight, q.scales, backend=backend)
+        return t21_proj._resmx_add(out2, m)
+    from sglang.srt.models import dp4linear
+    a, s = dp4linear.pack(y, q.a_mul)
+    return q._gemm(a, s, q.weight, q.scales, backend=backend)
+
+
+def _mm_draft_nvfp4(y):
+    q, mode, backend = _head_draft_nvfp4_shard
+    return _mm_draft_nvfp4_with(y, q, mode, backend)
 
 
 def _head_mxfp8_active_for(role: str) -> bool:
@@ -427,13 +500,16 @@ def project(x, w, role):
     shard = w.chunk(P, 0)[subrank].T
     from sglang.srt.models import decodeproj as dp
     variant = dp.swa_variant
-    use_mxfp8 = _head_mxfp8_active_for(role)
-    if not use_mxfp8 and _head_exchange is not None and not dplocal.capturing and (role, variant, m) in (
+    use_draft_nvfp4 = _head_draft_nvfp4_active_for(role)
+    use_mxfp8 = (not use_draft_nvfp4) and _head_mxfp8_active_for(role)
+    if not use_mxfp8 and not use_draft_nvfp4 and _head_exchange is not None and not dplocal.capturing and (role, variant, m) in (
         ("target", "single_swa256", 12), ("draft", "head_single", 10)
     ):
         result = _project_head_pipe(y, shard, m)
     else:
-        if use_mxfp8:
+        if use_draft_nvfp4:
+            z = _mm_draft_nvfp4(y)
+        elif use_mxfp8:
             z = _mm_mxfp8(y)
         elif variant in dp.SINGLE:
             z = _mm(y, shard, m, head_parts[m])
@@ -459,7 +535,13 @@ def project(x, w, role):
         called.append(role)
     elif (role, m, variant, capture_rows) not in warmed:
         ref = torch.mm(full, w.T)[:m]
-        if use_mxfp8:
+        if use_draft_nvfp4:
+            cos = float(torch.nn.functional.cosine_similarity(ref.float().flatten(), result.float().flatten(), dim=0))
+            _emit("warm_draft_nvfp4", role=role, variant=variant, m=m, cos_sim=round(cos, 6), total=result.numel())
+            warmed.add((role, m, variant, capture_rows))
+            if not (torch.isfinite(result).all().item() and (cos > 0.985 or float(ref.float().abs().max()) == 0.0)):
+                raise ValueError(f"Captured-head draft NVFP4 warmup invalid: cos={cos}")
+        elif use_mxfp8:
             cos = float(torch.nn.functional.cosine_similarity(ref.float().flatten(), result.float().flatten(), dim=0))
             _emit("warm_mxfp8", role=role, variant=variant, m=m, cos_sim=round(cos, 6), total=result.numel())
             warmed.add((role, m, variant, capture_rows))

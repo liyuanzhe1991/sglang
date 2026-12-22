@@ -34,6 +34,8 @@ _DIMS = {"wq_b": (32768, 1280), "wo_b": (5120, 8192)}
 _ALLOWED_MODES = ("", "0", "off", "false", "resmx", "w", "wa")
 
 _lib = None
+_lib_has_fast_add = False
+_SCRATCH_CACHE: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 _target_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _draft_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _installed_target = False
@@ -101,7 +103,7 @@ def is_draft_layer_nvfp4(layer_id: int, proj: str) -> bool:
 
 
 def _load_lib():
-    global _lib
+    global _lib, _lib_has_fast_add
     if _lib is not None:
         return _lib
     so_path = os.environ.get("AX41_PROJ_FLEX_SO", "")
@@ -118,13 +120,50 @@ def _load_lib():
         )
     lib = C.CDLL(so_path)
     lib.proj_pack_flex.argtypes = [C.c_void_p] * 4 + [C.c_int] * 3 + [C.c_void_p]
+    _lib_has_fast_add = hasattr(lib, "proj_resmx_add_inplace")
+    if _lib_has_fast_add:
+        lib.proj_resmx_add_inplace.argtypes = [C.c_void_p, C.c_int, C.c_void_p]
     _lib = lib
     return lib
+
+
+def _proj_flex_fast_enabled() -> bool:
+    return os.environ.get("AX41_PROJ_FLEX_FAST", "0") == "1"
+
+
+def _get_resmx_scratch(device: torch.device, m: int, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, m, k)
+    cached = _SCRATCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    out_m = 2 * m
+    pad_m = ((out_m + 127) // 128) * 128
+    payload = torch.empty((out_m, k // 2), dtype=torch.uint8, device=device)
+    # Zeroed once; split_rows_nopad writes only valid [0..2*m-1] rows and never touches padding.
+    scales = torch.zeros((pad_m, k // 16), dtype=torch.float8_e4m3fn, device=device)
+    _SCRATCH_CACHE[key] = (payload, scales)
+    return payload, scales
 
 
 def _pack_flex(x: torch.Tensor, mul: torch.Tensor, mode: int) -> Tuple[torch.Tensor, torch.Tensor]:
     lib = _load_lib()
     m, k = x.shape
+    if mode == 2 and _proj_flex_fast_enabled() and m <= 64 and (m * k) % 256 == 0:
+        payload, scales = _get_resmx_scratch(x.device, m, k)
+        rc = lib.proj_pack_flex(
+            x.data_ptr(),
+            mul.data_ptr(),
+            payload.data_ptr(),
+            scales.data_ptr(),
+            m,
+            k,
+            3,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if rc:
+            raise RuntimeError(f"proj_pack_flex(mode=3) failed with CUDA error {rc} (m={m}, k={k})")
+        return payload, scales
     out_m = m * (2 if mode == 2 else 1)
     payload = x.new_empty((out_m, k // 2), dtype=torch.uint8)
     pad_m = ((out_m + 127) // 128) * 128
@@ -144,6 +183,19 @@ def _pack_flex(x: torch.Tensor, mul: torch.Tensor, mode: int) -> Tuple[torch.Ten
     return payload, scales
 
 
+def _resmx_add(y: torch.Tensor, m: int) -> torch.Tensor:
+    if _proj_flex_fast_enabled() and _lib_has_fast_add and y.is_contiguous() and y.dtype == torch.bfloat16:
+        mn = m * y.shape[1]
+        if (mn & 7) == 0:
+            rc = _load_lib().proj_resmx_add_inplace(
+                y.data_ptr(), mn, torch.cuda.current_stream().cuda_stream
+            )
+            if rc:
+                raise RuntimeError(f"proj_resmx_add_inplace failed with CUDA error {rc}")
+            return y[:m]
+    return y[:m] + y[m:]
+
+
 def _apply_nvfp4(x: torch.Tensor, q, method: str) -> torch.Tensor:
     if method == "w":
         return q(x)
@@ -151,7 +203,7 @@ def _apply_nvfp4(x: torch.Tensor, q, method: str) -> torch.Tensor:
     m = x.shape[0]
     a, s = _pack_flex(x, q.a_mul, mode)
     y = q._gemm(a, s, q.weight, q.scales)
-    return (y[:m] + y[m:]) if mode == 2 else y
+    return _resmx_add(y, m) if mode == 2 else y
 
 
 def _prepare_weight(module, name: str, amax: float):

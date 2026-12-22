@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
+    _try_c1_compact_topk_v2,
     _try_c1_write,
     decode_scores,
     get_deep_gemm_prefill_data,
@@ -210,6 +211,8 @@ class DenseBlocksBackend:
         if isinstance(d, PagedDecodeScores):
             assert published.decode_mask is not None
             select_decode(inputs, d, inputs.indexer.index_topk)
+            return
+        if _try_c1_compact_topk_v2(inputs, d, blocks=published.blocks, block_size=self.block_size):
             return
         if _try_c1_write(inputs, d, blocks=published.blocks, block_size=self.block_size):
             return

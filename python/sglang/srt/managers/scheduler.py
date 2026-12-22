@@ -4657,18 +4657,33 @@ class Scheduler(
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        spf_yielded_chunked = False
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            if self.policy.shortest_prefill_should_yield_chunked(
                 resumed_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
-            )
-            if adder.add_chunked_req(resumed_req) is None:
-                # Its last chunk is in this batch.
-                move([resumed_req], self.prefill_launched_reqs)
+            ):
+                # Yield this pass to shorter waiting requests (AX41_SPF_ALLOW_ZERO_CHUNK=1).
+                # resumed_req stays parked with extend_end == prefix_len so process_prefill_chunk
+                # does not re-checkpoint or re-send it, and if no waiting request is admitted
+                # below we fall back to adding resumed_req so the pass never deadlocks.
+                resumed_req.extend_end = resumed_req.prefix_len
+                spf_yielded_chunked = True
+            else:
+                adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+                    resumed_req,
+                    self.waiting_queue,
+                    adder.rem_chunk_tokens or 0,
+                    self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
+                )
+                if adder.add_chunked_req(resumed_req) is None:
+                    # Its last chunk is in this batch.
+                    move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -4702,7 +4717,9 @@ class Scheduler(
         # A parked chunk found no budget in this pass: admit no one ahead of it,
         # so no batch carries a chunked request it does not run.
         chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            not spf_yielded_chunked
+            and self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
         )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
@@ -4852,6 +4869,14 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        # If SPF yielded the active chunked_req to shorter waiting requests,
+        # but none of the waiting requests could be admitted (e.g. KV pressure),
+        # resume chunked_req so this pass never stalls.
+        if spf_yielded_chunked and len(adder.can_run_list) == 0 and resumed_req is not None:
+            if adder.add_chunked_req(resumed_req) is None:
+                move([resumed_req], self.prefill_launched_reqs)
+            spf_yielded_chunked = False
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
@@ -4893,7 +4918,12 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
-        # Create a new batch
+        # Create a new batch; only tag batch.chunked_req if it actually runs in this batch.
+        batch_chunked_req = (
+            self.chunked_req
+            if (self.chunked_req is not None and self.chunked_req in can_run_set)
+            else None
+        )
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -4902,12 +4932,12 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
         )
 
         # A parked chunked request runs no chunk in this batch.
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            self.chunked_req in can_run_set
+            batch_chunked_req is not None
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -4930,7 +4960,7 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
                 ),
             ),
         )

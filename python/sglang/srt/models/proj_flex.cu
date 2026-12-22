@@ -129,6 +129,65 @@ __global__ void split_rows(const __nv_bfloat16* in, const float* mul,
         s[swizzle<k>(pad, col)] = 0;
     }
 }
+
+// Fast split_rows variant without redundant zero-pad loop (caller provides pre-zeroed static scale scratch).
+template<int k>
+__global__ void split_rows_nopad(const __nv_bfloat16* __restrict__ in,
+                                 const float* __restrict__ mul,
+                                 uint8_t* __restrict__ p,
+                                 uint8_t* __restrict__ s,
+                                 int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * k) return;
+    const int row = i / k, col = (i % k) / 16, lane = i % 16;
+    float v = __bfloat162float(in[i]);
+    {
+        float m = fabsf(v);
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(all, m, d));
+        const unsigned bits = __float_as_uint(m);
+        const int exp = max(-127, int(bits >> 23) - 135 + int((bits & 0x7fffffu) > 0x600000u));
+        const float inv = exp == -127 ? 0.f : __uint_as_float(unsigned(127 - exp) << 23);
+        const float scale = __uint_as_float(unsigned(exp + 127) << 23);
+        v = static_cast<float>(__nv_fp8_e4m3(__fmul_rn(v, inv))) * scale;
+    }
+    v *= *mul;
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        float a = fabsf(v);
+        #pragma unroll
+        for (int d = 8; d; d >>= 1) a = fmaxf(a, __shfl_xor_sync(all, a, d, 16));
+        const int code = max(1, min(126, int(__nv_fp8_e4m3(__fdiv_rn(a, 6.f)).__x)));
+        const float sc = decode(code);
+        const float v2 = __shfl_xor_sync(all, v, 1, 16);
+        const auto q = encode(v, v2, sc);
+        const int dst = row + r * rows;
+        if (!(lane & 1)) p[(i + r * rows * k) / 2] = q;
+        if (!lane) s[swizzle<k>(dst, col)] = code;
+        const __half2 h{__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1)};
+        v -= __half22float2(h).x * sc;
+    }
+}
+
+// Vectorized in-place BF16 resmx add: y[i] = bf16(float(y[i]) + float(y[i + mn])) (exact 0-bit-diff vs y[:m]+y[m:]).
+__global__ void resmx_add_bf16_inplace_vec8(__nv_bfloat16* __restrict__ y, int mn) {
+    const int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int base = idx8 * 8;
+    if (base >= mn) return;
+    const uint4 a4 = *reinterpret_cast<const uint4*>(y + base);
+    const uint4 b4 = *reinterpret_cast<const uint4*>(y + base + mn);
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a4);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b4);
+    uint4 o4;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&o4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 fa = __bfloat1622float2(a2[j]);
+        float2 fb = __bfloat1622float2(b2[j]);
+        o2[j] = __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y);
+    }
+    *reinterpret_cast<uint4*>(y + base) = o4;
+}
 }  // namespace
 
 template<int k>
@@ -142,6 +201,8 @@ int launch_k(const __nv_bfloat16* x, const float* mul, uint8_t* q, uint8_t* s,
         search<k, false><<<blocks, 128, 0, stream>>>(x, mul, q, s, m);
     } else if (mode == 2 && m <= 64) {
         split_rows<k><<<blocks, 128, 0, stream>>>(x, mul, q, s, m);
+    } else if (mode == 3 && m <= 64 && (m * k) % 256 == 0) {
+        split_rows_nopad<k><<<(m * k) / 256, 256, 0, stream>>>(x, mul, q, s, m);
     } else {
         return cudaErrorInvalidValue;
     }
@@ -155,4 +216,13 @@ extern "C" int proj_pack_flex(const __nv_bfloat16* x, const float* mul,
     if (k == 8192) return launch_k<8192>(x, mul, q, s, m, mode, stream);
     if (k == 5120) return launch_k<5120>(x, mul, q, s, m, mode, stream);
     return cudaErrorInvalidValue;
+}
+
+extern "C" int proj_resmx_add_inplace(__nv_bfloat16* y, int mn, cudaStream_t stream) {
+    if (mn <= 0 || (mn & 7) != 0) return cudaErrorInvalidValue;
+    const int n8 = mn >> 3;
+    constexpr int threads = 256;
+    const int blocks = (n8 + threads - 1) / threads;
+    resmx_add_bf16_inplace_vec8<<<blocks, threads, 0, stream>>>(y, mn);
+    return cudaGetLastError();
 }
