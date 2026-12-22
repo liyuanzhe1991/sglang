@@ -140,9 +140,12 @@ def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) ->
 def _enter_u375_grid(role: str, rows: int, grid_val: int):
     if not grid_val:
         return None, 0
-    from sglang.srt.layers.moe.sm120_fp4_mega import _state
-    fmt = "nvfp4" if role == "target" else "w4a8"
-    grid_buf = _state["buffer", fmt]
+    from sglang.srt.layers.moe.sm120_fp4_mega import _state, draft_fmt
+    if role == "target":
+        grid_buf = _state["buffer", "nvfp4"]
+    else:
+        dfmt = draft_fmt()
+        grid_buf = _state[("buffer", dfmt, 1) if dfmt == "nvfp4" else ("buffer", dfmt)]
     if (not dplocal.ENABLED or _head_exchange is None or
             torch.cuda.get_device_capability() != (12, 0) or
             grid_buf.transport != "host_p2p" or grid_buf.world != 16 or grid_buf.shared_expert or
@@ -244,6 +247,9 @@ def init(model):
                             raise ValueError(f"TP4 compact rows {m}/{len(full)} disagree with parent BF16")
         _prepare_head_pipe(w.detach())
         _prepare_head_mxfp8(w.detach(), cpu_group)
+        from sglang.srt.models import t21_proj
+        if t21_proj.target_enabled():
+            t21_proj.install_target(model, _emit)
 
 
 def _head_mxfp8_active_for(role: str) -> bool:

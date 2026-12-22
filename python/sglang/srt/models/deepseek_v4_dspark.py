@@ -1136,6 +1136,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 stage.self_attn, "prepare_sm120_grouped_wo_a"
             ):
                 stage.self_attn.prepare_sm120_grouped_wo_a()
+        from sglang.srt.models import t21_proj
+        if t21_proj.draft_enabled():
+            t21_proj.install_draft(self)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

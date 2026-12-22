@@ -679,6 +679,14 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
+        # In cache mode, skip SWA Host-L2 backup for non-final (mid-chunk) checkpoints
+        # so only the final prefill tail's SWA window is copied to Host-L2 instead of
+        # backing up one SWA window per prefill chunk.
+        self._swa_tail_only_cache = (
+            self.host_memory_mode == "cache"
+            and envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.get()
+        )
+        self._defer_swa_host_backup = False
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
@@ -1718,10 +1726,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
+        prev_defer_swa = getattr(self, "_defer_swa_host_backup", False)
+        is_mid_chunk = (
+            getattr(self, "_swa_tail_only_cache", False)
+            and not is_finished
+            and up_to < len(req.origin_input_ids)
+        )
+        self._defer_swa_host_backup = is_mid_chunk
         try:
             with self._linker_offload_skip_prefix(req, token_ids):
                 result = self.insert(insert_params)
         finally:
+            self._defer_swa_host_backup = prev_defer_swa
             if reuse_existing_mamba:
                 insert_params.allow_missing_mamba = False
 
@@ -2255,8 +2271,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.buffer_pipeline.enqueue_backup_intent(node_id)
             return 0
         written = 0
+        defer_swa = getattr(self, "_defer_swa_host_backup", False)
+        window_slots = self.window_slots() if defer_swa else ()
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+            if defer_swa and window_slots and comp_xfers:
+                for ws in window_slots:
+                    comp_xfers.pop(ws, None)
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
             if device_value.numel() == 0 and not comp_xfers:

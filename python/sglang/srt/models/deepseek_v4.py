@@ -1871,6 +1871,7 @@ class MQALayer(MqaAttentionBase):
         if (
             _is_cuda
             and self.is_dsv41
+            and not getattr(self.wq_b, "_t21_needs_bf16", False)
             and get_platform().is_blackwell
             and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
             and q.ndim == 2

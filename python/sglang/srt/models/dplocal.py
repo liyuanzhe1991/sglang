@@ -31,6 +31,13 @@ FLAGS = (
     os.getenv("SGLANG_RAGGED_VERIFY_MODE"),
     os.getenv("AX41_DECODE_PROJ"),
     os.getenv("AX41_U375_STAMPS"),
+    os.getenv("AX41_DRAFT_MOE_FMT", "w4a8"),
+    os.getenv("AX41_DRAFT_PROJ_NVFP4", "0"),
+    os.getenv("AX41_D_WQB_NVFP4", "0"),
+    os.getenv("AX41_D_WOB_NVFP4", "0"),
+    os.getenv("AX41_D_WQB_SKIP", "16,32,34,36"),
+    os.getenv("AX41_D_WOB_SKIP", "16,17,18,22,23,27,31,37"),
+    os.getenv("AX41_D_WOB_CUTEDSL", "1"),
 )
 
 SIZES = (1, 2, 3)

@@ -1,0 +1,326 @@
+"""T21: Layer-calibrated NVFP4/resmx dense projections (wq_b / wo_b) for target & draft models.
+
+Explicitly gated via environment variables (all default OFF -> zero overhead/memory when disabled):
+  - AX41_D_WQB_NVFP4: "0" (off) | "resmx" | "w"  (target wq_b, default skips 4 most-sensitive layers)
+  - AX41_D_WOB_NVFP4: "0" (off) | "resmx" | "w"  (target wo_b, default skips 8 most-sensitive layers)
+  - AX41_D_WQB_SKIP:  comma-separated layer ids to keep in MXFP8 (default "16,32,34,36"; "none" = all 40L)
+  - AX41_D_WOB_SKIP:  comma-separated layer ids to keep in MXFP8 (default "16,17,18,22,23,27,31,37"; "none" = all 40L)
+  - AX41_D_PROJ_MIN_ROWS: minimum decode rows to activate NVFP4 (default 6 -> covers BS=1/2/3 M=6,12,18; set 18 for BS=3 only)
+  - AX41_DRAFT_PROJ_NVFP4: "0" (off) | "resmx" | "w" (draft 3-layer wq_b + wo_b for M in {5, 10, 15})
+
+Notes on Mxfp8SwizzledInput compatibility:
+  - Target wq_b receives BF16 q_lora (when _normalize_q_lora is told to skip rmsnorm_mxfp8 for active NVFP4 layers)
+    and target wo_b receives BF16 o (when use_flashinfer_mxfp8_wo_b is False or fuse_mxfp8_quant=False for active NVFP4 layers).
+  - Outside decode CUDA graph capture/replay (e.g. prefill / large M > 18), falls back cleanly to original MXFP8 forward.
+"""
+from __future__ import annotations
+
+import ctypes as C
+import json
+import logging
+import os
+from dataclasses import replace
+from pathlib import Path
+from typing import Dict, Set, Tuple
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_WQB_SKIP = "16,32,34,36"
+_DEFAULT_WOB_SKIP = "16,17,18,22,23,27,31,37"
+
+_DIMS = {"wq_b": (32768, 1280), "wo_b": (5120, 8192)}
+_ALLOWED_MODES = ("", "0", "off", "false", "resmx", "w", "wa")
+
+_lib = None
+_target_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
+_draft_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
+_installed_target = False
+_installed_draft = False
+
+
+def _parse_mode(env_name: str) -> str:
+    raw = os.environ.get(env_name, "0").strip().lower()
+    if raw not in _ALLOWED_MODES:
+        raise ValueError(f"Unsupported {env_name}={raw!r}; expected 0|resmx|w|wa")
+    return "" if raw in ("", "0", "off", "false") else raw
+
+
+def _parse_skip(env_name: str, default_csv: str, num_layers: int = 40) -> Set[int]:
+    raw = os.environ.get(env_name, default_csv).strip().lower()
+    if raw in ("", "none", "off"):
+        return set()
+    out: Set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            for idx in range(int(a), int(b) + 1):
+                if 0 <= idx < num_layers:
+                    out.add(idx)
+        else:
+            idx = int(tok)
+            if 0 <= idx < num_layers:
+                out.add(idx)
+    return out
+
+
+def wqb_mode() -> str:
+    return _parse_mode("AX41_D_WQB_NVFP4")
+
+
+def wob_mode() -> str:
+    return _parse_mode("AX41_D_WOB_NVFP4")
+
+
+def draft_proj_mode() -> str:
+    return _parse_mode("AX41_DRAFT_PROJ_NVFP4")
+
+
+def min_target_rows() -> int:
+    return int(os.environ.get("AX41_D_PROJ_MIN_ROWS", "6"))
+
+
+def target_enabled() -> bool:
+    return bool(wqb_mode() or wob_mode())
+
+
+def draft_enabled() -> bool:
+    return bool(draft_proj_mode())
+
+
+def is_target_layer_nvfp4(layer_id: int, proj: str) -> bool:
+    return layer_id in _target_active_layers.get(proj, ())
+
+
+def is_draft_layer_nvfp4(layer_id: int, proj: str) -> bool:
+    return layer_id in _draft_active_layers.get(proj, ())
+
+
+def _load_lib():
+    global _lib
+    if _lib is not None:
+        return _lib
+    so_path = os.environ.get("AX41_PROJ_FLEX_SO", "")
+    if not so_path:
+        cand = Path(__file__).with_name("proj_flex.so")
+        if cand.is_file():
+            so_path = str(cand)
+        else:
+            cand2 = Path(os.environ.get("LOG_DIR", "/tmp")) / "proj_flex.so"
+            so_path = str(cand2)
+    if not Path(so_path).is_file():
+        raise FileNotFoundError(
+            f"proj_flex.so not found at {so_path}; compile proj_flex.cu or set AX41_PROJ_FLEX_SO"
+        )
+    lib = C.CDLL(so_path)
+    lib.proj_pack_flex.argtypes = [C.c_void_p] * 4 + [C.c_int] * 3 + [C.c_void_p]
+    _lib = lib
+    return lib
+
+
+def _pack_flex(x: torch.Tensor, mul: torch.Tensor, mode: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    lib = _load_lib()
+    m, k = x.shape
+    out_m = m * (2 if mode == 2 else 1)
+    payload = x.new_empty((out_m, k // 2), dtype=torch.uint8)
+    pad_m = ((out_m + 127) // 128) * 128
+    scales = x.new_empty((pad_m, k // 16), dtype=torch.float8_e4m3fn)
+    rc = lib.proj_pack_flex(
+        x.data_ptr(),
+        mul.data_ptr(),
+        payload.data_ptr(),
+        scales.data_ptr(),
+        m,
+        k,
+        mode,
+        torch.cuda.current_stream().cuda_stream,
+    )
+    if rc:
+        raise RuntimeError(f"proj_pack_flex failed with CUDA error {rc} (m={m}, k={k}, mode={mode})")
+    return payload, scales
+
+
+def _apply_nvfp4(x: torch.Tensor, q, method: str) -> torch.Tensor:
+    if method == "w":
+        return q(x)
+    mode = 2 if method == "resmx" else 1
+    m = x.shape[0]
+    a, s = _pack_flex(x, q.a_mul, mode)
+    y = q._gemm(a, s, q.weight, q.scales)
+    return (y[:m] + y[m:]) if mode == 2 else y
+
+
+def _prepare_weight(module, name: str, amax: float):
+    from sglang.srt.models import dp4linear
+
+    n, k = _DIMS[name]
+    assert module.weight.dtype == torch.float8_e4m3fn and tuple(module.weight.shape) == (n, k), (
+        name,
+        module.weight.dtype,
+        tuple(module.weight.shape),
+    )
+    w_bf16 = dp4linear.unpack_weight(module)
+    orig = dp4linear.Nvfp4Linear.prepare(w_bf16, amax)
+    w_q, s_q = _pack_flex(w_bf16, orig.w_mul, 0)
+    del w_bf16
+    return replace(orig, weight=w_q, scales=s_q.view_as(orig.scales))
+
+
+def _load_expected_amax(name: str) -> Dict[str, dict]:
+    fname = name.replace("_", "") + "_expected.json"
+    p = Path(__file__).with_name(fname)
+    if not p.is_file():
+        env_dir = os.environ.get("AX41_PROJ_CALIB_DIR", "")
+        if env_dir:
+            p = Path(env_dir) / fname
+    return json.loads(p.read_bytes())
+
+
+def _wrap_linear(module, q, method: str, valid_rows: Tuple[int, ...], is_target: bool, layer_id: int, name: str):
+    original = module.forward
+    assert module.bias is None
+
+    def forward(x, *args, **kwargs):
+        if (
+            torch.is_tensor(x)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[0] in valid_rows
+            and not args
+            and not kwargs.get("skip_all_reduce", False)
+            and kwargs.get("output_tensor") is None
+        ):
+            return _apply_nvfp4(x.contiguous(), q, method), None
+        return original(x, *args, **kwargs)
+
+    module.forward = forward
+    module._t21_nvfp4_method = method
+    module._t21_nvfp4_layer = layer_id
+    module._t21_nvfp4_name = name
+
+
+@torch.no_grad()
+def install_target(model, emit_fn=None) -> dict:
+    """Install calibrated per-layer NVFP4/resmx hooks on target wq_b and/or wo_b."""
+    global _installed_target
+    if _installed_target or not target_enabled():
+        return {}
+    _installed_target = True
+
+    modes = {"wq_b": wqb_mode(), "wo_b": wob_mode()}
+    skips = {
+        "wq_b": _parse_skip("AX41_D_WQB_SKIP", _DEFAULT_WQB_SKIP, len(model.model.layers)),
+        "wo_b": _parse_skip("AX41_D_WOB_SKIP", _DEFAULT_WOB_SKIP, len(model.model.layers)),
+    }
+    min_r = min_target_rows()
+    valid_rows = tuple(r for r in (6, 12, 18) if r >= min_r)
+    assert valid_rows, f"Invalid AX41_D_PROJ_MIN_ROWS={min_r}"
+
+    summary = {"valid_rows": list(valid_rows), "wq_b": [], "wo_b": [], "backends": {}}
+    total_bytes = 0
+    for name in ("wq_b", "wo_b"):
+        mode = modes[name]
+        if not mode:
+            continue
+        calib = _load_expected_amax(name)
+        skip_set = skips[name]
+        n, k = _DIMS[name]
+        warmed = False
+        for i, layer in enumerate(model.model.layers):
+            if i in skip_set:
+                continue
+            attn = layer.self_attn
+            assert attn.attn_tp_size == 1
+            mod = getattr(attn, name)
+            amax = float(calib[str(i)]["amax"])
+            q = _prepare_weight(mod, name, amax)
+            total_bytes += q.weight.nbytes + q.scales.nbytes
+            if not warmed:
+                summary["backends"][name] = q.select_backend()
+                for r in valid_rows:
+                    dummy = torch.ones((r, k), device=q.weight.device, dtype=torch.bfloat16)
+                    y = _apply_nvfp4(dummy, q, mode)
+                    assert y.shape == (r, n) and torch.isfinite(y).all().item()
+                warmed = True
+            _wrap_linear(mod, q, mode, valid_rows, True, i, name)
+            _target_active_layers[name].add(i)
+            summary[name].append(i)
+            # Ensure cached use_flashinfer_mxfp8_wo_b reflects BF16 input requirement on wo_b
+            if name == "wo_b":
+                attn.__dict__["use_flashinfer_mxfp8_wo_b"] = False
+                mod._t21_needs_bf16 = True
+            elif name == "wq_b":
+                mod._t21_needs_bf16 = True
+    summary["total_mib"] = round(total_bytes / (1024 * 1024), 2)
+    summary["modes"] = modes
+    summary["skips"] = {k: sorted(v) for k, v in skips.items()}
+    if emit_fn is not None:
+        emit_fn("t21_target_proj", **summary)
+    logger.info(
+        "T21 target dense NVFP4 installed: wq_b=%s(%dL, backend=%s) wo_b=%s(%dL, backend=%s) rows=%s extra=%.1fMiB",
+        modes["wq_b"] or "off",
+        len(summary["wq_b"]),
+        summary["backends"].get("wq_b", "off"),
+        modes["wo_b"] or "off",
+        len(summary["wo_b"]),
+        summary["backends"].get("wo_b", "off"),
+        valid_rows,
+        summary["total_mib"],
+    )
+    return summary
+
+
+@torch.no_grad()
+def install_draft(draft_model, emit_fn=None) -> dict:
+    """Install NVFP4/resmx hooks on DSpark 3-layer draft wq_b and wo_b."""
+    global _installed_draft
+    mode = draft_proj_mode()
+    if _installed_draft or not mode:
+        return {}
+    _installed_draft = True
+
+    valid_rows = (5, 10, 15)
+    # Conservative amax bounds for draft 3-layer activations (no saturation)
+    default_amax = {"wq_b": 24.0, "wo_b": 4.0}
+    summary = {"mode": mode, "valid_rows": list(valid_rows), "stages": len(draft_model.stages), "backends": {}}
+    total_bytes = 0
+    for name in ("wq_b", "wo_b"):
+        n, k = _DIMS[name]
+        warmed = False
+        for i, stage in enumerate(draft_model.stages):
+            attn = stage.self_attn
+            assert attn.attn_tp_size == 1
+            mod = getattr(attn, name)
+            q = _prepare_weight(mod, name, default_amax[name])
+            total_bytes += q.weight.nbytes + q.scales.nbytes
+            if not warmed:
+                summary["backends"][name] = q.select_backend()
+                for r in valid_rows:
+                    dummy = torch.ones((r, k), device=q.weight.device, dtype=torch.bfloat16)
+                    y = _apply_nvfp4(dummy, q, mode)
+                    assert y.shape == (r, n) and torch.isfinite(y).all().item()
+                warmed = True
+            _wrap_linear(mod, q, mode, valid_rows, False, i, name)
+            _draft_active_layers[name].add(i)
+            if name == "wo_b":
+                attn.__dict__["use_flashinfer_mxfp8_wo_b"] = False
+                mod._t21_needs_bf16 = True
+            elif name == "wq_b":
+                mod._t21_needs_bf16 = True
+    summary["total_mib"] = round(total_bytes / (1024 * 1024), 2)
+    if emit_fn is not None:
+        emit_fn("t21_draft_proj", **summary)
+    logger.info(
+        "T21 draft dense NVFP4 installed: mode=%s stages=%d wq_b backend=%s wo_b backend=%s rows=%s extra=%.1fMiB",
+        mode,
+        len(draft_model.stages),
+        summary["backends"].get("wq_b", "off"),
+        summary["backends"].get("wo_b", "off"),
+        valid_rows,
+        summary["total_mib"],
+    )
+    return summary

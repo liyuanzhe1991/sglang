@@ -84,9 +84,49 @@ def _watch_errors(buffer, rank: int, device: torch.device) -> None:
             )
 
 
-def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
+def draft_fmt() -> str:
+    """Draft MoE format on SM120 U375 MegaMoE: w4a8 (default) | mxfp4 | nvfp4."""
+    raw = os.environ.get("AX41_DRAFT_MOE_FMT", "w4a8").strip().lower()
+    if raw in ("", "0", "off", "w4a8"):
+        return "w4a8"
+    if raw in ("mxfp4", "w4a4"):
+        return "mxfp4"
+    if raw in ("nvfp4", "nvfp4_w4a4"):
+        return "nvfp4"
+    raise ValueError(f"Unsupported AX41_DRAFT_MOE_FMT={raw!r}; expected w4a8|mxfp4|nvfp4")
+
+
+def _convert_e8m0_to_nvfp4_scales(s_e8m0: torch.Tensor):
+    """Lossless E8M0 (per-32) -> E4M3FN (per-16) + per-expert FP32 global scale.
+
+    Proven 384/384 exact on DeepSeek-V4.1-Flash-1017 DSpark experts (draft_fp4_weight):
+      e = s_e8m0.int() - 127
+      n = max(e) - 8  (per expert)
+      d = e - n in [-6, 8]  -> E4M3FN normal code (d + 7) * 8 (or subnormal 1 << (d + 9) for d in [-9, -7])
+      G = 2^n (exact FP32), q * F * G == q * 2^e bitwise for every E2M1 code.
+    """
+    e = s_e8m0.view(torch.uint8).to(torch.int32) - 127
+    if bool((s_e8m0.view(torch.uint8) == 255).any()):
+        raise ValueError("Non-finite E8M0 scale byte 255 in DSpark weights")
+    e_max = e.amax(dim=(1, 2))  # [E]
+    n = e_max - 8               # [E]
+    d = e - n[:, None, None]    # [E, N, K/32]
+    d_min = int(d.min().item())
+    d_max = int(d.max().item())
+    if d_min < -9 or d_max > 8:
+        raise ValueError(f"DSpark E8M0 exponent span out of E4M3FN range: [{d_min}, {d_max}]")
+    sub = torch.bitwise_left_shift(torch.ones_like(d), (d + 9).clamp(min=0, max=2))
+    norm = (d + 7) * 8
+    code = torch.where(d < -6, sub, norm).to(torch.uint8)
+    # Repeat along K from per-32 to per-16
+    sf16 = code.repeat_interleave(2, dim=2).contiguous()
+    g_fp32 = torch.pow(2.0, n.to(torch.float32)).contiguous()
+    return sf16, g_fp32
+
+
+def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4", slot: int = 0):
     # Collective over the EP group; has to exist before CUDA graph capture.
-    key = ("buffer", fmt)
+    key = ("buffer", fmt, slot) if slot else ("buffer", fmt)
     if key not in _state:
         from sglang.srt.distributed.parallel_state import get_parallel
 
@@ -94,7 +134,7 @@ def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
         from sglang.srt.models import m18_move6
         group = (
             m18_move6.primary_group()
-            if (m18_move6.ENABLED and fmt == "nvfp4")
+            if (m18_move6.ENABLED and fmt == "nvfp4" and slot == 0)
             else get_parallel().moe_ep_group.device_group
         )
         buffer = _fp4().Sm120Fp4MegaMoeBuffer(
@@ -106,13 +146,16 @@ def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
             hidden,
             intermediate,
             transport,
+            slot=slot,
         )
         _state[key] = buffer
         logger.info(
-            "SM120 FP4 MegaMoE buffer: EP%d rank %d, %d experts (%d local) / top-%d, "
+            "SM120 FP4 MegaMoE buffer: EP%d rank %d, fmt=%s slot=%d, %d experts (%d local) / top-%d, "
             "hidden %d, intermediate %d, %d rows per rank, transport %s, tile %s",
             buffer.world,
             buffer.rank,
+            fmt,
+            slot,
             layer.num_experts,
             buffer.num_local_experts,
             layer.top_k,
@@ -133,20 +176,23 @@ def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
     ):
         raise ValueError(f"Inconsistent SM120 {fmt} expert geometry")
     from sglang.srt.models import u375_capture, t11_route_probe
-    u375_capture.prepare(buf,layer.w13_weight.device)
-    if fmt == "nvfp4":
-        t11_route_probe.init(buf.rank, layer.w13_weight.device)
+    if slot == 0:
+        u375_capture.prepare(buf, layer.w13_weight.device)
+        if fmt == "nvfp4":
+            t11_route_probe.init(buf.rank, layer.w13_weight.device)
     layer._sm120_fp4_buffer = buf
     return buf
 
 
 def build_dspark_weights(layer, up_first: bool) -> None:
-    """Repack MXFP4 directly from DSpark's raw E8M0 scales, before swizzling."""
+    """Repack DSpark MXFP4 weights for SM120 U375 MegaMoE (w4a8 | mxfp4 | nvfp4)."""
     w13, s13 = layer.w13_weight.data, layer.w13_weight_scale_inv.data
     w2, s2 = layer.w2_weight.data, layer.w2_weight_scale_inv.data
     if s13.dtype != torch.float8_e8m0fnu or s2.dtype != s13.dtype:
         raise ValueError("Expected native E8M0 scale bytes for DSpark")
-    buf = _buffer(layer, w13.shape[2] * 2, w13.shape[1] // 2, "w4a8")
+    fmt = draft_fmt()
+    slot = 1 if fmt == "nvfp4" else 0
+    buf = _buffer(layer, w13.shape[2] * 2, w13.shape[1] // 2, fmt, slot=slot)
     if w13.shape[0] != buf.num_local_experts:
         raise ValueError("DSpark expert partition disagrees with the EP group")
     if up_first:
@@ -154,13 +200,33 @@ def build_dspark_weights(layer, up_first: bool) -> None:
                     for t in (w13, s13)]
     from sglang.srt.models import epaudit
     epaudit.weight(layer, buf, w13, s13, w2, s2)
-    l1, l2 = _fp4().transform_fp4_weights_for_mega_moe_sm120(
-        (w13.view(torch.uint8), s13.view(torch.uint8)),
-        (w2.view(torch.uint8), s2.view(torch.uint8)), "w4a8"
-    )
-    layer.w13_weight.data, layer.w13_weight_scale_inv.data = l1
-    layer.w2_weight.data, layer.w2_weight_scale_inv.data = l2
-    layer._sm120_fp4_global_scales = None
+    if fmt == "nvfp4":
+        sf13, g13 = _convert_e8m0_to_nvfp4_scales(s13)
+        sf2, g2 = _convert_e8m0_to_nvfp4_scales(s2)
+        l1, l2 = _fp4().transform_fp4_weights_for_mega_moe_sm120(
+            (w13.view(torch.uint8), sf13),
+            (w2.view(torch.uint8), sf2),
+            "nvfp4",
+        )
+        # Activation global scale for DSpark NVFP4 W4A4: default 1/64 (~amax=172 covers spikes with high precision)
+        a1 = float(os.environ.get("AX41_DRAFT_NVFP4_A1_SCALE", "0.015625"))
+        a2 = float(os.environ.get("AX41_DRAFT_NVFP4_A2_SCALE", "0.015625"))
+        layer._sm120_fp4_global_scales = _fp4().nvfp4_global_scales(
+            a1, a2, g13.contiguous(), g2.contiguous()
+        )
+        layer.w13_weight.data, layer.w13_weight_scale_inv.data = l1[0].contiguous(), l1[1].contiguous()
+        layer.w2_weight.data, layer.w2_weight_scale_inv.data = l2[0].contiguous(), l2[1].contiguous()
+        layer._sm120_fp4_use_scale_inv = True
+    else:
+        l1, l2 = _fp4().transform_fp4_weights_for_mega_moe_sm120(
+            (w13.view(torch.uint8), s13.view(torch.uint8)),
+            (w2.view(torch.uint8), s2.view(torch.uint8)),
+            fmt,
+        )
+        layer.w13_weight.data, layer.w13_weight_scale_inv.data = l1[0].contiguous(), l1[1].contiguous()
+        layer.w2_weight.data, layer.w2_weight_scale_inv.data = l2[0].contiguous(), l2[1].contiguous()
+        layer._sm120_fp4_global_scales = None
+        layer._sm120_fp4_use_scale_inv = True
 
 
 def build_layer_weights(layer, up_first: bool) -> None:
@@ -270,7 +336,8 @@ def run_routed_experts(layer, hidden_states: torch.Tensor, topk_output) -> torch
 def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
     rows = hidden_states.shape[0]
     from sglang.srt.models import u375_capture, m18_move6, t11_route_probe
-    use_move6 = buffer.fmt == "nvfp4" and m18_move6.active()
+    is_target_nvfp4 = buffer.fmt == "nvfp4" and buffer.slot == 0
+    use_move6 = is_target_nvfp4 and m18_move6.active()
     if rows == 0:  # a rank without rows still enters the kernel: unrouted -1 rows
         pad_rows = 18 if use_move6 else 1
         hidden_states = hidden_states.new_zeros((pad_rows, hidden_states.shape[1]))
@@ -280,7 +347,7 @@ def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
         topk_weights = torch.zeros(
             (pad_rows, layer.top_k), dtype=torch.float32, device=hidden_states.device
         )
-    if buffer.fmt == "w4a8":
+    if getattr(layer, "_sm120_fp4_use_scale_inv", False) or buffer.fmt in ("w4a8", "mxfp4"):
         s13, s2 = layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
     else:
         s13, s2 = layer.w13_weight_scale, layer.w2_weight_scale
@@ -288,7 +355,7 @@ def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
     from sglang.srt.models import epaudit
     if epaudit.enabled:
         epaudit.u375(layer, buffer, topk_ids)
-    sample=u375_capture.slot(int(layer.layer_id),buffer,tile,topk_ids)
+    sample = u375_capture.slot(int(layer.layer_id), buffer, tile, topk_ids) if is_target_nvfp4 else None
     if use_move6:
         m18_move6.run_layer(
             int(layer.layer_id),
@@ -312,15 +379,15 @@ def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
             tile_tokens=tile,
             stamps=sample,
         )
-    if buffer.fmt == "nvfp4" and t11_route_probe.ENABLED:
+    if is_target_nvfp4 and t11_route_probe.ENABLED:
         t11_route_probe.record_layer(int(layer.layer_id), topk_ids)
     if sample is not None:
-        u375_capture.keep_ids(int(layer.layer_id),topk_ids)
+        u375_capture.keep_ids(int(layer.layer_id), topk_ids)
     if not layer.__dict__.get("_u375_audited", False):
         layer.__dict__["_u375_audited"] = True
         logger.info(
-            "U375 layer call rank=%d format=%s layer=%s GIN=%#x transport=%s",
-            buffer.rank, buffer.fmt, layer.layer_id,
+            "U375 layer call rank=%d format=%s slot=%d layer=%s GIN=%#x transport=%s",
+            buffer.rank, buffer.fmt, buffer.slot, layer.layer_id,
             buffer.gin_mask, buffer.transport,
         )
     return output[:rows]

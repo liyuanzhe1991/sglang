@@ -1,5 +1,6 @@
 """Two distinct GPUs per virtual stage. Eager copies, host rendezvous, no spin kernels."""
 import ctypes as ct
+import os
 from collections import Counter
 from datetime import timedelta
 import threading
@@ -31,7 +32,8 @@ class Pair:
             group = dist.new_group([a, a + 1], backend="gloo", timeout=timedelta(seconds=70))
             if a == self.ranks[0]:
                 self.group = group
-        self.limit = (2 if small else 128) * 1024**2
+        _pair_mb = int(os.environ.get("AX41_FOLD_PAIR_MB", "128"))
+        self.limit = (2 if small else max(128, _pair_mb)) * 1024**2
         self.slot_bytes = self.limit // 2
         self.read_stream = None
         self.failed = False

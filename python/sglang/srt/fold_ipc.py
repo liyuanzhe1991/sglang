@@ -39,7 +39,8 @@ def aligned(n):return ((n+255)//256)*256
 def boundary_bytes(r,small):
     r=r//2
     if r==0:return 0
-    return (2 if small else 96 if r<=4 else 24)*2**20
+    _scale = max(1, int(os.environ.get("AX41_FOLD_IPC_SCALE", "1")))
+    return (2 if small else (96 if r<=4 else 24) * _scale)*2**20
 
 class Inbox:
     def __init__(self,small):

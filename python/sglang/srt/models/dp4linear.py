@@ -5,6 +5,7 @@ over a separate calibration set for that projection. Build once per weight.
 """
 
 from dataclasses import dataclass
+import os
 
 import flashinfer
 import torch
@@ -73,7 +74,23 @@ class Nvfp4Linear:
             weight, scales, a_mul, w_mul, (a_mul * w_mul).reciprocal(), groups
         )
 
-    def _gemm(self, a, a_sf, w, w_sf):
+    def select_backend(self, w: torch.Tensor | None = None) -> str:
+        wt = self.weight if w is None else w
+        # T23 verified on SM120 (RTX 6000D): for wide-K / small-N projections
+        # like wo_b (N=5120, K=8192 -> w.shape=(5120, 4096)), b12x launches only
+        # 40/156 SMs (35.4us/L) whereas cute-dsl achieves 24.7us/L (-10.75us/L,
+        # 0 bit diffs on real checkpoint weights M=6/12/15/18 -> -0.372 ms/step).
+        use_cute = (
+            os.environ.get("AX41_D_WOB_CUTEDSL", "1") == "1"
+            and wt.ndim == 2
+            and wt.shape[0] <= 8192
+            and wt.shape[1] >= 2048
+        )
+        return "cute-dsl" if use_cute else "b12x"
+
+    def _gemm(self, a, a_sf, w, w_sf, backend: str | None = None):
+        if backend is None:
+            backend = self.select_backend(w)
         return flashinfer.mm_fp4(
             a,
             w.t(),
@@ -83,7 +100,7 @@ class Nvfp4Linear:
             torch.bfloat16,
             block_size=16,
             use_nvfp4=True,
-            backend="b12x",
+            backend=backend,
         )
 
     def __call__(self, x):

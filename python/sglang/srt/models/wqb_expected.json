@@ -1,0 +1,322 @@
+{
+  "0": {
+    "W_weight": "5e8b5b5de9b6144485839a2f7056e6f8dae1d5a20bd30798c21afeb17f0c7c70",
+    "W_scale": "a7dfcf85e88b33c8c0ac8492658097ff0a3e2d5de1be7ef380ace0dd81edd9a1",
+    "amax": 10.375,
+    "a_mul": 259.0843200683594,
+    "w_mul": 7819.63671875,
+    "alpha": 4.935967581332079e-07
+  },
+  "1": {
+    "W_weight": "a544115dc30fa8cba49022f25a8958e3eff7e2f5233afe4ad8d6e0739c8a4690",
+    "W_scale": "852e8f6a92ae1ccb1d2fb0f58afee69699e0704459fc9533e232892af8092fdf",
+    "amax": 17.75,
+    "a_mul": 151.43661499023438,
+    "w_mul": 5376.0,
+    "alpha": 1.2283152273084852e-06
+  },
+  "2": {
+    "W_weight": "d248a53031f6c612a47ca0c4bfba0729648b96e9f6853f5562bf9767bbded402",
+    "W_scale": "55a803a0da02673c23b29d705cd5210ee3b000a7bb1f965bad56984fdd74548c",
+    "amax": 27.375,
+    "a_mul": 98.19178009033203,
+    "w_mul": 7819.63671875,
+    "alpha": 1.3023816336499294e-06
+  },
+  "3": {
+    "W_weight": "60a6010d1e48d626b1948ad52130b87d1d2aea4c820374fb30c2b296fd269676",
+    "W_scale": "24a1ee9dec7992112cd23328b649a5bf3a58b197f630e1513d5583c63ea116d2",
+    "amax": 14.625,
+    "a_mul": 183.7948760986328,
+    "w_mul": 7168.0,
+    "alpha": 7.590469408569334e-07
+  },
+  "4": {
+    "W_weight": "07f8c050945c62637ecc7008c90fc06f00ab323ae552a557f9e7da41b7dbdbf4",
+    "W_scale": "02535977d63564962efcc44546111aae32c5712ce078bb055d856777b5460ba7",
+    "amax": 14.0,
+    "a_mul": 192.00001525878906,
+    "w_mul": 5734.400390625,
+    "alpha": 9.08261085896811e-07
+  },
+  "5": {
+    "W_weight": "be913be3432ac206889c69bcf661f7417a8612c25754ea90b928d2581533c93e",
+    "W_scale": "d1987b70ab7d8536a94645778f26b321b6ebcfe8087c98edf5cc57943879c1df",
+    "amax": 19.25,
+    "a_mul": 139.63636779785156,
+    "w_mul": 7819.63671875,
+    "alpha": 9.158300713352219e-07
+  },
+  "6": {
+    "W_weight": "b239441f2978039491fe18cb0be7e155006e00cfdc367892218996e9bfd6d064",
+    "W_scale": "ec5fc67604270cdfc722ab7ce43560aa3adf105af41846d98b457beeeaa951da",
+    "amax": 8.875,
+    "a_mul": 302.87322998046875,
+    "w_mul": 8601.6005859375,
+    "alpha": 3.8384848721761955e-07
+  },
+  "7": {
+    "W_weight": "c5a9d5099458470b799bc990df48cdcb75ed019640c416f3865617f0f11949ae",
+    "W_scale": "f351a812d770e64e8bc5f43835787d7c95bc8aa987670ab8d9215f80c47ab88d",
+    "amax": 12.4375,
+    "a_mul": 216.12060546875,
+    "w_mul": 7819.63671875,
+    "alpha": 5.917213456996251e-07
+  },
+  "8": {
+    "W_weight": "77809d9ed110dccc1916d090dc56a0f9e5ff52c3d9840e9c90da8a271fa7d1cd",
+    "W_scale": "1dd180916de95c89a84d6c58971eb74ebf4ca00b4cb4f27acd5748dae0dd01a8",
+    "amax": 9.9375,
+    "a_mul": 270.4905700683594,
+    "w_mul": 10752.0,
+    "alpha": 3.4384177638457913e-07
+  },
+  "9": {
+    "W_weight": "0be885acbbc45799a7706364ce1aa8f5a842d1d75e3d3fa4da0064a4a4a32808",
+    "W_scale": "5ac5cf79b6dfb6f251fd70bb18ed7ae0d87a47efa9a1dbd082960bca14a1e94c",
+    "amax": 8.4375,
+    "a_mul": 318.5777587890625,
+    "w_mul": 7168.0,
+    "alpha": 4.37911666040236e-07
+  },
+  "10": {
+    "W_weight": "1ddeb10f269aa8a10a7c80f4ed670d6d14843c438c06eee645cefcee7f47a79a",
+    "W_scale": "0e0f1b47c86dc9db09bc5111a891458e489a32e6f146c204002b5f103819545a",
+    "amax": 8.75,
+    "a_mul": 307.20001220703125,
+    "w_mul": 5376.0,
+    "alpha": 6.055074663890991e-07
+  },
+  "11": {
+    "W_weight": "ac3e8c54f7133793a13d68fce9516b6385fffbf76d753fca32e0dd8166d6de8e",
+    "W_scale": "1d589237297807e93320eeb9c6c06ca7fdc21fee171819844d8179659ea02e70",
+    "amax": 8.5,
+    "a_mul": 316.23529052734375,
+    "w_mul": 9557.3330078125,
+    "alpha": 3.308666123302828e-07
+  },
+  "12": {
+    "W_weight": "a07da4d50d7d710b1952399f383d04e4446782e71c68004112d3001895ad21bb",
+    "W_scale": "36975478066d69b45eee305fc1ecd6da209dbf14baef59691958e77b547a66ad",
+    "amax": 8.375,
+    "a_mul": 320.9552307128906,
+    "w_mul": 7819.63671875,
+    "alpha": 3.984455361205619e-07
+  },
+  "13": {
+    "W_weight": "18f70b5c73a6c2a6d8e1d694d4ed048fdbda4e65f893e889ca54969cc5408794",
+    "W_scale": "b18ab030351d82994d27d14c653d99de4284f0ba3ea6388d6f4bac3aa07c2b1c",
+    "amax": 11.875,
+    "a_mul": 226.35791015625,
+    "w_mul": 5734.400390625,
+    "alpha": 7.704000495323271e-07
+  },
+  "14": {
+    "W_weight": "7113ee8f080de8a782b4206a4a7d37a853280a9e23516d122215e98df5b4962c",
+    "W_scale": "6ba68eaecb0c4fc175d1d9c9cb56b82c359bca07e7579361d12f0dc5e31c2a8b",
+    "amax": 9.875,
+    "a_mul": 272.2025451660156,
+    "w_mul": 10752.0,
+    "alpha": 3.4167922535743855e-07
+  },
+  "15": {
+    "W_weight": "d9ccfb9995591f768c7a88175826ac734314ea1d14d3bc5e31b74fe3f5a5fb5b",
+    "W_scale": "4cc74062f27a2a00ddfc6ec97f8c3a80b05212d36b916cc8bd6bfc9fa3ed08fb",
+    "amax": 7.15625,
+    "a_mul": 375.61572265625,
+    "w_mul": 7168.0,
+    "alpha": 3.7141396092010837e-07
+  },
+  "16": {
+    "W_weight": "bccce14e62ec0c899a577aa04db528775164fb56ecb7c922bafaafe745343d97",
+    "W_scale": "64219c118377dcb25d41a69db448582dc90642f72a455af5c69078f194bbf698",
+    "amax": 8.375,
+    "a_mul": 320.9552307128906,
+    "w_mul": 8601.6005859375,
+    "alpha": 3.622232043198892e-07
+  },
+  "17": {
+    "W_weight": "2297f1a860a9d1bd121f1b290094c2e626231e926c119e5028da3f219e1a04b6",
+    "W_scale": "a575c58ef726329e2f395808296856a21b2f353cd36dd02125b9b74a3849dc37",
+    "amax": 7.15625,
+    "a_mul": 375.61572265625,
+    "w_mul": 8601.6005859375,
+    "alpha": 3.095116198892356e-07
+  },
+  "18": {
+    "W_weight": "10769b3a091810ec1e58de3ccb432a0a8eb4076bd988b50eb8212a705b09a747",
+    "W_scale": "bfece2b313579c88c801753bf249966ec98678df968b7a692fc5e74a4677eab4",
+    "amax": 8.625,
+    "a_mul": 311.6521911621094,
+    "w_mul": 9557.3330078125,
+    "alpha": 3.357322668762208e-07
+  },
+  "19": {
+    "W_weight": "efe2f1d39687a5ae37970472d8384e1786f3a053887e7f23784ed9334df21c37",
+    "W_scale": "b373a5a6e6683d34e28c1648e0f6aa0add04b9fbebdbe43de69dd2d06181f759",
+    "amax": 7.9375,
+    "a_mul": 338.6456604003906,
+    "w_mul": 7819.63671875,
+    "alpha": 3.7763123827971867e-07
+  },
+  "20": {
+    "W_weight": "2591368b4c5b32c9a68fca6c91e4a6a4010107657195f286c87ccd386c58b772",
+    "W_scale": "c2036f1ac410d262cf36c193ece5997e3dfc29a7545a9cfd03ed8efc5669f12c",
+    "amax": 7.875,
+    "a_mul": 341.3333435058594,
+    "w_mul": 7819.63671875,
+    "alpha": 3.746577306174004e-07
+  },
+  "21": {
+    "W_weight": "2088382c58c959c5d11761f5b9fc3e2eb0fb749e127de3097d4d762f1c7f56d9",
+    "W_scale": "b87dc0e2cee20857c91417c61682ab455f24ecb093a3ac0083644b814b32d8fe",
+    "amax": 5.90625,
+    "a_mul": 455.111083984375,
+    "w_mul": 7819.63671875,
+    "alpha": 2.8099333349018707e-07
+  },
+  "22": {
+    "W_weight": "8b9541fd8360cfa676e7d7f25c79e580722f568b7497d3d19a5573ec104f6d3e",
+    "W_scale": "5dff63af9bb39c94b922b79aaa002e5bbcad60011c4879aed1538d00568298eb",
+    "amax": 6.90625,
+    "a_mul": 389.2126770019531,
+    "w_mul": 7168.0,
+    "alpha": 3.5843879686581204e-07
+  },
+  "23": {
+    "W_weight": "a5a18954840cc011c5b2c730b4c74ae3203b4a937b716eca61d91463034e05c0",
+    "W_scale": "9a84fb058b226e79a0aa71476e2674acb711b5b49229cff6c7a3493cf9b3d28c",
+    "amax": 8.25,
+    "a_mul": 325.81817626953125,
+    "w_mul": 6616.61572265625,
+    "alpha": 4.6386196572711924e-07
+  },
+  "24": {
+    "W_weight": "1e6adcac82787028de6ea1fcda667460feef89e258677f7f13a78a73ad30a231",
+    "W_scale": "46fd48650d4908598415559ce5a55e25077cd78064f7acdb8382a6dd988e7407",
+    "amax": 7.34375,
+    "a_mul": 366.0255126953125,
+    "w_mul": 7168.0,
+    "alpha": 3.811453552771127e-07
+  },
+  "25": {
+    "W_weight": "23b08385c23853608861ad3684a51f97906c00ac65ad62c77f84b010f18d0063",
+    "W_scale": "1c17daa92536d43b26cfebdf6516e8e851fc51ecb3894837a69965a7c0283bcf",
+    "amax": 6.03125,
+    "a_mul": 445.6787414550781,
+    "w_mul": 7168.0,
+    "alpha": 3.1302576530833903e-07
+  },
+  "26": {
+    "W_weight": "41d0f86d8149b279746aacc1797dc3a5ea3aaf3cfc4e5765de10853fde35030e",
+    "W_scale": "7a217bd0e2289f32425bdac0880159003fd8d6215b36690d9c66a1bd11095d9a",
+    "amax": 6.0,
+    "a_mul": 448.0,
+    "w_mul": 7168.0,
+    "alpha": 3.114038520379836e-07
+  },
+  "27": {
+    "W_weight": "87275e88ca6f2e331e94e2e2a72e8a431d8cc3e78107a34dd9f357befbaed9a1",
+    "W_scale": "78e419bf6cf772857383f2cec26d061c65b9ce830165869b11ce2173825c7bfe",
+    "amax": 7.25,
+    "a_mul": 370.75860595703125,
+    "w_mul": 12288.0009765625,
+    "alpha": 2.1949647077690315e-07
+  },
+  "28": {
+    "W_weight": "b9ac45852c230344d846efaf91f0fb912705d7a7770375ee29ec91c9cfdd094c",
+    "W_scale": "0003ae76b3cc04961a2d7d27aa1f63a32ec0090951aa4b11c634e618a8b4714b",
+    "amax": 5.9375,
+    "a_mul": 452.7158203125,
+    "w_mul": 8601.6005859375,
+    "alpha": 2.5680000703687256e-07
+  },
+  "29": {
+    "W_weight": "57c52f1505eed9bcb2c65193bde5020971f353253de50aeaa1c1bd0a18774614",
+    "W_scale": "c758f1965bf734df577bbcdf28bcce5e174d6355a686894a8758278f35a9d73c",
+    "amax": 10.875,
+    "a_mul": 247.1724090576172,
+    "w_mul": 9557.3330078125,
+    "alpha": 4.233146455590031e-07
+  },
+  "30": {
+    "W_weight": "4a2782131f53440561e247d062fae37c720d1d2acca4ef79b325466a3f7f7f89",
+    "W_scale": "3fbeca04296d5392dd4cf5040310a2fbaabafbd7bcd4845f2059312c80d1751a",
+    "amax": 6.9375,
+    "a_mul": 387.45947265625,
+    "w_mul": 7168.0,
+    "alpha": 3.6006071013616747e-07
+  },
+  "31": {
+    "W_weight": "480e0a565855dbe899f84cabb57b9e7906686bb79de497cdb3857dc6b9f52329",
+    "W_scale": "7c96e7f1b73335201a0604d4b605caa76383b864ffd86d453f7a8bf349e6c513",
+    "amax": 6.1875,
+    "a_mul": 434.42425537109375,
+    "w_mul": 8601.6005859375,
+    "alpha": 2.6761264848573774e-07
+  },
+  "32": {
+    "W_weight": "e2301ac25fb31d35ee4c85ef111c8afd8d27e20d787fd4f01140db30fef6c120",
+    "W_scale": "72ab218c44e355b6e43bd37882d5b0e8c70d40a1840fc90986aab5e370afc274",
+    "amax": 7.28125,
+    "a_mul": 369.1673889160156,
+    "w_mul": 7168.0,
+    "alpha": 3.7790155715811125e-07
+  },
+  "33": {
+    "W_weight": "b053528256325c374240ca6c6d8b084800170b52d82be3cbc967a06d83ff8f6c",
+    "W_scale": "3d75f3b7ddca60fd5bc8b4bbcc6747e8f1627c5cb4fc1f382ce58b47d1e83784",
+    "amax": 11.5,
+    "a_mul": 233.7391357421875,
+    "w_mul": 7819.63671875,
+    "alpha": 5.471192707773298e-07
+  },
+  "34": {
+    "W_weight": "086e601e7efd27ed6fcc0df6832e7d97d16170f8913577db653e3c3af9bb931d",
+    "W_scale": "5d712f176b2af0cb4f278c20b9810581df5c8a02d080e435c7366f903b9c210d",
+    "amax": 6.90625,
+    "a_mul": 389.2126770019531,
+    "w_mul": 7168.0,
+    "alpha": 3.5843879686581204e-07
+  },
+  "35": {
+    "W_weight": "b6fe09eda60ee12b4560182215dede8ed268d5d6a9f6383158d51ffbc2263e6b",
+    "W_scale": "3d83c4d9480fafe01fa26002cd28328c7a141142ff3e5e2223cbcba9eb48cb9f",
+    "amax": 5.78125,
+    "a_mul": 464.95135498046875,
+    "w_mul": 6616.61572265625,
+    "alpha": 3.250547706556972e-07
+  },
+  "36": {
+    "W_weight": "086a272c44ffda0108dcde0269c65ca1f84eaaec565371e7ced93374263a9a12",
+    "W_scale": "a9c63430cfa58f471fdd0d6316a45c49afc64bea0f03b949ffa121646d20f59c",
+    "amax": 6.5625,
+    "a_mul": 409.6000061035156,
+    "w_mul": 6616.61572265625,
+    "alpha": 3.6898111943628464e-07
+  },
+  "37": {
+    "W_weight": "aa5e4fff087d76c4f5c314286527a229570206c92a09c01e545de72a80ebb967",
+    "W_scale": "36f21e02b1dfe4eed3358fe91ef6e836cbbb87476f97775b3100d8afecbdf8d7",
+    "amax": 7.1875,
+    "a_mul": 373.98260498046875,
+    "w_mul": 9557.3330078125,
+    "alpha": 2.797769127482752e-07
+  },
+  "38": {
+    "W_weight": "aea7124cc2e44dd46fb0e34917123573476ff7568f077bc968aa15cad36ef790",
+    "W_scale": "a54ceffbcacaac4d91f75c8c2978bb2172cc8c8237516339b5108e408e648032",
+    "amax": 7.84375,
+    "a_mul": 342.6932373046875,
+    "w_mul": 7168.0,
+    "alpha": 4.0709568338570534e-07
+  },
+  "39": {
+    "W_weight": "8bc17f2c6cedffbb7264cf12ff875e187ddacdb4db02b11de4d898ef9203fd98",
+    "W_scale": "aa237df247263477688ba1c07d15fad6201e028564f93965f7c01641b1f3c6a6",
+    "amax": 7.03125,
+    "a_mul": 382.2933349609375,
+    "w_mul": 5734.400390625,
+    "alpha": 4.5615797716891393e-07
+  }
+}

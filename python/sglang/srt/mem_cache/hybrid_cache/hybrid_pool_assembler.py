@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -700,13 +701,15 @@ def _deepseek_v4_num_host_pages(
         # Prevent large --max-total-tokens (big device_full_pages with small device_swa_pages)
         # from starving swa_host_pages under a fixed --hicache-size budget, while strictly
         # keeping per-rank host allocation <= hicache_size GB and synced across all PP ranks.
+        swa_tail_only = envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.get()
+        default_swa_ratio = 0.025 if swa_tail_only else 0.20
         if os.environ.get("SGLANG_HICACHE_SWA_TO_FULL_RATIO") is not None:
             swa_min_ratio = _parse_env_nonneg_float(
-                "SGLANG_HICACHE_SWA_TO_FULL_RATIO", 0.20
+                "SGLANG_HICACHE_SWA_TO_FULL_RATIO", default_swa_ratio
             )
         else:
             swa_min_ratio = _parse_env_nonneg_float(
-                "SGLANG_HICACHE_SWA_MIN_RATIO", 0.20
+                "SGLANG_HICACHE_SWA_MIN_RATIO", default_swa_ratio
             )
         explicit_min_swa = max(
             _parse_env_nonneg_int("SGLANG_HICACHE_MIN_SWA_HOST_PAGES", 0),
@@ -723,7 +726,11 @@ def _deepseek_v4_num_host_pages(
             natural_swa_per_full = (
                 device_swa_pages / device_full_pages if device_full_pages > 0 else 0.0
             )
-            eff_swa_per_full = max(natural_swa_per_full, swa_min_ratio)
+            eff_swa_per_full = (
+                swa_min_ratio
+                if (swa_tail_only and swa_min_ratio > 0.0)
+                else max(natural_swa_per_full, swa_min_ratio)
+            )
             combined_unit_bytes = full_unit_bytes + eff_swa_per_full * swa_bpp
             if device_full_pages > 0 and combined_unit_bytes > 0:
                 full_cand = max(1, int(budget_bytes // combined_unit_bytes))
