@@ -62,6 +62,38 @@ def destroy_global_indexer_capturer():
     get_resources().indexer_capturer = None
 
 
+import os as _os
+
+# Diagnostic (default off): SGLANG_X_TOPK_DUMP=<dir> saves, on global rank 0, every eager DSA indexer top-k result
+# with more than SGLANG_X_TOPK_DUMP_MIN_ROWS rows (2048) as <dir>/call<NNNN>_L<layer>.pt.
+_X_TOPK_DUMP = _os.environ.get("SGLANG_X_TOPK_DUMP", "")
+_X_TOPK_MIN = int(_os.environ.get("SGLANG_X_TOPK_DUMP_MIN_ROWS", "2048"))
+_x_topk_n = [0]
+
+
+_x_seen = set()
+
+
+def _x_topk_dump(layer_id, t):
+    import torch
+    import torch.distributed as dist
+
+    key = (int(layer_id), tuple(t.shape) if isinstance(t, torch.Tensor) else None)
+    if key not in _x_seen and len(_x_seen) < 64:
+        _x_seen.add(key)
+        print("SGLANG_X_TOPK_DUMP seen layer %s shape %s rank %s" % (key[0], key[1], dist.get_rank() if dist.is_initialized() else -1), flush=True)
+
+    if not isinstance(t, torch.Tensor) or t.dim() < 2 or t.shape[0] <= _X_TOPK_MIN:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        return
+    _os.makedirs(_X_TOPK_DUMP, exist_ok=True)
+    torch.save(t.detach().to("cpu"), _os.path.join(_X_TOPK_DUMP, "call%04d_L%02d.pt" % (_x_topk_n[0], int(layer_id))))
+    _x_topk_n[0] += 1
+
+
 def maybe_capture_indexer_topk(
     layer_id: int, topk_indices: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
@@ -72,6 +104,8 @@ def maybe_capture_indexer_topk(
     """
     if topk_indices is None:
         return None
+    if _X_TOPK_DUMP:
+        _x_topk_dump(layer_id, topk_indices)
     if (cap := get_global_indexer_capturer()) is not None:
         cap.capture(layer_id=layer_id, topk_indices=topk_indices)
     return topk_indices

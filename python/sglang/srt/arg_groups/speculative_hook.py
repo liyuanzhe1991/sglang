@@ -326,9 +326,10 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
             )
 
-    if cfg.pp_size != 1:
+    if cfg.pp_size != 1 and cfg.disaggregation_mode != "prefill":
         raise ValueError(
-            "Currently DFLASH speculative decoding only supports pp_size == 1."
+            "DFLASH pipeline parallelism requires PD prefill; decode and "
+            "non-disaggregated serving require pp_size == 1."
         )
 
     if cfg.speculative_draft_model_path is None:
@@ -1087,6 +1088,7 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     """Runs after the draft backend is final, which it reads."""
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
+        prefill_ring_to_paged_enabled,
     )
 
     switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
@@ -1104,6 +1106,18 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         ),
         enable_unified_memory=cfg.enable_unified_memory,
         dcp_size=cfg.dcp_size,
+        # A PD prefill engine only writes draft K/V rows, so it may keep the
+        # ring for any all-sliding-window draft: either to feed a decode engine
+        # that keeps a paged draft pool (SGLANG_X_DFLASH_PREFILL_RING_TO_PAGED),
+        # or one that runs the fa4 draft ring itself (SGLANG_X_DFLASH_FA4_RING,
+        # standard DRAFT_RING state transfer).
+        prefill_to_paged=(
+            cfg.disaggregation_mode == "prefill"
+            and (
+                prefill_ring_to_paged_enabled()
+                or __import__("os").getenv("SGLANG_X_DFLASH_FA4_RING", "0") == "1"
+            )
+        ),
     )
     if reason is not None:
         if switch.is_set():

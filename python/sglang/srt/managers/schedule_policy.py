@@ -228,6 +228,11 @@ class SchedulePolicy:
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
+        # SGLANG_X_SPF_MATCH_INTERVAL: see _compute_prefix_matches.
+        self._spf_match_interval = max(1, int(os.environ.get("SGLANG_X_SPF_MATCH_INTERVAL", "1") or 1))
+        self._spf_match_calls = 0
+        self._spf_matched: Set[str] = set()
+        self._spf_deprioritized: Set[int] = set()
         self._waiting_prefix_refresh_calls = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
@@ -540,9 +545,27 @@ class SchedulePolicy:
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self.waiting_queue_radix_tree.reset()
+        partial = False
+        if (
+            self._spf_match_interval > 1
+            and policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        ):
+            # Match everything on passes 1, K+1, 2K+1, ...; in between only the
+            # requests that have no match yet (new arrivals).
+            self._spf_match_calls += 1
+            partial = self._spf_match_calls % self._spf_match_interval != 1
+        if partial:
+            live = {r.rid for r in waiting_queue}
+            self._spf_matched &= live
+            temporary_deprioritized = self._spf_deprioritized & live
+            todo = [r for r in waiting_queue if r.rid not in self._spf_matched]
+        else:
+            self.waiting_queue_radix_tree.reset()
+            self._spf_matched = set()
+            todo = waiting_queue
 
-        for r in waiting_queue:
+        for r in todo:
+            self._spf_matched.add(r.rid)
             prefix_ids = r.origin_input_ids + r.output_ids
             extra_key = r.extra_key
             cache_salt = r.cache_salt
@@ -586,6 +609,7 @@ class SchedulePolicy:
                             value=torch.empty(len(prefix_ids), dtype=torch.bool),
                         )
                     )
+        self._spf_deprioritized = temporary_deprioritized
         return temporary_deprioritized
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:

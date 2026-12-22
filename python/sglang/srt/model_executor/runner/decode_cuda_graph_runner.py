@@ -870,6 +870,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         local batch size. Everything else keeps the dp-global padding path."""
         if not model_runner.is_draft_worker:
             return False
+        if model_runner.spec_algorithm.is_dflash():
+            # Backport of upstream #47770: the DFLASH draft has no cross-DP
+            # collective either.
+            return True
         if not model_runner.spec_algorithm.is_dspark():
             return False
         from sglang.srt.speculative.dspark_components.dspark_config import (

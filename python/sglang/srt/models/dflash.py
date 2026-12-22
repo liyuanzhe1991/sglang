@@ -135,6 +135,28 @@ def _project_candidate_logits(
     if not use_quant_head:
         weight = lm_head.weight
         hidden = hidden.to(weight.dtype)
+        # SGLANG_X_DFLASH_HEAD_FP8: candidate scoring through a block-FP8 copy of the head
+        # (made by the DFLASH worker); proposals only, the verify still reads the BF16 head.
+        cand_w8 = getattr(lm_head, "x_cand_w8", None)
+        if cand_w8 is not None and hidden.is_cuda and hidden.dtype == torch.bfloat16 and hidden.shape[-1] == cand_w8.K:
+            # SGLANG_X_DFLASH_HEAD_W8 (proposals only; the verify still reads the BF16 head).
+            from sglang.kernels.ops.gemm import sm120_skinny_w8 as _w8
+
+            return _w8.linear_chunked(hidden, cand_w8)
+        cand_fp8 = getattr(lm_head, "x_cand_fp8", None)
+        if cand_fp8 is not None and hidden.is_cuda and hidden.dtype == torch.bfloat16:
+            from sglang.srt.layers.quantization.fp8_utils import (
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+
+            return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                hidden.contiguous(),
+                cand_fp8[0],
+                [128, 128],
+                cand_fp8[1],
+                input_scale=None,
+                act_scale_ue8m0=True,
+            )
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
         if (

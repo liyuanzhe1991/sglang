@@ -235,11 +235,53 @@ SGL_DEVICE void trivial_transform(const TopKProblem& problem, const PageTransfor
   });
 }
 
+#ifdef SGL_KPOOL_ORDERED
+// SGLANG_X_DSA_TOPK_ORDERED: the selection writes the chosen pool ids in atomic order; sort them ascending
+// (unsigned, so a -1 would sort last) in place, block-wide, before the expansion, so the expanded key order is
+// the same on every run. n must be a power of two (the pool-level top-k, 512 for GLM-5.3).
+SGL_DEVICE void kpool_block_sort_asc(int32_t* a, uint32_t n) {
+  // Sort a shared-memory copy (the staged ids may live in global scratch on the paged path), write back once.
+  constexpr uint32_t kSortCap = 512;
+  __shared__ int32_t s_sort[kSortCap];
+  const bool in_smem = n <= kSortCap;
+  int32_t* buf = in_smem ? s_sort : a;
+  __syncthreads();
+  if (in_smem) {
+    for (uint32_t i = threadIdx.x; i < n; i += kBlockSize) s_sort[i] = a[i];
+    __syncthreads();
+  }
+  for (uint32_t k = 2; k <= n; k <<= 1) {
+    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+      for (uint32_t i = threadIdx.x; i < n; i += kBlockSize) {
+        const uint32_t l = i ^ j;
+        if (l > i) {
+          const uint32_t x = static_cast<uint32_t>(buf[i]), y = static_cast<uint32_t>(buf[l]);
+          if ((x > y) == ((i & k) == 0)) {
+            buf[i] = static_cast<int32_t>(y);
+            buf[l] = static_cast<int32_t>(x);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  if (in_smem) {
+    for (uint32_t i = threadIdx.x; i < n; i += kBlockSize) a[i] = s_sort[i];
+    __syncthreads();
+  }
+}
+#endif
+
 template <TopKMode kMode>
 SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const PageTransform& transform) {
   static_assert(kMode != TopKMode::INDICES, "paged_transform requires page-table output");
   static_assert(kMaxTopK % kBlockSize == 0);
   if constexpr (kMode == TopKMode::KPOOL) {
+#ifdef SGL_KPOOL_ORDERED
+    if (problem.seq_len > problem.topk && (problem.topk & (problem.topk - 1)) == 0) {
+      kpool_block_sort_asc(problem.out, problem.topk);
+    }
+#endif
     const auto staged = problem.out;
     return kpool_expand(problem.seq_len, problem.topk, out, transform, [staged](uint32_t r) { return staged[r]; });
   }

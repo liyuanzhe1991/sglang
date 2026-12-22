@@ -322,6 +322,8 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
+    # Limit simultaneous CPU-to-device weight copies in the DeepSeek V4 loader.
+    SGLANG_DSV4_LOAD_MAX_WORKERS = EnvInt(None)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
@@ -1326,6 +1328,12 @@ class Envs:
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
+    # Weight shapes "OUTxIN,OUTxIN" of unquantized (BF16) linears that get a block-FP8 copy
+    # (128x128 blocks, DeepGEMM) at load, used for GEMMs of at least SGLANG_PREFILL_FP8_PROJ_MIN_ROWS
+    # rows (1024 = prefill batches only; 1 = decode batches too, and the BF16 weight is
+    # released since no batch uses it). Empty disables.
+    SGLANG_PREFILL_FP8_PROJ_SHAPES = EnvStr("")
+    SGLANG_PREFILL_FP8_PROJ_MIN_ROWS = EnvInt(1024)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
     # Kill switch for fusing dense-MLP SiLU*mul with the NVFP4 down_proj input quant.
     SGLANG_DISABLE_SILU_FP4_QUANT_FUSION = EnvBool(False)
@@ -1384,6 +1392,12 @@ class Envs:
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
+
+    # Communication precision is independent of native MXFP4 expert weights.
+    SGLANG_FLASHINFER_RDMA_WIRE_DTYPE = EnvStr("nvfp4")
+    # Native MXFP4 checkpoints have no calibrated NVFP4 activation scale.
+    # Require an explicit, cross-rank-agreed transport scale for this bridge.
+    SGLANG_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE = EnvFloat(None)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
     # including the flashinfer_megamoe runner (BF16 combine).
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
@@ -1392,6 +1406,10 @@ class Envs:
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Run the gated NVFP4 routed experts of a PD prefill engine with FlashInfer's
+    # SM12x W4A4 CuTe DSL kernel instead of CUTLASS (flashinfer_cutlass runner,
+    # all experts local); w13 is then loaded [Gate, Up]. Validated only on SM120.
+    SGLANG_MOE_PREFILL_FLASHINFER_SM120_W4A4 = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
@@ -1905,6 +1923,40 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    # Opt-in: a PD prefill worker publishes num_total_tokens = KV tokens in use,
+    # without the full length of its waiting / bootstrap-queue requests. Those
+    # requests hold no KV yet, and counting their cached prefixes made the
+    # router's KV-capacity admission reject a warm prefix owner under load
+    # (it then re-prefilled cold elsewhere). Off = previous behaviour.
+    SGLANG_PREFILL_LOAD_USED_TOKENS_ONLY = EnvBool(False)
+    # Opt-in, 0 = off (a value below one checkpoint grid is ignored). Acts only
+    # with SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1. N > 0: below checkpoint
+    # level 3 a PD prefill request that started with no reused state
+    # (cached_tokens == 0, never retracted) also publishes the state at the
+    # first chunk end that lies N to N + chunked_prefill_size tokens before its
+    # prompt end: at most one extra state per such request. A later prompt that
+    # is shorter, or diverges inside that tail, resumes there instead of at
+    # token 0. The KV before that point is backed up and sent to decode at that
+    # chunk instead of the last one. The extra state holds one more host slot
+    # until the per-path cap frees it one or two requests later; it outlives
+    # its own request only through the request's state lock (not with
+    # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK).
+    SGLANG_X_MAMBA_TAIL_CHECKPOINT = EnvInt(0)
+    # Opt-in, 0 = off (today's behaviour: a published state is written to the
+    # storage tier together with its node's KV pages). N > 0, meant for
+    # SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 with --hicache-write-policy
+    # write_through: a node's KV pages are still written at its host-backup
+    # acknowledgement; its state is written only after this engine has handed
+    # N further prompt tokens to the storage tier, and only if the node still
+    # holds a host state then (the per-path cap has not freed it: the stream
+    # paused or ended, or the node is a fork point; the cap frees a turn's
+    # state two inserts later). A state superseded before that is never
+    # written. The second write is the operation the node would have had
+    # without the switch (its KV pages are found present and skipped). A node
+    # that left the host tier meanwhile is skipped. Another engine cannot read
+    # a state from the storage tier before it is written, so readers must look
+    # once only (--hicache-storage-prefetch-retry-poll-interval 0).
+    SGLANG_X_MAMBA_STORAGE_DELAY_TOKENS = EnvInt(0)
 
     # ===================================================================
     # CUDA graphs and execution buffers
@@ -1932,6 +1984,9 @@ class Envs:
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
+    # SM120: single-sequence KDA extends of at least 1024 tokens run FlashInfer's
+    # CuTe DSL prefill kernel instead of the Triton chain.
+    SGLANG_KDA_PREFILL_FLASHINFER_SM120 = EnvBool(False)
     # Experimental: breakable prefill CUDA graphs capture the Triton GDN extend
     # instead of breaking at every GDN layer (layers/attention/linear/
     # gdn_prefill_graph.py).
@@ -2258,6 +2313,9 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # TileLang sparse attention on an FP8 KV cache, batches of at least 1024 rows
+    # (prefill): one 64-head block per token instead of four 16-head blocks.
+    SGLANG_DSA_TILELANG_FP8_PREFILL_WIDE_BLOCK = EnvBool(False)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)

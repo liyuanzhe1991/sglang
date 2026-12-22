@@ -18,11 +18,12 @@ def _jit_kpool_topk_transform_module(group_topk: int) -> Module:
         "fast_kpool_topk_transform supports pool-level topk "
         f"{SUPPORTED_GROUP_TOPK}, got {group_topk}"
     )
+    kord = __import__("os").environ.get("SGLANG_X_DSA_TOPK_ORDERED", "0") == "1"
     return load_jit(
-        f"kpool_topk_transform_{group_topk}",
+        f"kpool_topk_transform_{group_topk}" + ("_kord" if kord else ""),
         cuda_files=["dsa/kpool_topk_transform.cuh"],
         cuda_wrappers=[("kpool_topk_transform", "KpoolTopKTransformKernel::transform")],
-        extra_cuda_cflags=[f"-DSGL_GROUP_TOPK={group_topk}"],
+        extra_cuda_cflags=[f"-DSGL_GROUP_TOPK={group_topk}"] + (["-DSGL_KPOOL_ORDERED=1"] if kord else []),
     )
 
 

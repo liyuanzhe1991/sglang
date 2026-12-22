@@ -69,6 +69,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.srt.distributed.device_communicators import x_l2pf as _x_l2pf
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -417,7 +418,31 @@ class PcieIpcCommunicator:
         if self._bound_stream is None or stream != self._bound_stream:
             self._workspace.rebind_stream()
             self._bound_stream = stream
+        if _x_l2pf.ENABLED or _x_l2pf.SLAB_ENABLED:
+            cfg = self._workspace.tuned_launch_config(inp)
+            tok = _x_l2pf.begin(inp, self._x_slab(), cfg.blocks if cfg is not None else 0)
+            out = self._workspace.all_reduce(inp)
+            _x_l2pf.end(tok)
+            return out
         return self._workspace.all_reduce(inp)
+
+    def _x_slab(self):
+        """(pointer, bytes) of this rank's workspace slab, for SGLANG_X_AR_SLABPF."""
+        sl = getattr(self, "_x_slab_cache", None)
+        if sl is None:
+            ws = self._workspace
+            try:
+                from flashinfer.comm.pcie_ipc_ar import get_pcie_ipc_comm_module
+
+                nbytes = get_pcie_ipc_comm_module().workspace_size(
+                    ws.world_size, ws.max_numel, ws.elem_size, ws.max_blocks
+                )
+                sl = (int(ws._ipc_ptrs[ws.rank]), int(nbytes))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("SGLANG_X_AR_SLABPF: no workspace slab (%s)", e)
+                sl = (0, 0)
+            self._x_slab_cache = sl
+        return sl
 
     def destroy(self) -> None:
         if self._workspace is not None:

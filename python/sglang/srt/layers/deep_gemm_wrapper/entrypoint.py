@@ -41,6 +41,52 @@ if ENABLE_JIT_DEEPGEMM:
         return out
 
 
+def _x_install_gemm_shape_log():
+    """SGLANG_X_GEMM_SHAPE_LOG=1 (diagnostic, default off): log every distinct
+    (function, M, N, K, dtypes, recipe) of the plain DeepGEMM GEMM calls once,
+    at the Python call (i.e. at CUDA-graph capture for captured paths)."""
+    import os
+
+    if os.getenv("SGLANG_X_GEMM_SHAPE_LOG", "0") != "1" or not ENABLE_JIT_DEEPGEMM:
+        return
+    seen = set()
+
+    def _t(x):
+        return x[0] if isinstance(x, (tuple, list)) else x
+
+    def _wrap(name):
+        fn = getattr(deep_gemm, name, None)
+        if fn is None or getattr(fn, "_x_shape_log", False):
+            return
+
+        def logged(lhs, rhs, out, *args, **kwargs):
+            try:
+                a, b = _t(lhs), _t(rhs)
+                key = (
+                    name,
+                    tuple(a.shape),
+                    tuple(b.shape),
+                    str(a.dtype),
+                    str(b.dtype),
+                    str(out.dtype),
+                    repr(sorted((k, str(v)) for k, v in kwargs.items())),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    logger.info("X GEMM shape %s", key)
+            except Exception:  # diagnostic only
+                pass
+            return fn(lhs, rhs, out, *args, **kwargs)
+
+        logged._x_shape_log = True
+        setattr(deep_gemm, name, logged)
+
+    for name in ("fp8_gemm_nt", "fp8_fp4_gemm_nt", "bf16_gemm_nt", "bf16_gemm_nn"):
+        _wrap(name)
+
+
+_x_install_gemm_shape_log()
+
 _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
 
 

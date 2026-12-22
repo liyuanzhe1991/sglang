@@ -212,6 +212,14 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     result["launch_command"] = server_args.launch_command
     result.update(scheduler_info)
     result["kv_events"] = describe_kv_events_publisher(server_args)
+    if (
+        os.environ.get("SGLANG_REPORT_PREFILL_BEFORE_BOOTSTRAP") == "1"
+        and result.get("disaggregation_mode") == "prefill"
+    ):
+        # (colleague's pd_report_prefill_before_bootstrap.diff, 2026-11-24) Reported to sgl-router only, so that it
+        # registers this prefill engine under --decode-dispatch-limit; the engine itself keeps the resolved value.
+        # No effect while the variable is unset.
+        result["optimistic_prefill_attempts"] = 1
     return result
 
 

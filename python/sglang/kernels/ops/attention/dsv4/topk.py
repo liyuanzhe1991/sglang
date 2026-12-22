@@ -42,6 +42,10 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     mode = 2 if deterministic else envs.SGLANG_TOPK_V2_MODE.get()
     assert mode in (0, 1, 2), f"SGLANG_TOPK_V2_MODE must be 0, 1 or 2, got {mode}"
     extra_cuda_cflags = [f"-DSGL_TOPK_MODE={mode}"]
+    # SGLANG_X_DSA_TOPK_ORDERED=1: k-pool selections expand in ascending pool order (run-to-run identical order).
+    kord = __import__("os").environ.get("SGLANG_X_DSA_TOPK_ORDERED", "0") == "1"
+    if kord:
+        extra_cuda_cflags.append("-DSGL_KPOOL_ORDERED=1")
     if bf16_scores:
         extra_cuda_cflags.append("-DSGL_TOPK_SCORE_BF16")
     arch = current_arch()
@@ -76,7 +80,7 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     return load_jit(
         make_name("topk_v2"),
         *args,
-        f"mode{mode}" + ("_bf16" if bf16_scores else ""),
+        f"mode{mode}" + ("_bf16" if bf16_scores else "") + ("_kord" if kord else ""),
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,

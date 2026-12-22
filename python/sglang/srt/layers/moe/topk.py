@@ -2644,7 +2644,13 @@ def _post_process_topk_ids(
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                if not (
+                    __import__("os").environ.get("SGLANG_X_EPLB_PAD_MASK") == "1"
+                    and topk_ids.dtype == torch.int32
+                ):
+                    # with the switch the id-map kernel above already wrote -1
+                    # into the padded rows
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
                 recorder_was_fused = True
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the

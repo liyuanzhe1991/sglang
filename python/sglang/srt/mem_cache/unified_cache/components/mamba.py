@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -50,7 +51,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -103,6 +104,8 @@ class MambaComponent(TreeComponent):
         )
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
+        # SGLANG_X_MAMBA_TAIL_CHECKPOINT: 0 = off (`_defers_checkpoint`).
+        self.tail_checkpoint_tokens = envs.SGLANG_X_MAMBA_TAIL_CHECKPOINT.get()
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (
             StateCostStrategy(**(params.eviction_policy_config or {}))
@@ -964,7 +967,9 @@ class MambaComponent(TreeComponent):
         """Below checkpoint level 3 a running request publishes a state only at
         its branching point or, on a PD prefill worker, once its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes."""
+        behind a checkpoint the tree takes. With SGLANG_X_MAMBA_TAIL_CHECKPOINT=N
+        a PD prefill request that started cold also publishes one chunk end near
+        its prompt end."""
         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
@@ -973,9 +978,34 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        if get_disagg().disaggregation_mode != "prefill":
+            return True
+        prompt_len = len(req.origin_input_ids)
+        if token_ids_len >= prompt_len:
+            return False
+        # Tail checkpoint, host-only checkpoints only (that copy waits for the
+        # chunk's forward) and only for a request that started with no reused
+        # state (a resumed request keeps today's states on its path): the
+        # first chunk end, on the checkpoint grid, that lies in [tail, tail +
+        # chunk) tokens before the prompt end. `req.prefix_len` is still the
+        # start of the chunk being checkpointed (`checkpoint_kv_cache` advances
+        # it afterwards); a start already inside that range means an earlier
+        # chunk end was the candidate: at most one publish per request.
+        tail = self.tail_checkpoint_tokens
+        if (
+            tail < self.mamba_checkpoint_grid
+            or not self.host_only_checkpoint
+            or req.cached_tokens != 0
+            or req.retracted_stain
+        ):
+            return True
+        chunk = get_schedule().chunked_prefill_size or 0
         return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and token_ids_len >= len(req.origin_input_ids)
+            chunk > 0
+            and checkpoint_len == token_ids_len
+            and token_ids_len % self.mamba_checkpoint_grid == 0
+            and tail <= prompt_len - token_ids_len < tail + chunk
+            and prompt_len - req.prefix_len >= tail + chunk
         )
 
     def prepare_for_caching_req(

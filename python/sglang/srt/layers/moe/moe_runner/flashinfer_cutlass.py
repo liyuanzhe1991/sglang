@@ -69,6 +69,10 @@ class FlashInferCutlassMoeQuantInfo(MoeQuantInfo):
     swiglu_limit: Optional[torch.Tensor] = None
     apply_routed_scaling_factor: bool = True
     pair_w2_weight: Optional[torch.Tensor] = None
+    # (w13_gs, a13_gs, w2_gs, a2_gs, swiglu_limit) when w13 is stored
+    # [gate; up] for FlashInfer's SM12x W4A4 kernel; CUTLASS cannot read that
+    # layout.
+    sm120_w4a4_params: Optional[tuple] = None
 
 
 def materialize_swiglu_params_for_cutlass(
@@ -339,8 +343,70 @@ def _run_flashinfer_cutlass(
         )
         if result is not None:
             return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
+    if quant_info.quant_type == "fp4" and runner_config.is_gated:
+        from sglang.kernels.ops.gemm import x_sm12x_w4a4_moe
+
+        if x_sm12x_w4a4_moe.enabled():
+            if not (
+                runner_config.moe_ep_size == runner_config.moe_tp_size == 1
+                and x_sf is None
+                and not enable_alltoall
+                and is_sm120()
+                and quant_info.pair_w2_weight is None
+            ):
+                raise RuntimeError(
+                    "SGLANG_X_MOE_SM12X_W4A4 needs SM12x, all experts local and BF16 inputs"
+                )
+            return x_sm12x_w4a4_moe.run(
+                x,
+                topk_ids,
+                topk_weights,
+                quant_info.w13_weight,
+                quant_info.w2_weight,
+                quant_info.quant_scales,
+                runner_config.gemm1_clamp_limit or runner_config.swiglu_limit,
+                out=output,
+            )
     if quant_info.pair_w2_weight is not None:
         raise RuntimeError("A paired NVFP4 weight reached an unsupported MoE path")
+
+    if quant_info.sm120_w4a4_params is not None:
+        if (
+            x_sf is not None
+            or enable_alltoall
+            or x.dtype != torch.bfloat16
+            or output_dtype != torch.bfloat16
+        ):
+            raise RuntimeError(
+                "The SM12x W4A4 MoE kernel needs BF16 activations of local experts"
+            )
+        from sglang.kernels.ops.gemm.sm120_nvfp4_w4a4_moe import nvfp4_w4a4_moe
+
+        if output is not None:
+            # Decode passes a preallocated output buffer (SGLANG_X_MOE_W4A4_DECODE).
+            output.copy_(
+                nvfp4_w4a4_moe(
+                    x,
+                    quant_info.w13_weight,
+                    quant_info.quant_scales[1],
+                    quant_info.w2_weight,
+                    quant_info.quant_scales[4],
+                    quant_info.sm120_w4a4_params,
+                    topk_ids,
+                    topk_weights,
+                )
+            )
+            return output
+        return nvfp4_w4a4_moe(
+            x,
+            quant_info.w13_weight,
+            quant_info.quant_scales[1],
+            quant_info.w2_weight,
+            quant_info.quant_scales[4],
+            quant_info.sm120_w4a4_params,
+            topk_ids,
+            topk_weights,
+        )
 
     if output is None:
         with use_symmetric_memory(
@@ -390,6 +456,8 @@ def _run_flashinfer_cutlass(
         activation_type=_activation_type(runner_config),
         enable_alltoall=enable_alltoall,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        # Experiment (default off): FlashInfer's MoE min-latency mode for decode-sized batches.
+        **({"min_latency_mode": True} if (__import__("os").getenv("SGLANG_X_MOE_MIN_LATENCY", "0") == "1" and x.shape[0] <= 128) else {}),
     )[0]
 
     if quant_info.quant_type in ("bf16", "fp8"):
@@ -418,6 +486,7 @@ def fused_experts_none_to_flashinfer_cutlass(
 
 
 @register_fused_func("flashinfer_nvlink_one_sided", "flashinfer_cutlass")
+@register_fused_func("flashinfer_rdma", "flashinfer_cutlass")
 def fused_experts_flashinfer_to_flashinfer_cutlass(
     dispatch_output: FlashinferDispatchOutput | StandardDispatchOutput,
     quant_info: MoeQuantInfo,
@@ -439,6 +508,9 @@ def fused_experts_flashinfer_to_flashinfer_cutlass(
         f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
     )
 
+    # Both transports provide global expert IDs and an EP-partial output
+    # buffer. enable_alltoall selects that CUTLASS layout; the dispatcher owns
+    # the actual NVLink or RDMA communication.
     output = _run_flashinfer_cutlass(
         dispatch_output=dispatch_output,
         quant_info=quant_info,
@@ -479,6 +551,33 @@ def fused_experts_none_to_flashinfer_mxfp4(
     raise TypeError(
         f"Unexpected quant_info type for flashinfer_mxfp4: {type(quant_info)}"
     )
+
+
+@register_fused_func("flashinfer_rdma", "flashinfer_mxfp4")
+def fused_experts_rdma_to_flashinfer_mxfp4(
+    dispatch_output: FlashinferDispatchOutput,
+    quant_info: MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> FlashinferCombineInput:
+    from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferCombineInput
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+
+    if not isinstance(quant_info, FlashInferCutlassMxfp4MoeQuantInfo):
+        raise TypeError(
+            "FlashInfer RDMA native MXFP4 requires the SM120 CUTLASS runner"
+        )
+    if dispatch_output.hidden_states.dtype != torch.bfloat16:
+        raise TypeError("Native MXFP4 RDMA bridge must provide dequantized BF16 rows")
+    # Decode rows retain global expert IDs and unit weights. Prefill retains
+    # original route weights. The existing EP finalize also zeros padding rows.
+    result = _fused_experts_flashinfer_mxfp4_cutlass(
+        StandardDispatchOutput(
+            dispatch_output.hidden_states, None, dispatch_output.topk_output
+        ),
+        quant_info,
+        runner_config,
+    )
+    return FlashinferCombineInput(hidden_states=result.hidden_states)
 
 
 def _fused_experts_flashinfer_mxfp4_cutlass(

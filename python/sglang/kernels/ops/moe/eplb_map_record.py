@@ -23,6 +23,7 @@ def _eplb_map_record_hist_kernel(
     BLOCK: tl.constexpr,
     NUM_BINS: tl.constexpr,
     TOP_K: tl.constexpr,
+    MASK_PAD: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
@@ -39,6 +40,14 @@ def _eplb_map_record_hist_kernel(
         physical_id = logical_id
     if WRITE_IDS:
         output_id = tl.where(valid_logical, physical_id, logical_id)
+        if MASK_PAD:
+            # SGLANG_X_EPLB_PAD_MASK: rows past num_token_non_padded get -1 here
+            # instead of in a separate mask_topk_ids launch.
+            output_id = tl.where(
+                (offs // TOP_K) < tl.load(num_valid_tokens_ptr).to(tl.int64),
+                output_id,
+                -1,
+            )
         tl.store(out_ids_ptr + offs, output_id, mask=mask)
 
     valid_row = mask
@@ -61,6 +70,7 @@ def _launch_map_record_hist(
     dispatch: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    mask_pad: bool = False,
 ) -> None:
     num_physical = load_buffer.numel()
     numel = topk_ids.numel()
@@ -79,6 +89,9 @@ def _launch_map_record_hist(
         BLOCK=256,
         NUM_BINS=1 << num_physical.bit_length(),
         TOP_K=topk_ids.shape[-1],
+        MASK_PAD=bool(
+            mask_pad and output is not None and num_token_non_padded is not None
+        ),
     )
 
 
@@ -87,6 +100,7 @@ def eplb_map_and_record(
     dispatch: Optional[torch.Tensor],
     load_buffer: torch.Tensor,
     num_token_non_padded: Optional[torch.Tensor],
+    mask_pad: bool = False,
 ) -> torch.Tensor:
     topk_ids = topk_ids.contiguous()
     output = torch.empty_like(topk_ids)
@@ -96,6 +110,7 @@ def eplb_map_and_record(
         dispatch=dispatch,
         output=output,
         num_token_non_padded=num_token_non_padded,
+        mask_pad=mask_pad,
     )
     return output
 

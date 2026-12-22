@@ -444,6 +444,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
         add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
+        x_ring = getattr(self.kv_args, "x_draft_ring_to_paged", None)
+        if x_ring:
+            add(x_ring[0], x_ring[1])
         for ptrs, lens in zip(
             self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
         ):
@@ -1138,6 +1141,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
+                continue
+            if st == StateType.DRAFT_RING and self._x_ring_head_slice_ok(
+                self.kv_args.state_item_lens[i], dst_item_lens, registration_info
+            ):
+                # SGLANG_X_DFLASH_RING_HEAD_SLICE: the decode holds a head slice of each
+                # ring row (attention TP wider than this prefill); the send path
+                # copies that slice (_x_send_draft_ring_head_slice).
                 continue
             try:
                 mismatch = self._state_stride_mismatch(
@@ -2228,6 +2238,143 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         return local_indices, np.asarray(dst_indices, dtype=np.int32)[positions]
 
+    def _x_ring_head_slice_ok(self, src_item_lens, dst_item_lens, info) -> bool:
+        """SGLANG_X_DFLASH_RING_HEAD_SLICE=1 (default off): whether a
+        DFLASH draft-ring transfer to this decode peer can copy a head slice of each
+        ring row. Holds when the decode's attention TP is a multiple k of this
+        prefill's and every decode row is exactly 1/k of a prefill row (the draft's
+        KV heads split evenly, head-major rows: [kv heads][head dim])."""
+        import os
+
+        if os.getenv("SGLANG_X_DFLASH_RING_HEAD_SLICE", "0") != "1" or info is None:
+            return False
+        src_tp, dst_tp = int(self.attn_tp_size), int(info.dst_attn_tp_size)
+        if dst_tp <= src_tp or dst_tp % src_tp:
+            return False
+        k = dst_tp // src_tp
+        src = [int(x) for x in src_item_lens]
+        dst = [int(x) for x in dst_item_lens]
+        if not src or not dst or len(set(src)) != 1 or len(set(dst)) != 1:
+            return False
+        return src[0] == k * dst[0]
+
+    def _x_send_draft_ring_head_slice(
+        self,
+        req,
+        src_rows,
+        dst_rows,
+        src_ptrs,
+        src_item_lens,
+        dst_ptrs,
+        dst_item_lens,
+        src_layer_ids,
+        dst_layer_ids,
+        info,
+        executor,
+    ) -> int:
+        """Copy this decode rank's head slice of every paired draft-ring row.
+
+        A prefill rank with attention TP p holds the draft KV heads of k = d / p
+        decode ranks (decode TP d); decode rank t takes the (t mod k)-th 1/k of each
+        row of each entry (K and V are separate entries). Addresses:
+        src = ptr + row * src_len + (t mod k) * dst_len, dst = ptr + row * dst_len."""
+        src_len = int(src_item_lens[0])
+        dst_len = int(dst_item_lens[0])
+        k = src_len // dst_len
+        part = int(info.dst_tp_rank) % k
+        if src_layer_ids or dst_layer_ids:
+            pairs = build_transfer_entry_pairs(
+                src_layer_ids or [],
+                dst_layer_ids or [],
+                len(src_ptrs),
+                len(dst_ptrs),
+                allow_positional_fallback=self.pp_size == 1,
+            )
+        else:
+            if len(src_ptrs) != len(dst_ptrs):
+                raise RuntimeError(
+                    "SGLANG_X_DFLASH_RING_HEAD_SLICE: draft ring entry count differs "
+                    f"(prefill {len(src_ptrs)}, decode {len(dst_ptrs)}) and no layer ids "
+                    "to pair them"
+                )
+            pairs = [(i, i) for i in range(len(src_ptrs))]
+        s_rows = np.asarray(src_rows, dtype=np.uint64)
+        d_rows = np.asarray(dst_rows, dtype=np.uint64)
+        blocks = []
+        for i, j in pairs:
+            src_addrs = np.uint64(src_ptrs[i]) + s_rows * np.uint64(src_len) + np.uint64(part * dst_len)
+            dst_addrs = np.uint64(dst_ptrs[j]) + d_rows * np.uint64(dst_len)
+            blocks.extend(zip(src_addrs.tolist(), dst_addrs.tolist(), [dst_len] * len(src_rows)))
+        logger.warning_once(
+            "DFLASH draft ring head-slice transfer (SGLANG_X_DFLASH_RING_HEAD_SLICE): "
+            f"prefill attention TP {self.attn_tp_size} -> decode {info.dst_attn_tp_size}, "
+            f"row {src_len} B -> {dst_len} B, {len(pairs)} entries."
+        )
+        chunk = 8192
+        futures = [
+            executor.submit(
+                self._transfer_data, req.mooncake_session_id, blocks[s : s + chunk]
+            )
+            for s in range(0, len(blocks), chunk)
+        ]
+        return self._await_transfer_futures(futures)
+
+    def _x_send_draft_ring_to_paged(
+        self, req, payload, ring_infos, executor, info
+    ) -> int:
+        """Prefill DFLASH draft ring -> paged decode draft pool.
+
+        ``payload`` is [seq_len, ring rows of prompt positions
+        [seq_len - n, seq_len)]. Each row is copied to the decode's draft-pool
+        slot of the same position; the decode's draft pool shares the slot ids
+        of its target KV pages (req.dst_kv_indices, page ids relative to the
+        decode's own prefix). Positions before the window are never read by the
+        sliding-window draft and are left untouched.
+        """
+        ptrs, _lens, item_lens = ring_infos
+        n = len(ptrs)
+        page = int(self.kv_args.page_size)
+        dst_lens = list(info.dst_kv_item_lens[-n:]) if info.dst_kv_item_lens else []
+        if len(info.dst_kv_ptrs) <= n or (
+            dst_lens and dst_lens != [int(x) * page for x in item_lens]
+        ):
+            raise RuntimeError(
+                "SGLANG_X_DFLASH_PREFILL_RING_TO_PAGED: the decode server does not "
+                "advertise a paged DFLASH draft pool matching this prefill's draft "
+                f"(prefill row bytes {list(item_lens)}, page_size {page}, decode "
+                f"tail item_lens {dst_lens}, {len(info.dst_kv_ptrs)} KV entries). "
+                "Both servers need the same draft model and attention TP size."
+            )
+        dst_ptrs = list(info.dst_kv_ptrs[-n:])
+        payload = np.asarray(payload, dtype=np.int64)
+        seq_len, rows = int(payload[0]), payload[1:]
+        positions = np.arange(seq_len - len(rows), seq_len, dtype=np.int64)
+        prefix = int(req.decode_prefix_len or 0)
+        page_rel = positions // page - prefix // page
+        keep = (rows != 0) & (positions >= prefix) & (page_rel < len(req.dst_kv_indices))
+        if not keep.any():
+            return 0
+        rows, positions, page_rel = rows[keep], positions[keep], page_rel[keep]
+        dst_slots = (
+            np.asarray(req.dst_kv_indices, dtype=np.int64)[page_rel] * page
+            + positions % page
+        )
+        return self._send_kvcache_generic(
+            mooncake_session_id=req.mooncake_session_id,
+            src_data_ptrs=list(ptrs),
+            dst_data_ptrs=dst_ptrs,
+            item_lens=list(item_lens),
+            prefill_data_indices=rows.astype(np.int32),
+            dst_data_indices=dst_slots.astype(np.int32),
+            executor=executor,
+            state_type=StateType.DRAFT_RING,
+            force_flat=True,
+            src_layer_ids=[],
+            dst_layer_ids=[],
+            dst_item_lens=None,
+            bootstrap_room=req.room,
+        )
+
     def maybe_send_extra(
         self,
         req: TransferInfo,
@@ -2237,6 +2384,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
+        x_ring = getattr(self.kv_args, "x_draft_ring_to_paged", None)
+        if (
+            x_ring
+            and prefill_state_indices is not None
+            and len(prefill_state_indices) > len(state_types)
+        ):
+            x_payload = prefill_state_indices[len(state_types)]
+            prefill_state_indices = list(prefill_state_indices[: len(state_types)])
+            if x_payload is not None and target_rank_registration_info is not None:
+                rc = (
+                    self._x_send_draft_ring_to_paged(
+                        req, x_payload, x_ring, executor, target_rank_registration_info
+                    )
+                    or rc
+                )
         prefill_state_indices = align_window_tails(
             self.kv_args, prefill_state_indices, req.dst_state_indices
         )
@@ -2464,6 +2626,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         src_indices, dst_indices_local
                     )
                     if not src_indices:
+                        continue
+                    if has_heterogeneous_attn_tp and self._x_ring_head_slice_ok(
+                        src_item_lens, dst_item_lens, target_rank_registration_info
+                    ):
+                        rc = (
+                            self._x_send_draft_ring_head_slice(
+                                req,
+                                src_indices,
+                                dst_indices_local,
+                                src_data_ptrs,
+                                src_item_lens,
+                                dst_data_ptrs,
+                                dst_item_lens,
+                                src_state_layer_ids,
+                                dst_state_layer_ids,
+                                target_rank_registration_info,
+                                executor,
+                            )
+                            or rc
+                        )
                         continue
                 if slice_kv_heads:
                     rc = (

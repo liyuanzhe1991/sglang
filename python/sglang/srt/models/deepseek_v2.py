@@ -116,6 +116,7 @@ from sglang.srt.layers.moe import (
     get_moe_runner_backend,
     post_experts_all_reduce,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
+    sm120_fp4_mega,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -886,6 +887,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_mori()
                 or get_moe_a2a_backend().is_ascend_fuseep()
                 or get_moe_a2a_backend().is_flashinfer()
+                or get_moe_a2a_backend().is_flashinfer_rdma()
                 or get_moe_a2a_backend().is_megamoe()
                 or get_moe_a2a_backend().is_flashinfer_megamoe()
                 or get_moe_a2a_backend().is_deepep_v2()
@@ -936,6 +938,12 @@ class DeepseekV2MoE(nn.Module):
                 self.shared_experts._enable_nvfp4_gemm_swiglu_fusion = True
                 self.shared_experts.down_proj._accepts_prequantized_fp4 = True
             self._shared_expert_tp1 = _shared_expert_use_tp1
+            # SGLANG_SM120_MEGA_MOE_SHARED_FP4: the SM120 MegaMoE kernel runs this shared expert (NVFP4 copy)
+            from sglang.srt.layers.moe.mega_moe_sm120 import (
+                register_sm120_shared_expert,
+            )
+
+            register_sm120_shared_expert(self.experts, self.shared_experts)
             is_packed_weight = (
                 hasattr(self.shared_experts.gate_up_proj.quant_method, "quant_config")
                 and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name()
@@ -1010,6 +1018,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_mori()
             or get_moe_a2a_backend().is_ascend_fuseep()
             or get_moe_a2a_backend().is_flashinfer()
+            or get_moe_a2a_backend().is_flashinfer_rdma()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
         )
@@ -1589,12 +1598,34 @@ class DeepseekV2MoE(nn.Module):
         sbo_overlap_combine_flag = (
             sbo_enabled_flag and SboFlags.enable_combine_shared_two_stream_overlap()
         )
+        from sglang.srt.layers.moe.mega_moe_sm120 import (
+            run_sm120_mega_moe,
+            sm120_mega_moe_shared_in_kernel,
+            sm120_mega_moe_shared_overlap,
+            sm120_row_major_weights,
+            use_sm120_mega_moe,
+        )
+
+        # SGLANG_SM120_MEGA_MOE: dispatch, experts and combine of this round in one kernel, which holds every SM; the
+        # shared experts then run before it on this stream unless SGLANG_SM120_MEGA_MOE_SHARED_OVERLAP=1, or inside
+        # it (NVFP4 copy) with SGLANG_SM120_MEGA_MOE_SHARED_FP4=1
+        use_mega = not sbo_enabled_flag and use_sm120_mega_moe(
+            self.experts, hidden_states
+        )
+        shared_in_kernel = use_mega and sm120_mega_moe_shared_in_kernel(self.experts)
+        shared_on_alt = self.alt_stream is not None and not (
+            use_mega and (shared_in_kernel or not sm120_mega_moe_shared_overlap())
+        )
 
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-                if self.alt_stream is not None:
+            if (
+                not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and not shared_in_kernel
+            ):
+                if shared_on_alt:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
                         shared_output = self._forward_shared_experts(hidden_states)
@@ -1769,16 +1800,34 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
+        if use_mega:
+            final_hidden_states = run_sm120_mega_moe(
+                self.experts,
+                hidden_states,
+                topk_output,
+                # the routed scaling below multiplies the shared expert's output too: undo it
+                shared_weight=1.0
+                if self.routed_scaling_factor_fused_in_topk
+                else 1.0 / self.routed_scaling_factor,
+            )
+        elif sm120_fp4_mega.enabled():
+            # Merge: the other MegaMoE integration (SGLANG_SM120_FP4_MEGA_MOE); only reached
+            # when SGLANG_SM120_MEGA_MOE is off.
+            final_hidden_states = sm120_fp4_mega.run_routed_experts(
+                self.experts, hidden_states, topk_output
+            )
+        else:
+            with sm120_row_major_weights(self.experts):
+                final_hidden_states = self.experts(
+                    hidden_states=hidden_states,
+                    topk_output=topk_output,
+                )
 
         if (
             hidden_states.shape[0] > 0
             and not sbo_enabled_flag
             and self.num_fused_shared_experts == 0
-            and self.alt_stream is not None
+            and shared_on_alt
             and not is_in_breakable_cuda_graph()
         ):
             torch.cuda.current_stream().wait_event(shared_event)

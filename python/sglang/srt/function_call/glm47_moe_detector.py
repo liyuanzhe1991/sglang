@@ -579,6 +579,24 @@ class Glm47MoeDetector(BaseFormatDetector):
             self._end_scan_pos = max(args_start, len(text) - len(self.eot_token) + 1)
         return func_name, text[args_start : end.start()].strip(), end.group(), end.end()
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Stream ended (SGLANG_X_TOOLCALL_FLUSH_PARTIAL=1): release text held back for a tool call whose
+        name was never sent (a partial `<tool_call>` marker, or a call cut off before its name was
+        complete) as normal text, and drop that call's placeholder entry."""
+        import os
+
+        if os.environ.get("SGLANG_X_TOOLCALL_FLUSH_PARTIAL", "0") != "1":
+            return StreamingParseResult()
+        if self.current_tool_name_sent or not self._buffer.strip():
+            return StreamingParseResult()
+        text = self._buffer
+        self._buffer = ""
+        i = self.current_tool_id
+        if 0 <= i < len(self.prev_tool_call_arr) and not self.prev_tool_call_arr[i].get("name"):
+            del self.prev_tool_call_arr[i:]
+            del self.streamed_args_for_tool[i:]
+        return StreamingParseResult(normal_text=text)
+
     def _send_tool_name_if_needed(
         self, func_name: str, has_arg_key: bool, is_tool_end: str
     ) -> Optional[ToolCallItem]:

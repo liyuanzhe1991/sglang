@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import regex as re
@@ -20,6 +20,7 @@ from sglang.srt.layers.moe import (
     MoeRunnerConfig,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    sm120_fp4_mega,
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
@@ -69,10 +70,16 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_platform,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import get_device_capability, is_cuda
+from sglang.srt.utils.device import get_device_capability, is_cuda, is_sm120
 from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
@@ -114,6 +121,11 @@ except ImportError:
     shuffle_matrix_sf_a = None
 
 # Initialize logger for the module
+# flashX (default off, NOT bit-identical, and not run-to-run deterministic: the kernel sums
+# expert outputs with atomic adds): routed experts of every engine, TP-sliced too, through
+# FlashInfer's CuTe-DSL SM12x W4A4 MoE kernel instead of the CUTLASS grouped GEMMs.
+_X_MOE_W4A4_DECODE = __import__("os").environ.get("SGLANG_X_MOE_W4A4_DECODE", "0") == "1"
+
 logger = logging.getLogger(__name__)
 
 
@@ -296,6 +308,8 @@ ACTIVATION_SCHEMES = ["static"]
 
 
 def _use_nvfp4_dispatch() -> bool:
+    if get_moe_a2a_backend().is_flashinfer_rdma():
+        return True
     if not get_moe_a2a_backend().is_flashinfer():
         return MOE_NVFP4_DISPATCH
     return get_flashinfer_a2a_dispatch_type() == FlashinferA2ADispatchType.NVFP4
@@ -2775,6 +2789,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             self._build_mega_moe_weights(layer)
             return
 
+        if sm120_fp4_mega.enabled():
+            sm120_fp4_mega.build_layer_weights(
+                layer, up_first=self.load_up_proj_weight_first
+            )
+            return
+
         # GEMM1 scale processing is deferred until the input scale is known;
         # see _compute_gemm1_alphas, which splits w13's gate/up weight scales.
         moe_runner_backend = getattr(
@@ -2956,6 +2976,26 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 int(layer.num_local_experts),
                 layer.w13_weight.device,
             )
+            if self._use_sm120_w4a4_prefill_moe:
+                from sglang.kernels.ops.gemm.sm120_nvfp4_w4a4_moe import (
+                    w4a4_swiglu_limit,
+                )
+
+                # CUTLASS folds the activation scale into its GEMM alphas; the
+                # SM12x kernel takes the per-expert weight scales alone.
+                copy_or_rebind_param(
+                    layer,
+                    "sm120_w4a4_w13_scale",
+                    (layer.g1_alphas * layer.w13_input_scale_quant).to(torch.float32),
+                )
+                copy_or_rebind_param(
+                    layer,
+                    "sm120_w4a4_w2_scale",
+                    (layer.g2_alphas * layer.w2_input_scale_quant).to(torch.float32),
+                )
+                layer._sm120_w4a4_swiglu_limit = w4a4_swiglu_limit(
+                    layer._cutlass_swiglu_params
+                )
 
         # TODO: for flashinfer always do MOE_NVFP4_DISPATCH
         use_dispatch_fp4 = (
@@ -3095,6 +3135,33 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 w2_blockscale_swizzled,
             )
 
+            if (
+                self.enable_flashinfer_cutlass_moe
+                and not self._use_sm120_w4a4_prefill_moe
+            ):
+                # SGLANG_SM120_MEGA_MOE=1: decode rounds on the SM120 MegaMoE kernel; the weights move to its
+                # layout in place (FlashInfer calls get them rebuilt per layer)
+                from sglang.srt.layers.moe.mega_moe_sm120 import (
+                    maybe_prepare_sm120_mega_moe,
+                )
+
+                maybe_prepare_sm120_mega_moe(layer)
+
+            if self._use_sm120_w4a4_prefill_moe:
+                from sglang.kernels.ops.gemm.sm120_nvfp4_w4a4_moe import (
+                    warm_up_w4a4_moe,
+                )
+
+                warm_up_w4a4_moe(
+                    layer.w13_weight,
+                    layer.w13_blockscale_swizzled,
+                    layer.w2_weight,
+                    layer.w2_blockscale_swizzled,
+                    self._sm120_w4a4_params(layer),
+                    layer.moe_runner_config.top_k,
+                    max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens,
+                )
+
             if self._is_cutedsl_v2_standard:
                 # CuteDSL v2 only: convert blockscales to MMA layout for
                 # CuteDslMoEWrapper.  The v1 (deepep) path uses the
@@ -3141,14 +3208,70 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 if layer._cutedsl_wrapper is not None:
                     refresh_cutedsl_standard_scales_for_weight_update(layer)
 
+    # Decided once: it fixes the row order of w13 at load, and CUTLASS cannot
+    # read [Gate, Up] rows afterwards.
+    @cached_property
+    def _use_sm120_w4a4_prefill_moe(self) -> bool:
+        """PD prefill routed experts through FlashInfer's SM12x W4A4 kernel."""
+        if not (envs.SGLANG_MOE_PREFILL_FLASHINFER_SM120_W4A4.get() or _X_MOE_W4A4_DECODE):
+            return False
+        config = self.moe_runner_config
+        supported = (
+            self.enable_flashinfer_cutlass_moe
+            and config.is_gated
+            and config.activation == "silu"
+            and config.moe_ep_size == 1
+            # SGLANG_X_MOE_W4A4_DECODE=1 (flashX): also TP-sliced experts and non-prefill engines.
+            and (config.moe_tp_size == 1 or _X_MOE_W4A4_DECODE)
+            and not config.num_fused_shared_experts
+            and get_moe_a2a_backend().is_none()
+            and (get_disagg().disaggregation_mode == "prefill" or _X_MOE_W4A4_DECODE)
+            and not self.quant_config.use_per_token_activation
+            # The kernel sums the expert outputs with atomic adds and has only
+            # the default NVFP4 activation quantizer.
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not envs.FLASHINFER_NVFP4_4OVER6.get()
+            and is_sm120()
+        )
+        if not supported:
+            logger.warning_once(
+                "SGLANG_MOE_PREFILL_FLASHINFER_SM120_W4A4 is ignored: it needs a "
+                "PD prefill engine on SM120 with local gated NVFP4 experts."
+            )
+        return supported
+
+    @staticmethod
+    def _sm120_w4a4_params(layer: torch.nn.Module) -> tuple:
+        """(w13_gs, a13_gs, w2_gs, a2_gs, swiglu_limit) of the SM12x kernel."""
+        return (
+            layer.sm120_w4a4_w13_scale,
+            layer.w13_input_scale_quant.reshape(1),
+            layer.sm120_w4a4_w2_scale,
+            layer.w2_input_scale_quant.reshape(1),
+            layer._sm120_w4a4_swiglu_limit,
+        )
+
     @property
     def load_up_proj_weight_first(self) -> bool:
         # Only weights and block scales follow the kernel's physical row order;
-        # per-tensor global scales always remain [Gate, Up]. MegaMoE and
-        # CuteDSL v1 (deepep) consume canonical [Gate, Up] weights as well.
+        # per-tensor global scales always remain [Gate, Up]. MegaMoE, CuteDSL v1
+        # (deepep) and the SM12x W4A4 kernel consume canonical [Gate, Up] weights
+        # as well.
+        from sglang.kernels.ops.gemm import x_sm12x_w4a4_moe
+
+        if (
+            x_sm12x_w4a4_moe.enabled()
+            and self.moe_runner_config.is_gated
+            and self.enable_flashinfer_cutlass_moe
+        ):
+            # FlashInfer's SM12x W4A4 kernel reads w13 with the gate rows first.
+            return False
         return self.moe_runner_config.is_gated and (
             self.use_flashinfer_trtllm_weight_layout
-            or self.enable_flashinfer_cutlass_moe
+            or (
+                self.enable_flashinfer_cutlass_moe
+                and not self._use_sm120_w4a4_prefill_moe
+            )
             or self._is_cutedsl_v2_standard
         )
 
@@ -3405,6 +3528,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 swiglu_beta=swiglu_beta,
                 swiglu_limit=swiglu_limit,
                 apply_routed_scaling_factor=False,
+                sm120_w4a4_params=(
+                    self._sm120_w4a4_params(layer)
+                    if self._use_sm120_w4a4_prefill_moe
+                    else None
+                ),
             )
             return self.runner.run(dispatch_output, quant_info)
 

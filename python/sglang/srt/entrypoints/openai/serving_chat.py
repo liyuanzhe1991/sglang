@@ -3901,6 +3901,14 @@ class OpenAIServingChat(OpenAIServingBase):
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
 
+        # A call whose name was never sent has nothing to complete (SGLANG_X_TOOLCALL_FLUSH_PARTIAL=1).
+        import os as _os
+
+        if _os.environ.get("SGLANG_X_TOOLCALL_FLUSH_PARTIAL", "0") == "1" and not (
+            detector.prev_tool_call_arr[tool_index].get("name")
+        ):
+            return None
+
         # Get expected vs actual arguments
         expected_args = detector.prev_tool_call_arr[tool_index].get("arguments", {})
         if isinstance(expected_args, str):

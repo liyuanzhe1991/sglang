@@ -1897,7 +1897,15 @@ def setup_state_kv_args(
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
         )
-    if draft_kv_ring is not None:
+    from sglang.srt.speculative.dflash_draft_ring import prefill_ring_to_paged_enabled
+
+    if draft_kv_ring is not None and prefill_ring_to_paged_enabled():
+        # Prefill ring -> paged decode draft pool: the decode registers no ring
+        # state, so the ring stays out of the state wire. Its buffers are
+        # registered for RDMA and its window rows are written straight into the
+        # decode's draft pages by the Mooncake sender.
+        kv_args.x_draft_ring_to_paged = draft_kv_ring.ring_buf_infos()
+    elif draft_kv_ring is not None:
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )

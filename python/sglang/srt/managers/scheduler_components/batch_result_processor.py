@@ -86,6 +86,8 @@ if TYPE_CHECKING:
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
 logger = logging.getLogger(__name__)
+_X_SPEC_ACCEPT_HIST = int(__import__("os").environ.get("SGLANG_X_SPEC_ACCEPT_HIST", "0") or 0)
+_X_SPEC_ACCEPT_STATE = {"all": {}, "after_full": {}, "after_one": {}, "prev": {}, "n": 0, "block": 0}
 
 
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
@@ -942,6 +944,24 @@ class SchedulerBatchResultProcessor:
 
         next_token_ids = result.next_token_ids.tolist()
         accept_lens = result.accept_lens.tolist()
+        if _X_SPEC_ACCEPT_HIST:
+            # SGLANG_X_SPEC_ACCEPT_HIST=<n>: diagnostic. Count, per rank, how many tokens each request committed in a step
+            # (1 = every draft rejected ... block = all accepted), split by what the same slot committed in the previous
+            # step ("after a full block" / "after a first-position reject" / other), and log the totals every n steps.
+            st = _X_SPEC_ACCEPT_STATE  # one scheduler process per rank, so module state is per rank
+            st["block"] = max(st["block"], max(accept_lens, default=0))
+            prev = st["prev"]; cur = {}
+            for req, length in zip(batch.reqs, accept_lens):
+                st["all"][length] = st["all"].get(length, 0) + 1
+                was = prev.get(req.rid)
+                if was is not None:
+                    key = "after_full" if was >= st["block"] else ("after_one" if was == 1 else None)
+                    if key: st[key][length] = st[key].get(length, 0) + 1
+                cur[req.rid] = length
+            st["prev"] = cur; st["n"] += 1
+            if st["n"] % _X_SPEC_ACCEPT_HIST == 0:
+                logger.info("Spec accept hist steps=%d all=%s after_full=%s after_one=%s", st["n"], dict(sorted(st["all"].items())),
+                            dict(sorted(st["after_full"].items())), dict(sorted(st["after_one"].items())))
         stride = _get_speculative_output_stride(result)
         num_non_draft = result.num_non_draft_tokens_per_req
         result.num_correct_drafts_per_req_cpu = [

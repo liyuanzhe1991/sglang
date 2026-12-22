@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
     LoadSnapshot,
@@ -143,6 +144,12 @@ class SchedulerLoadInquirer:
         num_total_tokens = num_used_tokens + sum(
             req.seqlen for queue in pending_token_queues for req in queue
         )
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and envs.SGLANG_PREFILL_LOAD_USED_TOKENS_ONLY.get()
+        ):
+            # Queued prefill requests hold no KV; see environ.py.
+            num_total_tokens = num_used_tokens
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
         memory = None

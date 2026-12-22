@@ -39,6 +39,9 @@ class MHCState:
     hc_ffn_pre: Callable
     hc_post: Callable
     hc_ffn_post_pre: Optional[Callable] = None
+    # SGLANG_X_MHC_FUSE: the FFN output's write-back at layer exit (default: hc_post). The layer may also precompute the
+    # next layer's hc_pre GEMM there (see glm5_next.hc_exit_post); the result is identical to hc_post's.
+    hc_exit_post: Optional[Callable] = None
     # The last layer's write-back also contracts the streams into the hidden
     # states the layer stack hands on.
     is_last_layer: bool = False
@@ -95,6 +98,10 @@ class MHCState:
 
     def apply_post(self, hidden_states, residual):
         return self.hc_post(hidden_states, residual, self.h_res, self.h_post)
+
+    def apply_exit_post(self, hidden_states, residual):
+        post = self.hc_exit_post if self.hc_exit_post is not None else self.hc_post
+        return post(hidden_states, residual, self.h_res, self.h_post)
 
     def clear_coefficients(self):
         self.h_res = None
@@ -235,7 +242,7 @@ class _FfnUpdate:
         self.state = state
 
     def update(self, hidden_states, residual):
-        hidden_states = self.state.apply_post(hidden_states, residual)
+        hidden_states = self.state.apply_exit_post(hidden_states, residual)
         self.state.clear_coefficients()
         if self.state.is_last_layer:
             hidden_states = hc_contract(hidden_states, self.state.hc_mult)

@@ -101,6 +101,143 @@ if _is_gfx95:
         quantize_weight as quantize_fp8w_weight,
     )
 
+# Unquantized weight shapes that get a block-FP8 copy (SGLANG_PREFILL_FP8_PROJ_SHAPES);
+# batches below SGLANG_PREFILL_FP8_PROJ_MIN_ROWS rows keep the BF16 weight. With a
+# floor of 1 no batch is below it, so the BF16 weight is released once the copy exists.
+_prefill_fp8_weight_shapes = frozenset(
+    tuple(int(dim) for dim in shape.split("x"))
+    for shape in envs.SGLANG_PREFILL_FP8_PROJ_SHAPES.get().split(",")
+    if shape.strip()
+)
+# Decode experiment: SGLANG_X_FP8_PROJ_MIN_ROWS lowers the row threshold so that small decode batches also use the FP8 copy.
+# Merge: SGLANG_PREFILL_FP8_PROJ_MIN_ROWS is the other name of the same floor; the lower of the two applies.
+# SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1 also releases the BF16 weight of every FP8-copy shape (_PREFILL_FP8_ONLY).
+_PREFILL_FP8_ONLY = envs.SGLANG_PREFILL_FP8_PROJ_MIN_ROWS.get() <= 1
+_PREFILL_FP8_MIN_ROWS = min(
+    int(__import__("os").getenv("SGLANG_X_FP8_PROJ_MIN_ROWS", "1024")),
+    envs.SGLANG_PREFILL_FP8_PROJ_MIN_ROWS.get(),
+)
+# SGLANG_X_FP8_PROJ_RELEASE_SHAPES="OUTxIN,..." (default empty): for these FP8-copy shapes the BF16 weight is released once the
+# copy exists, which gives its memory to the KV pool. Only valid with SGLANG_X_FP8_PROJ_MIN_ROWS <= 1 (every batch takes the copy).
+# Same behaviour as the colleague's dense_fp8_proj_decode_v2 patch, but per shape, so a shape whose BF16 weight is still read
+# elsewhere can keep it.
+_X_FP8_RELEASE_SHAPES = frozenset(
+    tuple(int(dim) for dim in shape.split("x"))
+    for shape in __import__("os").getenv("SGLANG_X_FP8_PROJ_RELEASE_SHAPES", "").split(",")
+    if shape.strip()
+) if _PREFILL_FP8_MIN_ROWS <= 1 else frozenset()
+# Decode experiment (SM120): SGLANG_X_SKINNY_FP8=1 runs the FP8 copy's GEMM with the skinny-M kernel
+# (kernels/ops/gemm/sm120_skinny_fp8) instead of DeepGEMM, same operands and activation quant. Shapes in
+# SGLANG_X_SKINNY_FP8_DG_SMALL keep DeepGEMM up to 128 rows (faster there) and keep both copies; shapes in
+# SGLANG_X_SKINNY_FP8_OFF are not touched; every other FP8-copy shape keeps only the skinny copy (no extra memory),
+# and more than 192 rows run in 192-row chunks.
+_SKINNY_FP8 = __import__("os").getenv("SGLANG_X_SKINNY_FP8", "0") == "1"
+
+
+def _shape_set(name: str, default: str) -> frozenset:
+    return frozenset(
+        tuple(int(d) for d in v.split("x"))
+        for v in __import__("os").getenv(name, default).split(",")
+        if v.strip()
+    )
+
+
+_SKINNY_FP8_DG_SMALL = _shape_set("SGLANG_X_SKINNY_FP8_DG_SMALL", "4096x4096,16384x1536")
+_SKINNY_FP8_OFF = _shape_set("SGLANG_X_SKINNY_FP8_OFF", "1024x4096")
+
+
+# Decode experiment (SM120): SGLANG_X_SKINNY_W8=1 gives every BF16 linear with K % 128 == 0,
+# N % 4 == 0 and N*K >= SGLANG_X_SKINNY_W8_MIN_ELEMS (default 1M) an FP8 (e4m3, fp32 scale per 128 x 128 block) copy, and
+# runs batches of <= 64 rows on it with the W8A16 skinny kernel (kernels/ops/gemm/sm120_skinny_w8): BF16 activations, no
+# activation quant, one launch. Larger batches keep the BF16 weight. Shapes "NxK" in SGLANG_X_SKINNY_W8_OFF are skipped.
+_SKINNY_W8 = __import__("os").getenv("SGLANG_X_SKINNY_W8", "0") == "1"
+_SKINNY_W8_MIN_ELEMS = int(__import__("os").getenv("SGLANG_X_SKINNY_W8_MIN_ELEMS", str(1 << 20)))
+_SKINNY_W8_OFF = frozenset(
+    tuple(int(d) for d in v.split("x"))
+    for v in __import__("os").getenv("SGLANG_X_SKINNY_W8_OFF", "").split(",")
+    if v.strip()
+)
+
+
+def _skinny_w8_for(layer, x):
+    w8 = getattr(layer, "skinny_w8_weight", None)
+    if w8 is None:
+        return None
+    from sglang.kernels.ops.gemm import sm120_skinny_w8 as _w8
+
+    return w8 if _w8.applies(x, w8) else None
+
+
+# Diagnostic (default off): SGLANG_X_LINEAR_LOG=1 logs every distinct (weight shape, rows, input state, available copies)
+# seen by UnquantizedLinearMethod.apply with at most 256 rows, once, at the Python call (graph capture for captured paths).
+_X_LINEAR_LOG = __import__("os").getenv("SGLANG_X_LINEAR_LOG", "0") == "1"
+_x_linear_seen = set()
+
+
+def _x_log_linear(layer, x, bias):
+    # No dependence on the capture state here: some callers are torch.compile'd, and a value that differs between the
+    # warm-up pass and the capture pass forces a recompile during graph capture (engine start fails).
+    try:
+        if torch.compiler.is_compiling():
+            return
+        rows = x.numel() // x.shape[-1]
+        if rows > 256 or len(_x_linear_seen) > 3000:
+            return
+        skinny = getattr(layer, "skinny_fp8_weight", None)
+        dg_small = getattr(layer, "skinny_fp8_dg_small", False)
+        fp8copy = getattr(layer, "prefill_fp8_weight", None)
+        tiled = getattr(layer, "small_m_tiled_weight", None)
+        ok = bias is None and x.dtype == torch.bfloat16 and x.is_contiguous() and rows >= _PREFILL_FP8_MIN_ROWS
+        if skinny is not None and ok and not (dg_small and rows <= 128):
+            route = "skinny"
+        elif fp8copy is not None and ok:
+            route = "deepgemm-fp8"
+        elif getattr(layer, "small_m_rowmajor", False) and bias is None and rowmajor_gemm_applies(x, layer.weight):
+            route = "rowmajor"
+        elif tiled is not None and bias is None and tiled_gemm_applies(x, tiled):
+            route = "tiled"
+        else:
+            route = "bf16-or-other"
+        try:
+            import deep_gemm
+
+            sms = deep_gemm.get_num_sms()
+        except Exception:
+            sms = None
+        key = (
+            tuple(layer.weight.shape),
+            rows,
+            route,
+            tuple(x.shape),
+            tuple(x.stride()),
+            str(x.dtype).replace("torch.", ""),
+            "nobias" if bias is None else "BIAS",
+            "skinny" if skinny is not None else "-",
+            "dg_small" if dg_small else "-",
+            "fp8copy" if fp8copy is not None else "-",
+            "sms=%s" % sms,
+        )
+        if key not in _x_linear_seen:
+            _x_linear_seen.add(key)
+            __import__("logging").getLogger(__name__).info("X LINEAR %s", key)
+    except Exception as e:  # diagnostic only
+        if len(_x_linear_seen) < 3:
+            _x_linear_seen.add(("error", repr(e)[:200]))
+            __import__("logging").getLogger(__name__).info("X LINEAR error %r", e)
+
+
+def _quantize_prefill_fp8_weight(weight: torch.Tensor):
+    """Block-FP8 copy (128x128 blocks) of a BF16 weight with the packed UE8M0
+    scales DeepGEMM takes."""
+    from sglang.srt.layers.quantization.fp8_utils import (
+        quant_weight_ue8m0,
+        transform_scale_ue8m0,
+    )
+
+    qweight, scale = quant_weight_ue8m0(weight, [128, 128])
+    return qweight.contiguous(), transform_scale_ue8m0(scale, mn=qweight.shape[-2])
+
+
 # Route supported decode shapes that are absent from the tuned table.
 _A16W16_TRITON_MAX_K = 2048
 _A16W16_TRITON_MAX_M = 64
@@ -875,6 +1012,151 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
+
+# --- Prefill-width block-FP8 copies of BF16 dense weights -------------------------------------
+# SGLANG_X_PREFILL_FP8_LINEAR_MIN_ROWS=N (0 = off): every BF16 2D weight whose shape DeepGEMM's
+# block-FP8 GEMM accepts (out % 64 == 0, in % 128 == 0) gets a block-FP8 (128x128, UE8M0 scales)
+# copy at load; GEMMs with at least N rows use the copy, smaller batches keep the BF16 weight.
+# SGLANG_X_PREFILL_FP8_LINEAR_SHAPES="OUTxIN,OUTxIN" restricts the copies to those weight shapes.
+import os as _os
+
+_X_PF_FP8_MIN_ROWS = int(_os.getenv("SGLANG_X_PREFILL_FP8_LINEAR_MIN_ROWS", "0") or 0)
+_X_PF_FP8_SHAPES = frozenset(
+    tuple(int(v) for v in item.lower().split("x"))
+    for item in _os.getenv("SGLANG_X_PREFILL_FP8_LINEAR_SHAPES", "").split(",")
+    if item.strip()
+)
+_x_pf_fp8_stats = collections.Counter()
+# SGLANG_X_PREFILL_FP4_LINEAR_SHAPES="OUTxIN,...": those BF16 weights get an NVFP4 copy instead
+# (weights and activations both 4-bit, FlashInfer mm_fp4); about twice as fast as block-FP8 and
+# several times its quantization error, so it is a separate, explicit list.
+_X_PF_FP4_SHAPES = frozenset(
+    tuple(int(v) for v in item.lower().split("x"))
+    for item in _os.getenv("SGLANG_X_PREFILL_FP4_LINEAR_SHAPES", "").split(",")
+    if item.strip()
+)
+_X_PF_FP4_BACKEND = _os.getenv("SGLANG_X_PREFILL_FP4_LINEAR_BACKEND", "cutlass")
+
+
+def _x_pf_fp4_make_copy(layer: torch.nn.Module) -> bool:
+    layer._x_pf_fp4 = None
+    weight = layer.weight.data
+    if (
+        _X_PF_FP8_MIN_ROWS <= 0
+        or type(weight) is not torch.Tensor
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or tuple(weight.shape) not in _X_PF_FP4_SHAPES
+    ):
+        return False
+    import flashinfer
+
+    gs_w = (448.0 * 6.0) / weight.abs().max().float().clamp_min(1e-6)
+    wq, wsf = flashinfer.nvfp4_quantize(weight.contiguous(), gs_w, do_shuffle=False)
+    layer._x_pf_fp4 = (wq.t(), wsf.t() if wsf.ndim == 2 else wsf, gs_w)
+    _x_pf_fp8_stats[("fp4",) + tuple(weight.shape)] += 1
+    return True
+
+
+def _x_pf_fp4_linear(layer, x, bias=None, output=None):
+    triple = getattr(layer, "_x_pf_fp4", None)
+    if (
+        triple is None
+        or x.dtype != torch.bfloat16
+        or not x.is_cuda
+        or x.numel() // x.shape[-1] < _X_PF_FP8_MIN_ROWS
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    import flashinfer
+
+    wq_t, wsf, gs_w = triple
+    x2 = x.reshape(-1, x.shape[-1])
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    gs_x = (448.0 * 6.0) / x2.abs().max().float().clamp_min(1e-6)
+    xq, xsf = flashinfer.nvfp4_quantize(x2, gs_x, do_shuffle=False)
+    out = flashinfer.mm_fp4(
+        xq,
+        wq_t,
+        xsf,
+        wsf,
+        alpha=1.0 / (gs_x * gs_w),
+        out_dtype=torch.bfloat16,
+        backend=_X_PF_FP4_BACKEND,
+    )
+    if bias is not None:
+        out += bias
+    out = out.view(*x.shape[:-1], out.shape[-1])
+    if output is not None:
+        output.copy_(out)
+        return output
+    return out
+
+
+def _x_pf_fp8_make_copy(layer: torch.nn.Module) -> None:
+    layer._x_pf_fp8 = None
+    if _x_pf_fp4_make_copy(layer):
+        return
+    if _X_PF_FP8_MIN_ROWS <= 0:
+        return
+    weight = layer.weight.data
+    if (
+        type(weight) is not torch.Tensor
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or weight.shape[0] % 64 != 0
+        or weight.shape[1] % 128 != 0
+        or (_X_PF_FP8_SHAPES and tuple(weight.shape) not in _X_PF_FP8_SHAPES)
+    ):
+        return
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8_utils import (
+        quant_weight_ue8m0,
+        transform_scale_ue8m0,
+    )
+
+    if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0):
+        return
+    w8, s8 = quant_weight_ue8m0(weight.contiguous(), [128, 128])
+    s8 = transform_scale_ue8m0(s8, mn=w8.shape[-2], block_mn=128)
+    # The packed UE8M0 scales come back column-major (stride(-2) == 1), as DeepGEMM requires.
+    layer._x_pf_fp8 = (w8.contiguous(), s8)
+    _x_pf_fp8_stats[tuple(weight.shape)] += 1
+    if sum(_x_pf_fp8_stats.values()) in (1, 8, 64, 256):
+        logger.info("prefill block-FP8 linear copies so far: %s", dict(_x_pf_fp8_stats))
+
+
+def _x_pf_fp8_linear(layer, x, bias=None, output=None):
+    """The block-FP8 result for a prefill-width GEMM, or None when the copy does not apply."""
+    fp4_out = _x_pf_fp4_linear(layer, x, bias, output)
+    if fp4_out is not None:
+        return fp4_out
+    pair = getattr(layer, "_x_pf_fp8", None)
+    if (
+        pair is None
+        or x.dtype != torch.bfloat16
+        or not x.is_cuda
+        or x.numel() // x.shape[-1] < _X_PF_FP8_MIN_ROWS
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    return deepgemm_w8a8_block_fp8_linear_with_fallback(
+        x if x.is_contiguous() else x.contiguous(),
+        pair[0],
+        [128, 128],
+        pair[1],
+        bias=bias,
+        output=output,
+    )
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
@@ -901,6 +1183,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "prefill_fp8_only", False):
+            # The BF16 weight was released on the first load; the copy stays.
+            return
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         else:
@@ -929,6 +1214,61 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        _x_pf_fp8_make_copy(layer)
+        # Block-FP8 copy beside the BF16 weight; remade on every weight load.
+        layer.prefill_fp8_weight = (
+            _quantize_prefill_fp8_weight(layer.weight.data)
+            if _prefill_fp8_weight_shapes
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.dtype == torch.bfloat16
+            and tuple(layer.weight.shape) in _prefill_fp8_weight_shapes
+            else None
+        )
+        layer.skinny_fp8_weight = None
+        layer.skinny_fp8_dg_small = False
+        shape = tuple(layer.weight.shape)
+        if _SKINNY_FP8 and layer.prefill_fp8_weight is not None and shape not in _SKINNY_FP8_OFF:
+            from sglang.kernels.ops.gemm import sm120_skinny_fp8 as _skinny
+            from sglang.srt.layers.quantization.fp8_utils import quant_weight_ue8m0
+
+            if _skinny.supported(*shape):
+                q, s = quant_weight_ue8m0(layer.weight.data, [128, 128])
+                layer.skinny_fp8_weight = _skinny.prepare_weight(q.contiguous(), s)
+                del q, s
+                layer.skinny_fp8_dg_small = shape in _SKINNY_FP8_DG_SMALL
+                if not layer.skinny_fp8_dg_small:
+                    layer.prefill_fp8_weight = None  # the skinny copy serves every row count
+        layer.skinny_w8_weight = None
+        if (
+            _SKINNY_W8
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.dim() == 2
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.is_cuda
+            and shape[0] * shape[1] >= _SKINNY_W8_MIN_ELEMS
+            and shape not in _SKINNY_W8_OFF
+        ):
+            from sglang.kernels.ops.gemm import sm120_skinny_w8 as _w8
+
+            if _w8.supported(*shape):
+                layer.skinny_w8_weight = _w8.prepare_weight(layer.weight.data)
+                logger.info_once("SGLANG_X_SKINNY_W8: FP8 copies for <= 64-row batches of BF16 linears")
+        layer.prefill_fp8_only = (
+            layer.prefill_fp8_weight is not None
+            and layer.skinny_fp8_weight is None
+            and (shape in _X_FP8_RELEASE_SHAPES or _PREFILL_FP8_ONLY)
+        )
+        if layer.prefill_fp8_only:
+            logger.info_once(
+                f"Releasing the BF16 weights of shape {shape}: their block-FP8 copies serve every batch "
+                "(SGLANG_X_FP8_PROJ_RELEASE_SHAPES or SGLANG_PREFILL_FP8_PROJ_MIN_ROWS <= 1)."
+            )
+            layer._derived_weight_cache_error = layer._weight_export_error = (
+                "Online weight updates and weight export are not supported while the BF16 "
+                "weights that have a block-FP8 copy are released."
+            )
+            layer.prefill_fp8_out_features = shape[0]
+            layer.weight.data = layer.weight.data.new_empty(0)
 
     def apply(
         self,
@@ -936,6 +1276,59 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _X_LINEAR_LOG:
+            _x_log_linear(layer, x, bias)
+        w8 = _skinny_w8_for(layer, x)
+        if w8 is not None:
+            from sglang.kernels.ops.gemm import sm120_skinny_w8 as _w8
+
+            return _w8.linear(x, w8, bias)
+        skinny = getattr(layer, "skinny_fp8_weight", None)
+        if (
+            skinny is not None
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.numel() // x.shape[-1] >= _PREFILL_FP8_MIN_ROWS
+            and not (layer.skinny_fp8_dg_small and x.numel() // x.shape[-1] <= 128)
+        ):
+            from sglang.kernels.ops.gemm import sm120_skinny_fp8 as _skinny
+
+            return _skinny.linear(x, skinny)
+        prefill_fp8 = getattr(layer, "prefill_fp8_weight", None)
+        if getattr(layer, "prefill_fp8_only", False):
+            # No BF16 weight is left to fall back on.
+            if bias is not None or x.dtype != torch.bfloat16:
+                raise ValueError(
+                    "a linear served only by its block-FP8 copy takes bias-free bfloat16 input, "
+                    f"got dtype {x.dtype}{'' if bias is None else ' and a bias'}"
+                )
+            if x.numel() == 0:
+                return x.new_empty((*x.shape[:-1], prefill_fp8[0].shape[0]))
+            x = x.contiguous()
+        if (
+            prefill_fp8 is not None
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.numel() // x.shape[-1] >= _PREFILL_FP8_MIN_ROWS
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import (
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+
+            return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                x,
+                prefill_fp8[0],
+                [128, 128],
+                prefill_fp8[1],
+                input_scale=None,
+                act_scale_ue8m0=True,
+            )
+        if _X_PF_FP8_MIN_ROWS > 0:
+            fp8_out = _x_pf_fp8_linear(layer, x, bias)
+            if fp8_out is not None:
+                return fp8_out
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
@@ -1004,6 +1397,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         returning ``addend`` itself; the other routes add separately,
         leaving it untouched. Callers must treat it as consumed either way.
         """
+        if getattr(layer, "prefill_fp8_only", False) or _skinny_w8_for(layer, x) is not None:
+            return self.apply(layer, x, bias).add_(addend)
+        if _X_PF_FP8_MIN_ROWS > 0:
+            fp8_out = _x_pf_fp8_linear(layer, x, bias)
+            if fp8_out is not None:
+                return fp8_out.add_(addend)
         if _can_accumulate_into_addend(
             weight=layer.weight, x=x, addend=addend, bias=bias
         ):
@@ -1018,6 +1417,28 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        w8 = _skinny_w8_for(layer, x)
+        if (
+            w8 is not None
+            and x.ndim == 2
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and output.shape == (x.shape[0], w8.N)
+        ):
+            from sglang.kernels.ops.gemm import sm120_skinny_w8 as _w8
+
+            _w8.linear(x, w8, bias, out=output)
+            return output
+        if getattr(layer, "prefill_fp8_only", False):
+            output.copy_(self.apply(layer, x, bias))
+            return output
+        if (
+            _X_PF_FP8_MIN_ROWS > 0
+            and x.ndim == 2
+            and output.shape == (x.shape[0], layer.weight.shape[0])
+            and _x_pf_fp8_linear(layer, x, bias, output=output) is not None
+        ):
+            return output
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16

@@ -70,6 +70,56 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
+# SGLANG_X_DSA_TOPK_SORT=1 (default off): put each row of the indexer's selected key indices into canonical
+# order (ascending, -1 padding last). The pooled top-k kernels write the selected set in atomicAdd order, which
+# varies run to run; the sparse attention then sums the same keys in a different order, and the rounding
+# difference flips near-tie pool selections in later DSA layers. Rows with <= index_topk keys are already in
+# this order (select-all path), so outputs there are bit-identical with and without the switch.
+_X_DSA_TOPK_SORT = __import__("os").environ.get("SGLANG_X_DSA_TOPK_SORT", "0") == "1"
+_X_INT_MAX = 2**31 - 1
+_X_DSA_TOPK_ORDERED_CHECK = __import__("os").environ.get("SGLANG_X_DSA_TOPK_ORDERED_CHECK", "0") == "1"
+_x_check_stats = [0, 0]
+
+
+_x_canon_kernel = None
+
+
+def _x_get_canon_kernel():
+    global _x_canon_kernel
+    if _x_canon_kernel is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _canon_rows(src, dst, n_cols, stride_s, stride_d, BLOCK: tl.constexpr):
+            r = tl.program_id(0)
+            offs = tl.arange(0, BLOCK)
+            m = offs < n_cols
+            v = tl.load(src + r * stride_s + offs, mask=m, other=-1)
+            big = tl.where(v < 0, 2147483647, v)
+            srt = tl.sort(big)
+            tl.store(dst + r * stride_d + offs, tl.where(srt == 2147483647, -1, srt), mask=m)
+
+        _x_canon_kernel = _canon_rows
+    return _x_canon_kernel
+
+
+def _x_canonical_topk(t: torch.Tensor) -> torch.Tensor:
+    """Ascending per row, -1 last. Triton per-row sort (19 us at 40 rows x 2051, 1.3 ms at 16K rows); torch fallback."""
+    if t.dim() == 2 and t.is_cuda and t.dtype == torch.int32 and t.shape[0] > 0 and t.stride(-1) == 1:
+        import triton
+
+        out = torch.empty_like(t)
+        _x_get_canon_kernel()[(t.shape[0],)](
+            t, out, t.shape[1], t.stride(0), out.stride(0),
+            BLOCK=triton.next_power_of_2(t.shape[1]), num_warps=8,
+        )
+        return out
+    big = torch.where(t < 0, torch.full_like(t, _X_INT_MAX), t)
+    s = big.sort(dim=-1).values
+    return torch.where(s == _X_INT_MAX, torch.full_like(s, -1), s)
+
+
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
     return envs.SGLANG_DSA_FUSE_TOPK.get() and not getattr(
         metadata, "force_unfused_topk", False
@@ -810,8 +860,9 @@ class IndexerKPool(MultiPlatformOp):
         attn_metadata = metadata.attn_metadata
         plan = attn_metadata.kpool_write_plan
         if plan is not None and plan.pool_seqlens_per_q is not None:
-            pool_seqlens = plan.pool_seqlens_per_q[: seqlens_32.shape[0]]
-            pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
+            n_rows = seqlens_32.shape[0]
+            next_n = plan.num_draft_tokens
+            pool_seqlens = plan.pool_seqlens_per_q[:n_rows]
             pool_block_tables = attn_metadata.pooled_real_page_table
             if (
                 pool_block_tables is None
@@ -820,11 +871,55 @@ class IndexerKPool(MultiPlatformOp):
                 pool_block_tables = build_pooled_page_table_64(
                     block_tables, self.index_kpool
                 ).contiguous()
-            pool_schedule_metadata = plan.pool_schedule_metadata
-            if pool_schedule_metadata is None and build_schedule_metadata:
-                pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                    pool_context_lens.clamp(min=1), blocksize, self.sm_count
+            use_native = False
+            if build_schedule_metadata and not is_hip():
+                if (
+                    getattr(plan, "pool_schedule_is_native", False)
+                    and n_rows == plan.pool_seqlens_per_q.shape[0]
+                ):
+                    use_native = True
+                elif (
+                    plan.pool_schedule_metadata is None
+                    and plan.effective_n_per_batch is None
+                ):
+                    from sglang.srt.layers.attention.dsa.kpool_plan import (
+                        should_use_kpool_dec_native,
+                    )
+
+                    use_native = should_use_kpool_dec_native(
+                        n_rows, next_n, seqlens_32.device
+                    )
+            if use_native:
+                bs_verify = n_rows // next_n
+                pool_context_lens = pool_seqlens.contiguous().view(bs_verify, next_n)
+                pool_block_tables = (
+                    pool_block_tables[:1]
+                    if bs_verify == 1
+                    else pool_block_tables[:n_rows:next_n]
                 )
+                pool_schedule_metadata = plan.pool_schedule_metadata
+                if pool_schedule_metadata is None:
+                    from sglang.srt.layers.attention.dsa.kpool_plan import (
+                        _compute_pool_schedule_metadata_2d,
+                    )
+
+                    pool_schedule_metadata = _compute_pool_schedule_metadata_2d(
+                        pool_seqlens,
+                        num_draft_tokens=next_n,
+                        index_page_size=blocksize,
+                    )
+            else:
+                pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
+                pool_block_tables = pool_block_tables[:n_rows]
+                pool_schedule_metadata = (
+                    None
+                    if getattr(plan, "pool_schedule_is_native", False)
+                    else plan.pool_schedule_metadata
+                )
+                if pool_schedule_metadata is None and build_schedule_metadata:
+                    pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                        pool_context_lens.clamp(min=1), blocksize, self.sm_count
+                    )
             return (
                 pool_seqlens,
                 pool_context_lens,
@@ -1062,16 +1157,40 @@ class IndexerKPool(MultiPlatformOp):
                 clean_logits=False,
             )
         else:
-            logits = deep_gemm.fp8_paged_mqa_logits(
-                q_fp8.unsqueeze(1),
-                kv_cache_fp8,
-                weights,
-                pool_context_lens,
-                pool_block_tables,
-                pool_schedule_metadata,
-                pool_max_seq_len,
-                clean_logits=False,
-            )
+            if pool_context_lens.ndim == 2 and pool_context_lens.shape[1] > 1:
+                from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
+                    _restore_row_stride,
+                )
+
+                q_dg = q_fp8.view(
+                    pool_context_lens.shape[0],
+                    pool_context_lens.shape[1],
+                    q_fp8.shape[1],
+                    q_fp8.shape[2],
+                )
+                logits = _restore_row_stride(
+                    deep_gemm.fp8_paged_mqa_logits(
+                        q_dg,
+                        kv_cache_fp8,
+                        weights,
+                        pool_context_lens,
+                        pool_block_tables,
+                        pool_schedule_metadata,
+                        pool_max_seq_len,
+                        clean_logits=False,
+                    )
+                )
+            else:
+                logits = deep_gemm.fp8_paged_mqa_logits(
+                    q_fp8.unsqueeze(1),
+                    kv_cache_fp8,
+                    weights,
+                    pool_context_lens,
+                    pool_block_tables,
+                    pool_schedule_metadata,
+                    pool_max_seq_len,
+                    clean_logits=False,
+                )
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
         topk_result = self._topk_from_kpool_logits(
@@ -1473,6 +1592,10 @@ class IndexerKPool(MultiPlatformOp):
             torch.cuda.current_stream().wait_stream(cache_write_stream)
             pending_cache_tensors.clear()
 
+        from sglang.srt.state_capturer import indexer_topk as _x_tk
+
+        if _x_tk._X_TOPK_DUMP:
+            _x_tk._x_topk_dump(layer_id, topk_result)
         return topk_result
 
     def _get_topk_ragged(
@@ -1721,7 +1844,7 @@ class IndexerKPool(MultiPlatformOp):
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
         ):
-            return self._forward_cuda_target_verify(
+            _x_tv = self._forward_cuda_target_verify(
                 x=x,
                 q_lora=q_lora,
                 positions=positions,
@@ -1732,6 +1855,9 @@ class IndexerKPool(MultiPlatformOp):
                 enable_dual_stream=enable_dual_stream,
                 return_indices=return_indices,
             )
+            if _X_DSA_TOPK_SORT and isinstance(_x_tv, torch.Tensor):
+                _x_tv = _x_canonical_topk(_x_tv)
+            return _x_tv
 
         skip_logits_computation = False
         if forward_batch.forward_mode.is_extend_without_speculative():
@@ -1841,4 +1967,28 @@ class IndexerKPool(MultiPlatformOp):
             raise NotImplementedError(
                 "kpool indexer is only supported on CUDA and ROCm"
             )
+        if _X_DSA_TOPK_SORT and topk_result is not None:
+            topk_result = _x_canonical_topk(topk_result)
+        if (
+            _X_DSA_TOPK_ORDERED_CHECK
+            and topk_result is not None
+            and topk_result.dim() == 2
+            and topk_result.shape[0] > 0
+            and not torch.cuda.is_current_stream_capturing()
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # Validation of SGLANG_X_DSA_TOPK_ORDERED: on the prefill (offset) path the kernel's order must already be
+            # canonical, i.e. the SGLANG_X_DSA_TOPK_SORT result, bit for bit.
+            bad = int((topk_result != _x_canonical_topk(topk_result)).any(-1).sum().item())
+            _x_check_stats[0] += 1
+            _x_check_stats[1] += bad
+            if bad or _x_check_stats[0] <= 11:
+                logger.info(
+                    "SGLANG_X_DSA_TOPK_ORDERED_CHECK layer %d rows %d non-canonical %d (calls %d, total non-canonical %d)",
+                    layer_id, topk_result.shape[0], bad, _x_check_stats[0], _x_check_stats[1],
+                )
+        from sglang.srt.state_capturer import indexer_topk as _x_tk2
+
+        if _x_tk2._X_TOPK_DUMP:
+            _x_tk2._x_topk_dump(layer_id, topk_result)
         return topk_result

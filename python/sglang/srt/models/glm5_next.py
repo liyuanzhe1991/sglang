@@ -1,10 +1,12 @@
 import logging
+import os
 import math
 from array import array
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
+from sglang.srt.distributed.device_communicators import x_l2pf as _x_l2pf
 from torch import nn
 from torch.nn import functional as F
 
@@ -92,6 +94,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     apply_mhc_post_pre_boundary,
     is_cross_layer_mhc_fusion_enabled,
 )
+from sglang.kernels.ops.layernorm import sm120_mhc_fused as _x_mhc_fused
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -875,9 +878,10 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
-                    if is_cross_layer_mhc_fusion_enabled()
+                    if is_cross_layer_mhc_fusion_enabled() or _x_mhc_fused.enabled()
                     else None
                 ),
+                hc_exit_post=self.hc_exit_post if _x_mhc_fused.enabled() else None,
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
@@ -944,6 +948,18 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
+        # SGLANG_X_MHC_FUSE: the previous layer's exit post may have computed this read's pre-norm GEMM already.
+        stash = self.__dict__.pop("_x_pre_stash", None)
+        if stash is not None and not (out_norm_weight is not None and stash.matches(hidden_states)):
+            _x_mhc_fused.count("cross_miss")
+        elif stash is not None:
+            _x_mhc_fused.count("cross_hit")
+            layer_input, comb, post = _x_mhc_fused.pre_from_partials(
+                hidden_states, stash.gm, stash.gs, self.hc_attn_scale, self.hc_attn_base,
+                self.config.rms_norm_eps, self.config.hc_eps, _MHC_POST_MULT_VALUE,
+                self.config.hc_sinkhorn_iters, out_norm_weight, out_norm_eps,
+            )
+            return layer_input, comb, post, True
         return self._hc_pre(
             self.hc_attn_fn,
             self.hc_attn_scale,
@@ -970,6 +986,17 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
+        # SGLANG_X_MHC_FUSE: prefill-sized batches take the SM120 fused post + pre-norm kernel (see sm120_mhc_fused).
+        if _x_mhc_fused.supported(hidden_states, residual, self.hc_ffn_fn, out_norm_weight):
+            layer_input, next_residual, comb, post = _x_mhc_fused.post_pre(
+                hidden_states, residual, h_post, h_res, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
+                self.config.rms_norm_eps, self.config.hc_eps, _MHC_POST_MULT_VALUE,
+                self.config.hc_sinkhorn_iters, out_norm_weight, out_norm_eps,
+            )
+            _x_mhc_fused.count("in_layer")
+            return layer_input, next_residual, comb, post, True
+        if not is_cross_layer_mhc_fusion_enabled():
+            return None
         if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
             return None
         hc_mult = self.config.hc_mult
@@ -1002,6 +1029,18 @@ class Glm5NextDecoderLayer(nn.Module):
             post.reshape(num_tokens, hc_mult),
             norm_fused,
         )
+
+    def hc_exit_post(self, hidden_states, residual, h_res, h_post):
+        # SGLANG_X_MHC_FUSE: the FFN output's write-back at layer exit, plus the next layer's pre-norm GEMM partials
+        # (consumed by its hc_attn_pre). The written residual is the same as hc_post's.
+        nxt = self.__dict__.get("_x_next")
+        if nxt is not None:
+            nxt = nxt[0]
+            if _x_mhc_fused.supported(hidden_states, residual, nxt.hc_attn_fn, nxt.input_layernorm.weight):
+                out, gm, gs = _x_mhc_fused.post_partials(hidden_states, residual, h_post, h_res, nxt.hc_attn_fn)
+                nxt.__dict__["_x_pre_stash"] = _x_mhc_fused.PreStash(out, gm, gs)
+                return out.view(hidden_states.shape[0], -1)
+        return self.hc_post(hidden_states, residual, h_res, h_post)
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
@@ -1051,6 +1090,8 @@ class Glm5NextDecoderLayer(nn.Module):
             topk_indices = None
         get_attn_tp_context().clear_attn_inputs()
 
+        if _x_l2pf.ENABLED:
+            _x_l2pf.set_next(self._x_l2pf_targets()[0])
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
@@ -1075,9 +1116,83 @@ class Glm5NextDecoderLayer(nn.Module):
                 forward_batch,
                 gemm_output_zero_allocator,
             )
+        if _x_l2pf.ENABLED:
+            _x_l2pf.set_next(self._x_l2pf_targets()[1])
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        if _x_l2pf.ENABLED:
+            _x_l2pf.set_next(None)
+            _x_l2pf.join_pending()
 
         return (hidden_states, topk_indices)
+
+    def _x_l2pf_targets(self):
+        """(weights the FFN reads first: router + shared expert; weights the next layer's
+        attention reads first: its input projections, not o_proj). Resolved once, after the
+        weights are processed (the W8A16 copies exist by then)."""
+        t = getattr(self, "_x_l2pf_cache", None)
+        if t is None:
+            ffn = _x_l2pf.weights_of(_x_l2pf.linear_modules(self.mlp))
+            nxt = getattr(self, "_x_next_layer", [None])[0]
+            attn = []
+            if nxt is not None:
+                mods = [m for m in _x_l2pf.linear_modules(nxt.self_attn) if m is not getattr(nxt.self_attn, "o_proj", None)]
+                attn = _x_l2pf.weights_of(mods)
+            t = self._x_l2pf_cache = (ffn, attn)
+        return t
+
+
+_X_DFLASH_PP_KEEP_ROWS = int(os.getenv("SGLANG_X_DFLASH_PP_KEEP_ROWS", "0") or 0)
+# "1": compute the kept rows from the host lengths (no device sync). Default off until the engine A/B.
+_X_DFLASH_KEEP_ROWS_HOST = os.getenv("SGLANG_X_DFLASH_KEEP_ROWS_HOST", "0") == "1"
+
+
+def _x_dflash_keep_rows(forward_batch) -> Optional[torch.Tensor]:
+    """Rows of an extend batch that a windowed DFLASH draft can still read.
+
+    With the prefill-side draft KV ring every request keeps only the last
+    window + block positions of each chunk, so pipeline stages need to relay
+    their captures for just those rows. Returns the row indices (the last
+    SGLANG_X_DFLASH_PP_KEEP_ROWS rows of every request in the batch), or None
+    to relay every row. Every stage derives the same indices from the batch.
+    """
+    if _X_DFLASH_PP_KEEP_ROWS <= 0 or not forward_batch.forward_mode.is_extend():
+        return None
+    lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    if lens_cpu is not None and _X_DFLASH_KEEP_ROWS_HOST:
+        # Same rows from the host copy of the lengths: no device sync (the device version below syncs twice, at the
+        # end of the stage forward, so the scheduler waited for the whole forward before preparing the next step).
+        total = int(forward_batch.input_ids.shape[0])
+        if sum(int(n) for n in lens_cpu) != total:
+            return None
+        ranges, end, keep_all = [], 0, True
+        for n in lens_cpu:
+            n = int(n)
+            end += n
+            lo = max(end - _X_DFLASH_PP_KEEP_ROWS, end - n)
+            keep_all &= lo == end - n
+            if end > lo:
+                ranges.append(torch.arange(lo, end, dtype=torch.int64))
+        if keep_all:
+            return None
+        rows = torch.cat(ranges) if ranges else torch.empty(0, dtype=torch.int64)
+        return rows.pin_memory().to(forward_batch.input_ids.device, non_blocking=True)
+    lens = getattr(forward_batch, "extend_seq_lens", None)
+    if lens is None:
+        return None
+    lens = torch.as_tensor(lens, device=forward_batch.input_ids.device).to(torch.int64)
+    total = int(forward_batch.input_ids.shape[0])
+    if int(lens.sum().item()) != total:
+        return None
+    ends = torch.cumsum(lens, dim=0)
+    starts = torch.clamp(ends - _X_DFLASH_PP_KEEP_ROWS, min=0)
+    starts = torch.maximum(starts, ends - lens)
+    rows = torch.arange(total, device=lens.device)
+    # row r belongs to the request whose end is the first one > r
+    owner = torch.searchsorted(ends, rows, right=True)
+    keep = rows >= starts[owner]
+    if bool(keep.all()):
+        return None
+    return rows[keep]
 
 
 class Glm5NextModel(nn.Module):
@@ -1127,6 +1242,19 @@ class Glm5NextModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
+        # SGLANG_X_AR_L2PF: each layer's FFN all-reduce prefetches the next layer's attention
+        # input weights. Kept in a list so it is not registered as a submodule.
+        for _i in range(self.start_layer, self.end_layer - 1):
+            self.layers[_i]._x_next_layer = [self.layers[_i + 1]]
+        if _x_l2pf.OPROJ_ENABLED:
+            for _i in range(self.start_layer, self.end_layer):
+                _x_l2pf.install_oproj_hook(self.layers[_i].self_attn)
+        # SGLANG_X_MHC_FUSE: each layer's exit post precomputes the next layer's pre-norm GEMM (same PP stage only).
+        if _x_mhc_fused.enabled() and config.mhc:
+            for i in range(self.start_layer, self.end_layer - 1):
+                a, b = self.layers[i], self.layers[i + 1]
+                if isinstance(a, Glm5NextDecoderLayer) and isinstance(b, Glm5NextDecoderLayer):
+                    a.__dict__["_x_next"] = (b,)  # plain attribute: not registered as a submodule
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -1246,6 +1374,28 @@ class Glm5NextModel(nn.Module):
             elif self.first_k_dense_replace < normal_start_layer:
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
+        if (
+            self.dflash_capture
+            and not self.pp_group.is_first_rank
+            and "dspark_hidden_states" in pp_proxy_tensors.tensors
+        ):
+            # DFLASH on a pipeline-parallel PD prefill engine: the captures of
+            # earlier stages arrive concatenated, in layer order.
+            inherited = pp_proxy_tensors["dspark_hidden_states"]
+            keep_rows = (
+                _x_dflash_keep_rows(forward_batch)
+                if self.pp_group.is_last_rank
+                else None
+            )
+            if keep_rows is not None and inherited.shape[0] == keep_rows.numel():
+                # Earlier stages relayed only the rows a windowed draft can
+                # read; put them back at their positions for the draft worker.
+                full = inherited.new_zeros(
+                    (int(forward_batch.input_ids.shape[0]), inherited.shape[-1])
+                )
+                full.index_copy_(0, keep_rows, inherited)
+                inherited = full
+            aux_hidden_states.append(inherited)
         topk_indices = None
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
@@ -1289,7 +1439,21 @@ class Glm5NextModel(nn.Module):
             )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
+            if self.dflash_capture and len(aux_hidden_states) > 0:
+                # Same key as the DSPARK models, so the proxy relay and the
+                # graph runners' proxy buffers need no DFLASH-specific code.
+                keep_rows = _x_dflash_keep_rows(forward_batch)
+                parts = [
+                    part
+                    if keep_rows is None or part.shape[0] == keep_rows.numel()
+                    else part.index_select(0, keep_rows)
+                    for part in aux_hidden_states
+                ]
+                proxy_tensors.tensors["dspark_hidden_states"] = (
+                    parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+                )
+            return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
@@ -1617,18 +1781,25 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Under pipeline parallelism (PD prefill only) each stage captures the
+        # layers it owns and forwards them through the PP proxy; the last
+        # stage is the only one that hands them to the logits processor.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.dflash_capture = True
         # Capturing before layer k + 1 gives the completed output of layer k.
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        if not self.model.dflash_capture:
+            return 0
+        return self.config.hidden_size * sum(
+            layer < self.model.start_layer for layer in self.model.layers_to_capture
+        )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)

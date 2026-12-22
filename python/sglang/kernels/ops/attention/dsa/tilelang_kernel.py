@@ -1,4 +1,5 @@
 import functools
+import os
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -8,6 +9,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 tilelang.set_log_level("WARNING")
@@ -47,6 +49,13 @@ elif hasattr(tilelang.PassConfigKey, "TL_ENABLE_FAST_MATH"):
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_fp8_fnuz = is_fp8_fnuz()
+_FP8_PREFILL_WIDE_BLOCK = envs.SGLANG_DSA_TILELANG_FP8_PREFILL_WIDE_BLOCK.get()
+_FP8_PREFILL_WIDE_BLOCK_MIN_ROWS = 1024
+# Decode experiment (SM120): SGLANG_X_DSA_FP8_ATTN=1 runs the FP8 partial kernel as sm120_dsa_fp8_attn (bit-identical:
+# same chains, KV rows gathered once per (row, key group) for all 64 heads, pipelined), then the same combine kernel.
+_X_DSA_FP8_ATTN = __import__("os").getenv("SGLANG_X_DSA_FP8_ATTN", "0") == "1"
+# SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS=1 (default off): see _pick_inner_iter.
+_X_PICK_ALL_DIVISORS = __import__("os").getenv("SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS", "0") == "1"
 
 BF16 = "bfloat16"
 FP8 = "float8_e4m3fnuz" if _is_fp8_fnuz else "float8_e4m3fn"
@@ -54,6 +63,32 @@ FP8_DTYPE = torch.float8_e4m3fnuz if _is_fp8_fnuz else torch.float8_e4m3fn
 FP32 = "float32"
 INT32 = "int32"
 UINT8 = "uint8"
+
+
+# SGLANG_X_DSA_FP8_PREFILL_WIDE_BLOCK=<num_heads> (0 = off): FP8-KV TileLang sparse attention
+# on batches of at least 1024 rows runs one block per token holding all heads.
+import os as _os
+
+_X_FP8_PREFILL_WIDE_BLOCK = int(_os.getenv("SGLANG_X_DSA_FP8_PREFILL_WIDE_BLOCK", "0") or 0)
+_X_FP8_PREFILL_WIDE_THREADS = int(_os.getenv("SGLANG_X_DSA_FP8_PREFILL_WIDE_THREADS", "256") or 256)
+_X_FP8_PREFILL_WIDE_BI = int(_os.getenv("SGLANG_X_DSA_FP8_PREFILL_WIDE_BI", "32") or 32)
+# SGLANG_X_DSA_FP8_ATTN_PREFILL=1 (SM120): the wide-block branch below runs sm120_dsa_fp8_attn's partial kernel with one
+# key group instead (bit-identical to the wide-block output: same chains, KV rows gathered once for all 64 heads,
+# cp.async pipelined); its normalised partial output is the result, as with the wide block.
+_X_DSA_FP8_ATTN_PREFILL = _os.getenv("SGLANG_X_DSA_FP8_ATTN_PREFILL", "0") == "1"
+# SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS=1: let _pick_inner_iter try every divisor
+# of ni instead of only ni / 2^k (identical result whenever ni is a power of two).
+_PICK_INNER_ITER_ALL_DIVISORS = (
+    os.environ.get("SGLANG_DSA_TILELANG_ALL_DIVISOR_GROUPS", "0") == "1"
+)
+# SGLANG_X_DSA_DEC_WIDE_BLOCK=1 (opt-in; unset / 0 = off = today's kernels): an FP8
+# sparse-attention call with 64 heads and _X_DEC_WIDE_BLOCK_MIN_ROWS..num_sms rows
+# runs one block per row holding all 64 heads (block_I 96, one key group, no
+# combine pass) instead of four 16-head blocks per row plus a combine launch.
+_X_DEC_WIDE_BLOCK = os.environ.get("SGLANG_X_DSA_DEC_WIDE_BLOCK", "0") == "1"
+_X_DEC_WIDE_BLOCK_MIN_ROWS = int(
+    os.environ.get("SGLANG_X_DSA_DEC_WIDE_BLOCK_MIN_ROWS", "80")
+)
 
 
 @lru_cache(maxsize=8)
@@ -65,6 +100,14 @@ def _pick_inner_iter(seq: int, ni: int, cu: int, block_per_cu: int) -> int:
     """
 
     max_it = int(seq * ni / (cu * block_per_cu))
+    if _X_PICK_ALL_DIVISORS:
+        # Same rule as the decode group-divisor change from the AgentX sizing work (2026-11-25): halving from ni only
+        # reaches ni / 2^k; with ni = 66 (top-k 2,112 at block 32) that is 66, 33, then 2, so batches below the 33
+        # threshold (fewer than 78 rows) fall to 33 partial groups. Trying every divisor gives 22 / 11 / 6 instead.
+        for it in range(min(ni, max_it), 1, -1):
+            if ni % it == 0:
+                return it
+        return 1
     it = ni
     while it >= 2:
         if it <= max_it and ni % it == 0:
@@ -912,6 +955,7 @@ def sparse_mla_fwd_decode_partial_fp8(
     block_I=64,
     inner_iter=1,
     threads=256,
+    h_per_block=16,
 ):
     assert d_v in (256, 512), f"only support d_v=256 or d_v=512, got {d_v}"
     assert topk % block_I == 0, (
@@ -941,11 +985,10 @@ def sparse_mla_fwd_decode_partial_fp8(
     else:
         sm_scale = sm_scale * 1.44269504
 
-    h_per_block = 16
-    # Match bf16 partial behavior: keep fixed 16-head tiles and use
-    # sliced T.copy on H0:H1 for tail handling.
+    # Match bf16 partial behavior: keep fixed head tiles (16 unless the caller
+    # asks for more) and use sliced T.copy on H0:H1 for tail handling.
     assert num_heads <= h_per_block or num_heads % h_per_block == 0, (
-        "num_heads must be <=16 or divisible by 16"
+        "num_heads must be <= h_per_block or divisible by it"
     )
     head_blocks_per_seq = (num_heads + h_per_block - 1) // h_per_block
 
@@ -1194,6 +1237,18 @@ def tilelang_sparse_fwd(
 
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     if _is_hip or is_fp8_kv:
+        h_per_block = 16
+        if is_fp8_kv and _X_DSA_FP8_ATTN and not _is_hip and not (
+            (_FP8_PREFILL_WIDE_BLOCK or _X_FP8_PREFILL_WIDE_BLOCK)
+            and q.shape[0] >= _FP8_PREFILL_WIDE_BLOCK_MIN_ROWS
+        ):
+            from sglang.kernels.ops.attention.dsa import sm120_dsa_fp8_attn as _x_attn
+
+            if _x_attn.supported(q, kv, indices, d_v):
+                return _x_attn.sparse_fwd(
+                    q, kv, indices, sm_scale, d_v, current_arch().num_sms, _pick_inner_iter,
+                    sparse_mla_fwd_decode_combine,
+                )
         if is_fp8_kv:
             if q.dtype != kv.dtype:
                 q = q.to(kv.dtype)
@@ -1206,6 +1261,61 @@ def tilelang_sparse_fwd(
                 block_I, threads, block_per_cu, cu = 64, 256, 1, 304
             ni = topk // block_I
             inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
+            if (
+                _X_FP8_PREFILL_WIDE_BLOCK
+                and not _is_hip
+                and q.shape[0] >= 1024
+                and num_heads % _X_FP8_PREFILL_WIDE_BLOCK == 0
+                and topk % _X_FP8_PREFILL_WIDE_BI == 0
+                and _pick_inner_iter(
+                    q.shape[0], topk // _X_FP8_PREFILL_WIDE_BI, cu, block_per_cu
+                )
+                == topk // _X_FP8_PREFILL_WIDE_BI
+            ):
+                # Prefill-sized batch with a single key group: one block per token holds
+                # every head, so each selected KV row is gathered once instead of once per
+                # 16-head tile, and the already normalised partial output is the result.
+                if _X_DSA_FP8_ATTN_PREFILL:
+                    from sglang.kernels.ops.attention.dsa import sm120_dsa_fp8_attn as _x_attn
+
+                    if _x_attn.supported_single_group(q, kv, indices, d_v, _X_FP8_PREFILL_WIDE_BI):
+                        return _x_attn.sparse_fwd_single_group(q, kv, indices, sm_scale)
+                kernel_wide = sparse_mla_fwd_decode_partial_fp8(
+                    num_heads,
+                    d_v,
+                    tail_dim,
+                    topk,
+                    sm_scale=sm_scale,
+                    block_I=_X_FP8_PREFILL_WIDE_BI,
+                    inner_iter=topk // _X_FP8_PREFILL_WIDE_BI,
+                    threads=_X_FP8_PREFILL_WIDE_THREADS,
+                    h_per_block=_X_FP8_PREFILL_WIDE_BLOCK,
+                )
+                wide_o, _ = kernel_wide(
+                    q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
+                )
+                return wide_o[:, :, 0]
+            if (
+                not _is_hip
+                and num_heads == 64
+                and topk % 96 == 0
+                and (
+                    (
+                        _FP8_PREFILL_WIDE_BLOCK
+                        and q.shape[0] >= _FP8_PREFILL_WIDE_BLOCK_MIN_ROWS
+                    )
+                    or (
+                        _X_DEC_WIDE_BLOCK
+                        and _X_DEC_WIDE_BLOCK_MIN_ROWS <= q.shape[0] <= cu
+                    )
+                )
+            ):
+                # Prefill-sized batch: one block per token holds all 64 heads, so
+                # each selected KV row is gathered once instead of once per
+                # 16-head tile, and the single key group needs no combine pass.
+                block_I, threads, h_per_block = 96, 256, 64
+                ni = topk // block_I
+                inner_iter = ni
             kernel_partial = sparse_mla_fwd_decode_partial_fp8(
                 num_heads,
                 d_v,
@@ -1215,6 +1325,7 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                h_per_block=h_per_block,
             )
         else:
             if _is_gfx95_supported:
@@ -1237,6 +1348,9 @@ def tilelang_sparse_fwd(
             q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
         )
         n_groups = ni // inner_iter
+        if h_per_block != 16:
+            # One key group: the partial output is already normalised.
+            return partial_o_batched[:, :, 0]
         kernel_combine = sparse_mla_fwd_decode_combine(
             num_heads,
             d_v,

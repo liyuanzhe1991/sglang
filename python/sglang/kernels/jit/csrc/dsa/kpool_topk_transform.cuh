@@ -338,6 +338,27 @@ __global__ __launch_bounds__(kThreadsPerBlock) void kpool_topk_transform_kernel(
 
   __shared__ int s_indices[K];
   fast_topk_cuda_tl_impl<K>(score, s_indices, row_start, length);
+#ifdef SGL_KPOOL_ORDERED
+  // SGLANG_X_DSA_TOPK_ORDERED: ascending (unsigned) block bitonic sort of the selected pool ids before expansion.
+  if constexpr ((K & (K - 1)) == 0) {
+    __syncthreads();
+    for (int k = 2; k <= K; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        for (int i = tid; i < K; i += kThreadsPerBlock) {
+          const int l = i ^ j;
+          if (l > i) {
+            const uint32_t x = static_cast<uint32_t>(s_indices[i]), y = static_cast<uint32_t>(s_indices[l]);
+            if ((x > y) == ((i & k) == 0)) {
+              s_indices[i] = static_cast<int>(y);
+              s_indices[l] = static_cast<int>(x);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+#endif
   for (int col = tid; col < out_cols; col += kThreadsPerBlock) {
     if (col < history_len) {
       const auto group_rank = col / pool_size;

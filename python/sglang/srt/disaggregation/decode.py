@@ -201,6 +201,44 @@ class _HostStagedAdmissionStats:
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
 
 
+def _x_reclear_admitted_state_meta(sched, batch) -> None:
+    """n2_rdmaovl (decode 12-01). Under the overlap schedule a request that ended one step earlier still rides one redundant
+    forward, whose commit rewrites its old state slot's deferred KDA fold row (and ReplaySSM ring cursor) after
+    StateStorage.acquire() cleared them for the request that took the slot (FIFO slots, full pool: the next round).
+    Clear both again for the admitted requests, after the schedule stream waited for that forward."""
+    state = getattr(
+        getattr(
+            kv_storage_of(sched.req_to_token_pool, sched.token_to_kv_pool_allocator),
+            "_allocator",
+            None,
+        ),
+        "state",
+        None,
+    )
+    mids = [
+        r.kv.mamba_pool_idx
+        for r in batch.reqs
+        if getattr(r.kv, "mamba_pool_idx", None) is not None
+    ]
+    if state is None or not mids:
+        return
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        kda_deferred_fold_meta_if_any,
+    )
+
+    fold_meta = kda_deferred_fold_meta_if_any()
+    write_pos = state.pool.replayssm_write_pos
+    if fold_meta is None and write_pos is None:
+        return
+    idx = state.slots.translate(
+        torch.stack([torch.as_tensor(m).reshape(()) for m in mids])
+    ).to(torch.int64)
+    if write_pos is not None:
+        write_pos.index_fill_(0, idx.to(write_pos.device), 0)
+    if fold_meta is not None:
+        fold_meta.index_fill_(0, idx.to(fold_meta.device), 0)
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -4227,6 +4265,16 @@ class SchedulerDisaggregationDecodeMixin:
         self, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
         batch = self._get_new_prebuilt_batch(running_batch)
+        if getattr(self, "decode_start_gate", None) is True:
+            # Opened by this iteration's ingest pass, on every rank: the call
+            # above admitted what waited. Later arrivals wait for the next open.
+            self.decode_start_gate = False
+            logger.info(
+                "Decode start gate opened: "
+                f"admitted {0 if batch is None else len(batch.reqs)}, "
+                f"still waiting {len(self.waiting_queue)}, "
+                f"running before {running_batch.batch_size()}"
+            )
         if batch is None:
             return None
         nonblocking = self._nonblocking_admit_in_scope(batch)
@@ -4234,6 +4282,8 @@ class SchedulerDisaggregationDecodeMixin:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
+            # n2_rdmaovl: that forward may have rewritten the fold row of a slot an admitted request now holds.
+            _x_reclear_admitted_state_meta(self, batch)
         # Verify after host restore and before process_prebuilt caches any KV.
         self._verify_kv_checksums(batch)
         if batch.is_empty():
@@ -4395,8 +4445,13 @@ class SchedulerDisaggregationDecodeMixin:
 
         # pop req from waiting queue
         can_run_list: List[Req] = []
+        # Start gate closed: only a request that ran before (retracted, then
+        # resumed) or a health probe goes on.
+        hold = getattr(self, "decode_start_gate", None) is False
 
         for req in self.waiting_queue:
+            if hold and req.retraction_count == 0 and not is_health_check_req(req):
+                continue
             # we can only add at least `num_not_used_batch` new batch to the running queue;
             # a request restored from host memory waits until its copy has finished
             if len(can_run_list) < num_not_used_batch and (
