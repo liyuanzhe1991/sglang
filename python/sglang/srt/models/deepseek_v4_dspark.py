@@ -897,10 +897,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
 
         from sglang.srt import fold_ipc, fold_test
-        if not fold_ipc.channel.quiet:
-            fold_test.log("draft_store",layers=[s.self_attn.layer_id for s in self.stages],
-                pos=positions.cpu().tolist(),loc=swa_loc.cpu().tolist(),
-                rows=[kv.shape[0] for kv in kvs],input_sha=[fold_test.digest(kv) for kv in kvs])
+
+        if fold_ipc.channel is not None and not fold_ipc.channel.quiet:
+            fold_test.log(
+                "draft_store",
+                layers=[s.self_attn.layer_id for s in self.stages],
+                pos=positions.cpu().tolist(),
+                loc=swa_loc.cpu().tolist(),
+                rows=[kv.shape[0] for kv in kvs],
+                input_sha=[fold_test.digest(kv) for kv in kvs],
+            )
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.embed_tokens is None:

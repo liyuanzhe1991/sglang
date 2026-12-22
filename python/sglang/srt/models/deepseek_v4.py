@@ -5417,10 +5417,16 @@ class DeepseekV4ForCausalLM(
         if tail is not None:
             output.hidden_states_token_indices = token_indices
             from sglang.srt import fold_ipc, fold_test
-            if not fold_ipc.channel.quiet:
-                fold_test.log("capture", layers=list(self.model.dspark_layers_to_capture),
-                   n=token_indices.numel(), aux=list(aux_hidden_states.shape),
-                   indices_sha=fold_test.digest(token_indices), aux_sha=fold_test.digest(aux_hidden_states))
+
+            if fold_ipc.channel is not None and not fold_ipc.channel.quiet:
+                fold_test.log(
+                    "capture",
+                    layers=list(self.model.dspark_layers_to_capture),
+                    n=token_indices.numel(),
+                    aux=list(aux_hidden_states.shape),
+                    indices_sha=fold_test.digest(token_indices),
+                    aux_sha=fold_test.digest(aux_hidden_states),
+                )
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

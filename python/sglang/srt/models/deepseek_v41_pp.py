@@ -154,10 +154,17 @@ def restore(config, boundary, backend, batch, payload):
             raise ValueError("mismatched sparse rows in PP hand-off")
     for name, buf, ids in _buffers(backend, source, ratio, pages):
         buf.index_copy_(0, ids, payload[f"c{ratio}_l{source}_{name}"])
-        if not fold_ipc.channel.quiet:
+        if fold_ipc.channel is not None and not fold_ipc.channel.quiet:
             stored = fold_test.digest(buf.index_select(0, ids))
             assert stored == fold_test.digest(payload[f"c{ratio}_l{source}_{name}"])
-            fold_test.log("restored",boundary=boundary,source=source,field=name,items=ids.numel(),sha=stored)
+            fold_test.log(
+                "restored",
+                boundary=boundary,
+                source=source,
+                field=name,
+                items=ids.numel(),
+                sha=stored,
+            )
     if boundary not in config.index_source_layer_ids:
         core.sparse_raw_indices(ratio).copy_(raw)
         if backend._low_ratio_prefill_reads_page_indices(batch):

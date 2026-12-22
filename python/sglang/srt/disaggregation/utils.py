@@ -509,13 +509,17 @@ def state_indices_per_entry(
 
     return [
         (
-            window_payload(sub_pool)
+            None
+            if not ptrs
+            else window_payload(sub_pool)
             if sub_pool is not None and st == StateType.SWA
             else payloads[st]()
             if st in payloads
             else None
         )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
+        for st, sub_pool, ptrs in zip(
+            state_types, kv_args.state_sub_pools, kv_args.state_data_ptrs, strict=True
+        )
     ]
 
 
@@ -1928,6 +1932,9 @@ def setup_state_kv_args(
             if draft_token_to_kv_pool is not None
             else 0
         )
+    from sglang.srt.disaggregation.wire import prepare_wire
+
+    prepare_wire(kv_args, owner_view)
 
 
 def _token_kv_view(token_to_kv_pool):
@@ -1938,50 +1945,9 @@ def _token_kv_view(token_to_kv_pool):
 
 
 def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
-    """Describe the positional transfer layout without pool capacities or pointers."""
-    ratios = getattr(kv_args, "mla_compression_ratios", None) or []
-    if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
-        return None
+    from sglang.srt.disaggregation.wire import spec_layout
 
-    from sglang.srt.disaggregation.base.conn import StateType
-
-    from sglang.srt.runtime_context import get_parallel
-
-    parallel = get_parallel()
-    pp_prefill = get_disagg().disaggregation_mode == "prefill" and parallel.pp_size > 1
-    if not pp_prefill and kv_args.state_types.count(StateType.SWA) != 2:
-        raise RuntimeError(
-            "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
-        )
-
-    layout = {
-        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
-        "compression_ratios": list(ratios),
-        "kv_layer_ids": list(kv_args.kv_layer_ids),
-        "kv_item_lens": list(kv_args.kv_item_lens),
-        "state_types": [state_type.value for state_type in kv_args.state_types],
-        "state_item_lens": [list(items) for items in kv_args.state_item_lens],
-    }
-    if not pp_prefill:
-        return layout
-
-    # Every stage has its own target SWA. Only the last stage hosts DSpark.
-    # Publish the same ordered descriptor on all PP ranks. Keep this layout
-    # distinct from a flat PD peer so an incompatible decode is rejected.
-    stages = [None] * parallel.pp_size
-    dist.all_gather_object(stages, layout, group=parallel.pp_group.cpu_group)
-    for rank, stage in enumerate(stages):
-        expected = 2 if rank == len(stages) - 1 else 1
-        swa = [items for kind, items in zip(stage["state_types"], stage["state_item_lens"], strict=True)
-               if kind == StateType.SWA.value]
-        if len(swa) != expected or not all(swa):
-            raise RuntimeError(f"DSpark PP{rank}: expected {expected} SWA regions, got {swa}")
-        if stage["num_draft_tokens"] != layout["num_draft_tokens"] or stage["compression_ratios"] != layout["compression_ratios"]:
-            raise RuntimeError(f"Inconsistent DSpark configuration on PP{rank}")
-    logger.info("DSpark prefill layout: rank=%s/%s states=%s per-region layer counts=%s",
-                parallel.pp_rank, parallel.pp_size, layout["state_types"],
-                [len(items) for items in layout["state_item_lens"]])
-    return {"pp_prefill_stages": stages}
+    return spec_layout(kv_args)
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:

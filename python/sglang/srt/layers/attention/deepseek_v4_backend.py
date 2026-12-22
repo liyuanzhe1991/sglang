@@ -2232,9 +2232,14 @@ class DeepseekV4AttnBackend(
             )
         self.tail_source_kv_layer_id = layer.layer_id
         from sglang.srt import fold_ipc, fold_test
-        if not fold_ipc.channel.quiet:
-            fold_test.log("source",layer=layer.layer_id,local=x.shape[0],
-                full=self.forward_metadata.core_metadata.raw_out_loc.numel())
+
+        if fold_ipc.channel is not None and not fold_ipc.channel.quiet:
+            fold_test.log(
+                "source",
+                layer=layer.layer_id,
+                local=x.shape[0],
+                full=self.forward_metadata.core_metadata.raw_out_loc.numel(),
+            )
 
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
         """Switch the late layers onto the tail; the return value goes back to

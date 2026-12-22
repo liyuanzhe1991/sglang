@@ -119,10 +119,13 @@ def init_parallel_runtime(
 
         init_npu_backend()
 
-    from sglang.srt import fold_test
-    if device != "cuda" or os.environ.get("AX41_FOLD")!="1":
-        raise RuntimeError("isolated fold probe only")
-    backend = "gloo"
+    is_fold = os.environ.get("AX41_FOLD") == "1"
+    if is_fold:
+        if device != "cuda":
+            raise RuntimeError("isolated fold probe only")
+        backend = "gloo"
+    else:
+        backend = _resolve_backend(device=device)
     if not get_parallel().enable_p2p_check:
         monkey_patch_p2p_access_check()
 
@@ -158,21 +161,29 @@ def init_parallel_runtime(
         gpu_id=get_device().gpu_id,
     )
 
-    fold_test.verify(2*parallel.pp_rank + parallel.tp_rank, get_device().gpu_id)
-    from sglang.srt import fold_numa
-    fold_numa.verify(fold_test.MAPPING, "/foldlog/numa.csv")
-    assert parallel.attn_cp_size == parallel.tp_size == parallel.moe_ep_size == 2
-    assert parallel.attn_tp_size == 1
-    ep = parallel.moe_ep_group
-    assert dist.get_backend(ep.cpu_group) == dist.get_backend(ep.device_group) == "gloo"
-    assert ep.ranks == parallel.tp_group.ranks == [2*parallel.pp_rank, 2*parallel.pp_rank+1]
-    fold_test.log("ep_init", ranks=ep.ranks, cpu=dist.get_backend(ep.cpu_group),
-                  device=dist.get_backend(ep.device_group))
-    assert parallel.pp_group.ranks == list(range(parallel.tp_rank, 16, 2))
-    assert dist.get_backend(parallel.tp_group.device_group) == "gloo"
-    from sglang.srt import fold_ipc
-    fold_ipc.initialize()
-    assert dist.get_backend(parallel.pp_group.device_group) == "gloo"
+    if is_fold:
+        from sglang.srt import fold_ipc, fold_numa, fold_test
+
+        fold_test.verify(2 * parallel.pp_rank + parallel.tp_rank, get_device().gpu_id)
+        fold_numa.verify(fold_test.MAPPING, "/foldlog/numa.csv")
+        assert parallel.attn_cp_size == parallel.tp_size == parallel.moe_ep_size == 2
+        assert parallel.attn_tp_size == 1
+        ep = parallel.moe_ep_group
+        assert dist.get_backend(ep.cpu_group) == dist.get_backend(ep.device_group) == "gloo"
+        assert ep.ranks == parallel.tp_group.ranks == [
+            2 * parallel.pp_rank,
+            2 * parallel.pp_rank + 1,
+        ]
+        fold_test.log(
+            "ep_init",
+            ranks=ep.ranks,
+            cpu=dist.get_backend(ep.cpu_group),
+            device=dist.get_backend(ep.device_group),
+        )
+        assert parallel.pp_group.ranks == list(range(parallel.tp_rank, 16, 2))
+        assert dist.get_backend(parallel.tp_group.device_group) == "gloo"
+        fold_ipc.initialize()
+        assert dist.get_backend(parallel.pp_group.device_group) == "gloo"
     # Pre-warm NCCL/RCCL/HCCL to eliminate cold-start latency in first request
     # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs)
     if get_exec().comm.pre_warm_nccl and (
@@ -364,7 +375,8 @@ def _init_parallel_groups(
         rank_offset=rank_offset,
         max_world_size=None if is_scale_joiner else get_parallel().max_ep_size,
     )
-    # No auxiliary GPU collectives across shared devices in this experiment.
+    if os.environ.get("AX41_FOLD") != "1":
+        _tag_groups_for_flashinfer_allreduce_only()
     initialize_dp_attention(server_args=server_args)
     if is_npu():
         register_sgl_tp_rank(gpu_id)

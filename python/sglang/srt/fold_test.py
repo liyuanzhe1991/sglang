@@ -18,7 +18,7 @@ def verify(rank,gpu):
 
 def log(kind,**kwargs):
     raw_dir=os.environ.get('AX41_FOLD_LOG')
-    if not raw_dir:
+    if not raw_dir or os.environ.get('AX41_FOLD')!='1':
         return
     gpu=torch.cuda.current_device()
     r=dist.get_rank()
@@ -43,7 +43,7 @@ def received(t,group,src):
     t.copy_(stage.view(t.dtype).reshape(t.shape))
 def inspect_payload(kind,boundary,batch,tensors):
     from . import fold_ipc
-    if fold_ipc.channel.quiet:return
+    if fold_ipc.channel is None or fold_ipc.channel.quiet:return
     rows={k:list(t.shape)for k,t in tensors.items()if isinstance(t,torch.Tensor)}
     # Hash actual source and restored GPU payloads, not a separate request.
     log(kind,boundary=boundary,prefix=list(batch.extend_prefix_lens_cpu),

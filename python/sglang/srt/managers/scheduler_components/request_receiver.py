@@ -132,7 +132,11 @@ class SchedulerRequestReceiver:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
-        if after_extend or recv_reqs:
+        if (
+            (after_extend or recv_reqs)
+            and self.recv_from_tokenizer is not None
+            and _obs._log_dir()
+        ):
             ready = time.perf_counter_ns()
             pending = bool(self.recv_from_tokenizer.poll(0, zmq.POLLIN))
             from sglang.srt.models import head_tp4
