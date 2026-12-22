@@ -423,6 +423,40 @@ def _run_flashinfer_cutlass(
                 device=x.device,
             )
 
+    if (
+        quant_info.quant_type == "fp4"
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and runner_config.moe_tp_size == 1
+        and not enable_alltoall
+        and quant_info.swiglu_alpha is None
+        and quant_info.swiglu_beta is None
+        and quant_info.swiglu_limit is None
+        and output_dtype == torch.bfloat16
+        and get_disagg().disaggregation_mode == "prefill"
+        and is_sm120()
+        and not _flashinfer_autotune_active()
+    ):
+        from sglang.kernels.ops.gemm.sm120_nvfp4_prefill_cudnn_moe import (
+            prefill_sm120_moe_cudnn_enabled,
+            run_prefill_sm120_cudnn_nvfp4_moe,
+        )
+
+        if prefill_sm120_moe_cudnn_enabled():
+            cudnn_out = run_prefill_sm120_cudnn_nvfp4_moe(
+                x=x,
+                x_sf=x_sf,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                w13_weight=quant_info.w13_weight,
+                w2_weight=quant_info.w2_weight,
+                quant_scales=quant_info.quant_scales,
+                ep_rank=runner_config.moe_ep_rank,
+                output=output,
+            )
+            if cudnn_out is not None:
+                return cudnn_out
+
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
@@ -462,6 +496,29 @@ def _run_flashinfer_cutlass(
 
             if flashinfer.__version__ == "0.7.4":
                 profile = _CP2_TAIL_PROFILE
+        if (
+            profile is None
+            and x.shape[0] >= 2048
+            and runner_config.moe_ep_size == 2
+            and runner_config.moe_tp_size == 1
+            and runner_config.is_gated
+            and not enable_alltoall
+            and quant_info.w13_weight.shape == (192, 4608, 2560)
+            and quant_info.w2_weight.shape == (192, 5120, 1152)
+            and get_disagg().disaggregation_mode == "prefill"
+            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+            and is_sm120()
+            and not _flashinfer_autotune_active()
+        ):
+            from sglang.kernels.ops.gemm.sm120_nvfp4_prefill_cudnn_moe import (
+                prefill_sm120_moe_cutlass_prefill_tactic_enabled,
+            )
+
+            if prefill_sm120_moe_cutlass_prefill_tactic_enabled():
+                import flashinfer
+
+                if flashinfer.__version__ == "0.7.4":
+                    profile = [14, 31]
     output = flashinfer_cutlass_fused_moe(
         **({"profile_ids": profile} if profile is not None else {}),
         output=output,
