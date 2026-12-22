@@ -483,6 +483,51 @@ def fp4_index_logits_decode(
 
 
 @triton.jit
+def _fp4_index_candidate_kernel(
+    q_ptr, w_ptr, slots_ptr, req_ptr, lens_ptr, table_ptr, blocks_ptr, out_ptr,
+    capacity, page_size, row_stride, req_stride, stride_qb, stride_qh, stride_wb,
+    H: tl.constexpr, HALF_D: tl.constexpr, BLOCK_L: tl.constexpr, N: tl.constexpr,
+):
+    if H > 1:
+        tl.assume(stride_qh == HALF_D * 2)
+    b = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)
+    # Preserve the source order, including ties and an incomplete newest block
+    # anywhere in the row. A compact column is not a causal position.
+    block = tl.load(blocks_ptr + b * N + col // 8)
+    logical = block * 8 + col % 8
+    length = tl.minimum(tl.load(lens_ptr + b), capacity)
+    req = tl.load(req_ptr + b).to(tl.int64)
+    valid = (block >= 0) & (logical < length) & (req >= 0)
+    slot = tl.load(slots_ptr + req * req_stride + logical, valid, 0).to(tl.int64)
+    logit = _fp4_index_logits_tile(
+        q_ptr, w_ptr, table_ptr, b, slot, valid & (slot >= 0), page_size, row_stride,
+        stride_qb, stride_qh, stride_wb, H, HALF_D,
+    )
+    tl.store(out_ptr + b * (N * 8) + col, logit)
+
+
+def fp4_index_candidate_logits(q, weights, slots, lens, table, req, blocks, capacity):
+    """SM120 C1 verify. Output has exactly the order of topk_among_blocks' gather."""
+    rows, heads, dim = q.shape
+    assert q.dtype == torch.bfloat16 and dim == INDEX_HEAD_DIM
+    assert blocks.shape == (rows, 2048) and blocks.dtype == torch.int32
+    assert slots.stride(1) == 1 and 0 < capacity <= slots.shape[1]
+    assert table.dtype == torch.uint8 and table.ndim == 2 and table.stride(1) == 1
+    q = q.contiguous()
+    weights = weights.to(torch.bfloat16).contiguous()
+    width = blocks.shape[1] * 8
+    out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    _fp4_index_candidate_kernel[(rows, width // 64)](
+        q, weights, slots, req.contiguous(), lens.to(torch.int64).contiguous(),
+        table, blocks.contiguous(), out, capacity, table.shape[1] // INDEX_K_SLOT_BYTES,
+        table.stride(0), slots.stride(0), q.stride(0), q.stride(1), weights.stride(0),
+        H=heads, HALF_D=INDEX_HEAD_DIM // 2, BLOCK_L=64, N=blocks.shape[1], num_warps=4,
+    )
+    return out
+
+
+@triton.jit
 def _fp4_index_logits_paged_kernel(
     q_ptr,
     w_ptr,

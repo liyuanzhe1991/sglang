@@ -69,8 +69,9 @@ def _write_c1(
 
 
 def gather(scores, blocks, lens):
-    candidates = scores.new_empty((12, 16384))
-    _gather_c1[(12, 32)](
+    rows = scores.shape[0]
+    candidates = scores.new_empty((rows, 16384))
+    _gather_c1[(rows, 32)](
         scores,
         blocks,
         lens,
@@ -93,7 +94,7 @@ def write(picks, values, blocks, lens, req, table, pages, *, audit=False):
         else None
     )
     ordered = torch.empty_like(raw) if audit else None
-    _write_c1[(12,)](
+    _write_c1[(picks.shape[0],)](
         picks,
         values,
         blocks,

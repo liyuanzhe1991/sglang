@@ -2,9 +2,34 @@
 import dataclasses
 import os
 
-ENABLED = os.getenv("AX41_D_UNIFIED") == "1"
+ENABLED = os.getenv("AX41_D_UNIFIED") == "1" or os.getenv("AX41_B3_MIXED") == "1"
 NARROW = os.getenv("AX41_C1_WIDTH32") == "1"
 WRITE = os.getenv("AX41_C1_WRITE") == "1"
+WRITE18 = os.getenv("AX41_C1_WRITE18", "1" if WRITE else "0") == "1"
+COMPACT = os.getenv("AX41_C1_COMPACT", "1" if ENABLED else "0") == "1"
+HEAD_48_24 = os.getenv("AX41_B3_HEAD_48_24", "1" if ENABLED else "0") == "1"
+MLA_CPB5 = os.getenv("AX41_B3_MLA_CPB5", "0") == "1"
+# Static serving (real PD / non-simulated decode) uses the existing bounded 32K
+# full graphs on full BS2/BS3 steps even without a prior EXTEND step.
+STATIC_C1 = os.getenv("AX41_B3_STATIC_C1", "1" if (ENABLED and NARROW) else "0") == "1"
+
+FLAGS = (
+    ENABLED,
+    NARROW,
+    WRITE,
+    WRITE18,
+    COMPACT,
+    HEAD_48_24,
+    MLA_CPB5,
+    STATIC_C1,
+    os.getenv("AX41_HEAD_TP4") == "1",
+    os.getenv("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1",
+    os.getenv("SGLANG_RAGGED_VERIFY_MODE"),
+    os.getenv("AX41_DECODE_PROJ"),
+    os.getenv("AX41_U375_STAMPS"),
+)
+
+SIZES = (1, 2, 3)
 WIDTH = {"draft": 5, "target": 6}
 ATTENTION = {"draft": (None,), "target": ("candidate_filtered", "candidate_unfiltered")}
 runners, keys, parent = {}, {}, set()
@@ -12,10 +37,21 @@ topology_ok = False
 capturing = None
 
 
+def _active_sizes():
+    """Return captured batch sizes supported by both runners (always includes 1, 2; includes 3 when captured)."""
+    if len(runners) != 2:
+        return ()
+    if all(3 in runners[r].capture_bs for r in ("draft", "target")):
+        return (1, 2, 3)
+    if all({1, 2}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
+        return (1, 2)
+    return ()
+
+
 def validate_topology(rows):
     if len(rows) != 16 or [row[0] for row in rows] != list(range(16)):
         return False
-    if any(flags != (ENABLED, NARROW, WRITE) for _, _, _, _, flags in rows):
+    if any(flags != FLAGS for _, _, _, _, flags in rows):
         return False
     if len({row[3] for row in rows}) != 16 or len({row[1] for row in rows}) != 2:
         return False
@@ -41,7 +77,14 @@ def init(head, parallel, weight):
     group = parallel.tp_group.cpu_group
     assert dist.get_backend(group) == "gloo"
     assert dist.get_process_group_ranks(group) == list(range(16))
-    flags = (ENABLED, NARROW, WRITE)
+    flags = FLAGS
+    # Single CPU agreement across all ranks before any conditional NCCL captures.
+    modes = [None] * 16
+    dist.all_gather_object(modes, flags, group=group)
+    if any(m != flags for m in modes):
+        raise RuntimeError(f"Inconsistent decode graph flags: {modes}")
+    if not ENABLED:
+        return
     uid = str(torch.cuda.get_device_properties(weight.device).uuid).lower().replace("gpu-", "").replace("-", "")
     rows = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=uuid,pci.bus_id", "--format=csv,noheader"],
@@ -54,8 +97,8 @@ def init(head, parallel, weight):
     dist.all_gather_object(gathered, local, group=group)
     if not validate_topology(gathered):
         raise RuntimeError(f"TP4 groups or graph flags disagree: {gathered}")
-    if ENABLED and not (
-        NARROW and WRITE and decodeproj.SETTING == "ab" and not decodeproj.installed
+    if not (
+        NARROW and decodeproj.SETTING == "ab" and not decodeproj.installed
         and os.getenv("AX41_U375_STAMPS") == "0"
         and os.getenv("SGLANG_RAGGED_VERIFY_MODE") == "static"
         and parallel.moe_ep_size == parallel.attn_dp_size == 16
@@ -68,49 +111,77 @@ def init(head, parallel, weight):
 
 
 def labels(role, size, attention):
-    groups = ["group"] + (["half"] if size == 2 else [])
+    # A group's head alone can shrink. The EP/attention shapes remain global.
+    groups = ["group"] + [f"bs{n}" for n in range(1, size)]
     if role == "draft":
         return [*groups, "empty"]
     prefix = "direct_" if attention == "candidate_filtered" else ""
     return [prefix + g for g in groups] + ["idle_" + g for g in groups] + ["idle_empty"]
 
 
+def expected_c1(rows, width, compact):
+    return [[20, rows, width, 6, "direct"]] + [
+        [layer, rows, 16384, 6, "direct_compact"] if compact
+        else [layer, rows, width, 6, "direct"]
+        for layer in (24, 28, 32, 36)
+    ]
+
+
 def ready():
     """Only complete, registered static graph families can join a collective."""
     if not topology_ok or len(runners) != 2:
+        return False
+    sizes = _active_sizes()
+    if not sizes:
         return False
     for role, variants in ATTENTION.items():
         runner = runners.get(role)
         if runner is None or runner.ragged_verify_mode or runner.captured_req_width != WIDTH[role]:
             return False
-        for size in (1, 2):
+        if not set(sizes).issubset(runner.capture_bs):
+            return False
+        for size in sizes:
             for attn in variants:
-                names = labels(role, size, attn)
-                for name in names:
+                for name in labels(role, size, attn):
                     key = keys.get((role, size, attn, name))
                     if key is None or not runner.backend.can_run(None, key):
                         return False
-    expected = {("draft", "head_single", None), ("target", "single_swa256", "candidate_filtered"),
-                ("target", "single_swa256", "candidate_unfiltered")}
+    full_sizes = tuple(s for s in sizes if s in (2, 3))
+    expected = {
+        (size, role, name, attn)
+        for size in full_sizes
+        for role, name, attn in (
+            ("draft", "head_single", None),
+            ("target", "single_swa256", "candidate_filtered"),
+            ("target", "single_swa256", "candidate_unfiltered"),
+        )
+    }
     if NARROW:
-        expected.update(("target", v, "candidate_filtered") for v in ("single_swa256_32k", "shadow_32k"))
-    return {(role, k.variant_label, k.attention_variant) for role,k in parent if k.size == 2} == expected and all(
+        for size in full_sizes:
+            expected.add((size, "target", "single_swa256_32k", "candidate_filtered"))
+        shadow_size = 3 if 3 in full_sizes else 2
+        expected.add((shadow_size, "target", "shadow_32k", "candidate_filtered"))
+    return {(k.size, role, k.variant_label, k.attention_variant) for role, k in parent if k.size in full_sizes} == expected and all(
         runners[role].backend.can_run(None, key) for role, key in parent
     )
 
 
 def vote(batch, n, eligible):
-    """Column 13 low bits are 0 (reject), 1 (idle), 2 (active). No ID-derived rules."""
+    """Column 13 low bits are 0 (reject), 1 (idle), 2 (active). Bit 30 carries M18 CPB5 vote."""
     if not eligible or not ready():
         return 0
+    sizes = _active_sizes()
     if batch is None:
         return int(n == 0)
     if batch.replace_embeds is not None or len(batch.reqs) != n:
         return 0
     if batch.forward_mode.is_idle():
         return int(n == 0)
-    if not batch.forward_mode.is_decode() or n not in (1, 2):
+    if not batch.forward_mode.is_decode() or n not in sizes:
         return 0
+    if MLA_CPB5 and n == 3:
+        from sglang.kernels.ops.attention import b3att18
+        return 2 | b3att18.vote_bit(batch, n, runners.get("target"))
     return 2
 
 
@@ -121,23 +192,34 @@ def plan(info, rank):
             or info.is_extend_in_batch or info.any_health_check or info.any_shutting_down
             or info.tp0_info_cpu is None):
         return None
+    sizes = _active_sizes() or SIZES
     counts = info.global_num_tokens
-    if len(counts) != 16 or max(counts) not in (1, 2) or min(counts) < 0:
+    if len(counts) != 16 or max(counts) not in sizes or min(counts) < 0:
         return None
-    votes = info.tp0_info_cpu[:, 13].tolist()
-    if len(votes) != 16 or votes[0] < 0:
+    raw = info.tp0_info_cpu[:, 13].tolist()
+    if len(raw) != 16:
         return None
-    setting, votes[0] = divmod(votes[0], 4)
+    cpb_mask = 1 << 30
+    votes = [v & ~cpb_mask for v in raw]
+    if votes[0] < 0:
+        return None
+    votes[0] %= 4
     if votes != [2 if n else 1 for n in counts]:
         return None
-    full = min(counts) == 2
     size = max(counts)
+    full = min(counts) == size and size in (2, 3)
     local = counts[rank]
     start = rank // 4 * 4
     width = max(counts[start : start + 4])
-    return dict(full=full, size=size, local=local, start=start, head=width,
-                label="empty" if not width else "half" if width < size else "group",
-                skip=not local)
+    return dict(
+        full=full,
+        size=size,
+        local=local,
+        start=start,
+        head=width,
+        label="empty" if not width else f"bs{width}" if width < size else "group",
+        skip=not local,
+    )
 
 
 def select(p, role, attn):
@@ -154,11 +236,13 @@ def head_rows(name, rows, role):
     name = name.removeprefix("idle_").removeprefix("direct_")
     if name == "empty":
         return 0
-    if name == "half":
-        assert rows == 2 * WIDTH[role]
-        return WIDTH[role]
+    if name in ("bs1", "bs2"):
+        count = int(name[-1]) * WIDTH[role]
+        assert 0 < count < rows
+        return count
     assert name == "group"
     return rows
+
 
 def skip_index(inputs):
     """Omit *both* candidate production and consumption on zero-local-row targets."""
@@ -174,7 +258,7 @@ def idle_attention():
 
 
 def extra(head, runner, key, run_once, hook, n):
-    """All ranks capture the same key set in the same order. Direct C1 stays full width."""
+    """All ranks capture the same keys. Mixed C1 always keeps the full logical range."""
     global capturing
     from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
     from sglang.srt.models import decodeproj
@@ -193,6 +277,7 @@ def extra(head, runner, key, run_once, hook, n):
         and runner.captured_req_width == WIDTH[role] and scoring._C1_REQUESTED
     ):
         raise RuntimeError(f"Unsupported unified static graph {role} {key}")
+    assert n == key.size * WIDTH[role] and key.size in SIZES
     existing = runners.setdefault(role, runner)
     if existing is not runner:
         raise RuntimeError(f"Mismatched runner for role {role}")
@@ -201,9 +286,12 @@ def extra(head, runner, key, run_once, hook, n):
         try:
             capturing = name
             head.capture = role
+            head.capture_rows = n
             head.called.clear()
             decodeproj.begin("single_swa256" if role == "target" else "head_single")
             scoring._DIRECT_C1 = name.startswith("direct_")
+            scoring._C1_COMPACT = COMPACT and scoring._DIRECT_C1
+            scoring._C1_ROWS = n if scoring._DIRECT_C1 else None
             assert not scoring._C1_WIDTH32 and not scoring.c1shadow.enabled
             scoring._c1_trace = []
             runner.backend.capture_one(candidate, run_once, capture_inputs=None, post_warmup_hook=hook)
@@ -211,15 +299,27 @@ def extra(head, runner, key, run_once, hook, n):
             if idle_attention():
                 assert not scoring._c1_trace
             if scoring._DIRECT_C1:
-                assert scoring._c1_trace == [[i, n, 1048843, 6, "direct"] for i in (20,24,28,32,36)]
+                assert scoring._c1_trace == expected_c1(n, 1048843, scoring._C1_COMPACT)
+            m = head_rows(name, n, role)
+            head._emit(
+                "mixed_capture",
+                role=role,
+                key=str(candidate),
+                rows=n,
+                head_rows=m,
+                head_parts=head.head_parts.get(m, 0),
+                c1=scoring._c1_trace,
+                projection_calls=decodeproj.check(),
+                swa_calls=decodeproj.swa_check(candidate, role),
+            )
             keys[role, key.size, attn, name] = candidate
-            decodeproj.check()
-            decodeproj.swa_check(candidate, role)
         finally:
             decodeproj.begin("head_tp4")
             scoring._c1_trace = None
             scoring._DIRECT_C1 = False
-            capturing = head.capture = None
+            scoring._C1_COMPACT = False
+            scoring._C1_ROWS = None
+            capturing = head.capture = head.capture_rows = None
 
 
 def replay(head, runner, key, batch):
@@ -228,13 +328,23 @@ def replay(head, runner, key, batch):
     assert role not in head.state and (role == "draft") == ("draft" not in head.state)
     rows = p["local"] * WIDTH[role]
     assert runner is runners[role] and runner.raw_num_token == rows
+    assert runner.raw_bs == batch.batch_size == p["local"] and not runner.ragged_verify_mode
+    assert runner.captured_req_width == WIDTH[role] and key.attention_variant in ATTENTION[role]
     assert key.size == p["size"] and key.logits_variant is None and key.variant_label is None
     assert bool(rows) != batch.forward_mode.is_idle()
     name = select(p, role, key.attention_variant)
     if role == "target":
         head.state["direct"] = bool(rows and key.attention_variant == "candidate_filtered")
+    assert head_rows(name, key.size * WIDTH[role], role) == p["head"] * WIDTH[role]
     key = keys[role, key.size, key.attention_variant, name]
     result = runner.backend.replay(key, batch)
-    entry = dict(key=str(key), rows=rows, size=key.size, variant=name)
+    entry = dict(
+        key=str(key),
+        rows=rows,
+        size=key.size,
+        variant=name,
+        head_rows=p["head"] * WIDTH[role],
+        padded_rows=key.size * WIDTH[role],
+    )
     head.state[role] = entry
     return result

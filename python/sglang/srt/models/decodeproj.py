@@ -38,6 +38,7 @@ def swa_check(key,role):
         assert not swa_calls
         return []
     assert len(swa_calls)==40, len(swa_calls)
+    assert all(v[0] == 6*key.size and v[1] == v[3] == 256 for v in swa_calls)
     if key.variant_label == "check_swa256":
         assert len(shadow)==40
         shadow_graphs[key] = list(shadow)
@@ -59,7 +60,7 @@ installed = set()
 
 
 def variants(role, key):
-    assert key.size == 2 and SETTING == "ab"
+    assert key.size in (2, 3) and SETTING == "ab"
     if role == "draft":
         return ("head_single",)
     if role == "target":

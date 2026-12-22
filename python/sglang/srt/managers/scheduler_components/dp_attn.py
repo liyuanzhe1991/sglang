@@ -376,18 +376,22 @@ def _update_gather_batch(
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
+    batch.cpb5_ok = False
     if dplocal.ENABLED:
         p = None if skip_global_metadata else dplocal.plan(mlp_sync_info, get_parallel().tp_rank)
         batch.dp_local = p
         batch.head_tp4 = bool(p and p["head"])
         batch.direct_c1 = False
+        if dplocal.MLA_CPB5 and p and mlp_sync_info.tp0_info_cpu is not None:
+            from sglang.kernels.ops.attention import b3att18
+            batch.cpb5_ok = b3att18.choose(p, mlp_sync_info.tp0_info_cpu[:, 13].tolist())
     else:
         # Decide from the same all-rank metadata, before local-only count truncation.
         batch.head_tp4 = bool(
             not skip_global_metadata and mlp_sync_info.num_dp_ranks == 16
             and mlp_sync_info.can_run_decode_cuda_graph and mlp_sync_info.can_run_draft_cuda_graph
             and not mlp_sync_info.is_extend_in_batch and not mlp_sync_info.any_health_check
-            and mlp_sync_info.global_num_tokens == [2]*16
+            and mlp_sync_info.global_num_tokens in ([2]*16, [3]*16)
             and mlp_sync_info.tp0_info_cpu[:,13].min().item() > 0
             and mlp_sync_info.tp0_info_cpu[:,13].min().item() == mlp_sync_info.tp0_info_cpu[:,13].max().item()
         )
@@ -396,6 +400,8 @@ def _update_gather_batch(
     batch.sim_slot = 0
     if not skip_global_metadata and mlp_sync_info.is_extend_in_batch:
         value = mlp_sync_info.tp0_info_cpu[0, 13].item()
+        if dplocal.ENABLED:
+            value &= ~(1 << 30)
         setting = value // 4 if dplocal.ENABLED else max(0, -value)
         batch.sim_slot = setting // 16
         batch.c1_policy = (setting // 4) % 4
@@ -749,13 +755,16 @@ def prepare_mlp_sync_batch_raw(
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
         # The existing CPU column carries TP0's atomic setting and each rank's vote.
-        head_vote=((4 * _admit_mode() if parallel.tp_rank == 0 else 0) + dplocal.vote(
+        head_vote=((4 * _admit_mode() if parallel.tp_rank == 0 and not (
+            local_batch is not None and local_batch.forward_mode.is_decode()
+            and num_tokens in (2, 3) and len(local_batch.reqs) == num_tokens
+        ) else 0) + dplocal.vote(
             local_batch, num_tokens, device == "cpu" and not dwdp and not use_world_group
             and not skip_all_gather and require_mlp_tp_gather
             and draft_require_mlp_tp_gather is not False
             and parallel.attn_dp_rank == parallel.tp_rank,
         )) if dplocal.ENABLED else (1 if local_batch is not None and local_batch.forward_mode.is_decode()
-                   and num_tokens == 2 and len(local_batch.reqs)==num_tokens else
+                   and num_tokens in (2, 3) and len(local_batch.reqs)==num_tokens else
                    -_admit_mode() if parallel.tp_rank == 0 else 0),
     )
 

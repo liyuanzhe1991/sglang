@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SI
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     finish_paged_indexer_topk,
     flat_selection_slots,
+    fp4_index_candidate_logits,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
 
 # Set only while capturing the bounded K5 verification graph.
 _C1_WIDTH32 = False
+_C1_COMPACT = False  # Only enabled while capturing eligible filtered graphs.
+_C1_ROWS = None
 _C1_LIMIT = 32768
 
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
@@ -411,8 +414,9 @@ class DecodeScores(msgspec.Struct, frozen=True):
     lmax: int
     lens: torch.Tensor  # [bs]
     slots: Optional[torch.Tensor]  # [bs, lmax] unless C1 uses the request table
-    scores: torch.Tensor  # [bs, lmax]
+    scores: torch.Tensor  # [bs, lmax] or [bs, 2048 * 8] in source block order
     req_to_token: Optional[torch.Tensor] = None
+    compact: bool = False  # lmax is always the original logical capacity.
 
 
 def prefill_requests(
@@ -567,6 +571,7 @@ def decode_scores(
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
     compute_topk_plan: bool = True,
+    candidate_blocks: Optional[torch.Tensor] = None,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
     pool = token_to_kv_pool
@@ -622,12 +627,29 @@ def decode_scores(
     inputs.reset_outputs()
     if (
         _DIRECT_C1 and get_platform().is_sm120 and inputs.is_verify
-        and ratio == 1 and metadata.rows_per_request == 6 and bs in (6, 12)
+        and ratio == 1 and metadata.rows_per_request == 6
+        and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (6, 12, 18)
         and candidate_mask is None and req_to_token.stride(1) == 1
     ):
         # Keep the full request table and page metadata for all other users.
-        if _C1_WIDTH32 and bs == 12 and (indexer.is_candidate_source or indexer.uses_candidates):
+        if _C1_WIDTH32 and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (12, 18) and (
+            indexer.is_candidate_source or indexer.uses_candidates
+        ):
             lmax = min(lmax, _C1_LIMIT)
+        if (
+            _C1_COMPACT and candidate_blocks is not None and not c1shadow.enabled
+            and inputs.layer_id in (24, 28, 32, 36) and indexer.uses_candidates
+            and candidate_blocks.shape == (bs, 2048)
+        ):
+            scores = fp4_index_candidate_logits(
+                q, weights, req_to_token, lens, table, req, candidate_blocks, lmax
+            )
+            if _c1_trace is not None and torch.cuda.is_current_stream_capturing():
+                _c1_trace.append([inputs.layer_id, bs, scores.shape[1], 6, "direct_compact"])
+            return DecodeScores(
+                bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores,
+                req_to_token=req_to_token, compact=True,
+            )
         scores = fp4_index_logits_decode(
             q, weights, req_to_token, lens, table, table.shape[1] // 68,
             req=req, lmax=lmax,
@@ -675,16 +697,26 @@ def select_decode(
 
 
 _C1_WRITE = os.environ.get("AX41_C1_WRITE") == "1"
+_C1_WRITE18 = False  # Enabled during bounded 18-row capture (AX41_C1_WRITE18=1 or AX41_C1_WRITE=1).
+_c1_write_trace = None
 
 
 def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     """Only the existing direct, bounded K5 capture may select this path."""
-    if not (_C1_WRITE and _C1_WIDTH32 and _DIRECT_C1 and d.slots is None):
+    rows = d.bs
+    enabled = (rows == 12 and _C1_WRITE) or (rows == 18 and _C1_WRITE18)
+    if not (
+        enabled
+        and (_C1_ROWS is None or rows == _C1_ROWS)
+        and _C1_WIDTH32
+        and _DIRECT_C1
+        and d.slots is None
+    ):
         return False
     req, table, out = inputs.req_rows, d.req_to_token, inputs.out_page_indices
+    expected_cols = 16384 if (d.compact and blocks is not None) else 32768
     if not (
         d.lmax == 32768
-        and d.bs == 12
         and inputs.is_verify
         and inputs.compress_ratio == 1
         and inputs.paged_metadata.rows_per_request == 6
@@ -692,17 +724,17 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
         and d.scores.is_cuda
         and get_platform().is_sm120
         and d.scores.dtype == torch.float32
-        and d.scores.shape == (12, 32768)
+        and d.scores.shape == (rows, expected_cols)
         and d.scores.stride(1) == 1
         and table is not None
         and table.ndim == 2
         and table.shape[1] >= 32768
         and table.dtype == torch.int32
         and table.stride(1) == 1
-        and req.shape == d.lens.shape == (12,)
+        and req.shape == d.lens.shape == (rows,)
         and req.dtype in (torch.int32, torch.int64)
         and d.lens.dtype in (torch.int32, torch.int64)
-        and out.shape == (12, 512)
+        and out.shape == (rows, 512)
         and out.dtype == torch.int32
         and all(t.device == d.scores.device for t in (req, table, out, d.lens))
     ):
@@ -714,17 +746,36 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     if blocks is not None:
         if not (
             inputs.indexer.uses_candidates
+            and (
+                rows != 18
+                or (
+                    inputs.layer_id in (24, 28, 32, 36)
+                    and not inputs.indexer.is_candidate_source
+                )
+            )
             and block_size == 8
-            and blocks.shape == (12, 2048)
+            and blocks.shape == (rows, 2048)
             and blocks.stride(1) == 1
             and blocks.dtype == torch.int32
             and blocks.device == d.scores.device
         ):
             return False
-        candidates = c1_write.gather(d.scores, blocks, d.lens)
+        candidates = (
+            d.scores if d.compact else c1_write.gather(d.scores, blocks, d.lens)
+        )
         values, idx = candidates.topk(512, dim=-1, sorted=False)
     elif not (
-        idx.shape == (12, 512)
+        not d.compact
+        and (
+            rows != 18
+            or (
+                inputs.layer_id == 20
+                and inputs.indexer.is_candidate_source
+                and not inputs.indexer.uses_candidates
+            )
+        )
+        and idx is not None
+        and idx.shape == (rows, 512)
         and idx.dtype == torch.int64
         and idx.device == d.scores.device
     ):
@@ -734,7 +785,13 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     raw, ordered = c1_write.write(
         idx, values, blocks, d.lens, req, table, out, audit=audit
     )
+    if _c1_write_trace is not None and torch.cuda.is_current_stream_capturing():
+        _c1_write_trace.append([inputs.layer_id, rows, "direct" if blocks is None else "map"])
     if audit:
+        if rows == 18:
+            # Compare the pages actually produced by the timed specialization.
+            out.fill_(-1)
+            c1_write.write(idx, values, blocks, d.lens, req, table, out, audit=False)
         c1shadow.indices(inputs, raw, ordered)
     return True
 

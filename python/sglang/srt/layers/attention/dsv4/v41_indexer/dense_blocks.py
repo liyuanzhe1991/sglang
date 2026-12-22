@@ -133,6 +133,13 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
+            candidate_blocks=(
+                published.blocks
+                if published is not None
+                and self.block_size == 8
+                and self.topk_blocks == 2048
+                else None
+            ),
         )
         if d is None:
             return
@@ -144,9 +151,12 @@ class DenseBlocksBackend:
         if _try_c1_write(inputs, d, blocks=published.blocks, block_size=self.block_size):
             return
         k = min(inputs.indexer.index_topk, d.lmax)
-        idx = topk_among_blocks(
-            d.scores, d.lens, published.blocks, k, block_size=self.block_size
-        )
+        if d.compact:
+            idx = candidate_topk(d.scores, published.blocks, k, self.block_size)
+        else:
+            idx = topk_among_blocks(
+                d.scores, d.lens, published.blocks, k, block_size=self.block_size
+            )
         write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
 
     # ---------- DeepGEMM: flattened-K scores ----------
