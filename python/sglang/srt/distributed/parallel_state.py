@@ -327,6 +327,11 @@ class GroupCoordinator:
         # Joiner group ranks are local; shift them into global rank space.
         if rank_offset > 0:
             group_ranks = [[r + rank_offset for r in ranks] for ranks in group_ranks]
+        assert torch_distributed_backend == "gloo"
+        use_pynccl = False
+        use_custom_allreduce = False
+        use_mscclpp = False
+        use_torch_symm_mem_all_reduce = False
         self.local_rank = local_rank
         self.device_group = None
         self.cpu_group = None
@@ -494,7 +499,7 @@ class GroupCoordinator:
             eligible_group,
         )
 
-        if eligible_group(
+        if torch_distributed_backend == "nccl" and eligible_group(
             group_name=group_name,
             world_size=self.world_size,
             deterministic=self._deterministic_collectives_enabled(),
@@ -1092,6 +1097,10 @@ class GroupCoordinator:
         return out
 
     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+        if self.world_size == 2 and input_.is_cuda:
+            from sglang.srt import fold_pair
+            fold_pair.pair.run(self.ranks, "ar", input_, input_)
+            return None
         pynccl_comm = self.get_available_pynccl_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
@@ -1157,6 +1166,10 @@ class GroupCoordinator:
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.reduce_scatter(output, input)
         else:
+            if self.world_size == 2 and input.is_cuda:
+                from sglang.srt import fold_pair
+                fold_pair.pair.run(self.ranks, "rs", output, input)
+                return output
             reduce_scatter_single(output, input, group=self.device_group)
         return output
 
@@ -1233,6 +1246,10 @@ class GroupCoordinator:
         return True
 
     def _all_to_all_single(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        if self.world_size == 2 and input.is_cuda:
+            from sglang.srt import fold_pair
+            fold_pair.pair.run(self.ranks, "a2a", output, input)
+            return None
         # pynccl path keeps the a2a exchange CUDA-graph-capturable (DCP a2a backend).
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and not pynccl_comm.disabled:
@@ -1315,6 +1332,10 @@ class GroupCoordinator:
             return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if self.world_size == 2 and input.is_cuda:
+            from sglang.srt import fold_pair
+            fold_pair.pair.run(self.ranks, "ag", output, input)
+            return None
         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
         # Aiter's should_custom_ag still owns shape/layout validation:
         # 16B alignment, weak-contiguous, supported topology, and per-rank
@@ -1835,6 +1856,11 @@ class GroupCoordinator:
         assert isinstance(tensor_dict, dict), (
             f"Expecting a dictionary, got {type(tensor_dict)}"
         )
+        if tensor_dict.get("__msg_type__") == "proxy":
+            from sglang.srt import fold_ipc
+            assert self.world_size == 8 and all_gather_size == 1
+            meta = fold_ipc.put(tensor_dict,self.ranks[dst])
+            return self.send_object([(fold_ipc.KEY,meta)],dst=dst,async_send=async_send)
         metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
         # Note: While switching to Device-to-Device (D2D) would introduce an extra
         # Device-to-Host (D2H) memory copy overhead for serialization, our benchmarks
@@ -1856,6 +1882,8 @@ class GroupCoordinator:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
             comm_group = metadata_group if tensor.is_cpu else group
+            from sglang.srt.fold_test import staged
+            tensor = staged(tensor,comm_group)
             work = send_func(tensor, self.ranks[dst], group=comm_group)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
@@ -1886,6 +1914,10 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         recv_metadata_list = self.recv_object(src=src)
+        from sglang.srt import fold_ipc
+        if len(recv_metadata_list)==1 and recv_metadata_list[0][0]==fold_ipc.KEY:
+            assert self.world_size == 8 and all_gather_size == 1
+            return fold_ipc.get(recv_metadata_list[0][1],self.ranks[src])
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -1907,10 +1939,8 @@ class GroupCoordinator:
 
                 # We have to use irecv here to make it work for both isend and send.
                 comm_group = metadata_group if tensor.is_cpu else group
-                work = torch.distributed.irecv(
-                    tensor, src=self.ranks[src], group=comm_group
-                )
-                work.wait()
+                from sglang.srt.fold_test import received
+                received(tensor,comm_group,self.ranks[src])
 
                 if use_all_gather:
                     tensor = all_gather_group.all_gather(tensor, dim=0)

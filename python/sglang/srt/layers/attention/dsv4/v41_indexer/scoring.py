@@ -5,6 +5,8 @@ a selection back into pool slots."""
 from __future__ import annotations
 
 import itertools
+from . import c1shadow
+import os
 from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 
 import msgspec
@@ -36,9 +38,16 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
+# Set only while capturing the bounded K5 verification graph.
+_C1_WIDTH32 = False
+_C1_LIMIT = 32768
+
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+_C1_REQUESTED = os.environ.get("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1"
+_DIRECT_C1 = False  # The isolated harness enables this only for its paired capture.
+_c1_trace = None
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -401,8 +410,9 @@ class DecodeScores(msgspec.Struct, frozen=True):
     bs: int
     lmax: int
     lens: torch.Tensor  # [bs]
-    slots: torch.Tensor  # [bs, lmax]
+    slots: Optional[torch.Tensor]  # [bs, lmax] unless C1 uses the request table
     scores: torch.Tensor  # [bs, lmax]
+    req_to_token: Optional[torch.Tensor] = None
 
 
 def prefill_requests(
@@ -610,6 +620,25 @@ def decode_scores(
             has_candidate_mask=candidate_mask is not None,
         )
     inputs.reset_outputs()
+    if (
+        _DIRECT_C1 and get_platform().is_sm120 and inputs.is_verify
+        and ratio == 1 and metadata.rows_per_request == 6 and bs in (6, 12)
+        and candidate_mask is None and req_to_token.stride(1) == 1
+    ):
+        # Keep the full request table and page metadata for all other users.
+        if _C1_WIDTH32 and bs == 12 and (indexer.is_candidate_source or indexer.uses_candidates):
+            lmax = min(lmax, _C1_LIMIT)
+        scores = fp4_index_logits_decode(
+            q, weights, req_to_token, lens, table, table.shape[1] // 68,
+            req=req, lmax=lmax,
+        )
+        if c1shadow.enabled:
+            c1shadow.score(inputs, q, weights, table, req_to_token, lens, scores)
+        if _c1_trace is not None and torch.cuda.is_current_stream_capturing():
+            _c1_trace.append([inputs.layer_id, bs, lmax, metadata.rows_per_request, "direct"])
+        return DecodeScores(
+            bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores, req_to_token=req_to_token
+        )
     j = torch.arange(lmax, device=pos.device)
     valid = j[None, :] < lens[:, None]
     slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
@@ -617,6 +646,8 @@ def decode_scores(
     scores = fp4_index_logits_decode(
         q, weights, slots, lens, table, table.shape[1] // 68
     )
+    if _c1_trace is not None and torch.cuda.is_current_stream_capturing():
+        _c1_trace.append([inputs.layer_id, bs, lmax, metadata.rows_per_request, "original"])
     return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
 
 
@@ -643,10 +674,84 @@ def select_decode(
         write_decode(inputs, d, d.scores.topk(k, dim=-1, sorted=False).indices)
 
 
+_C1_WRITE = os.environ.get("AX41_C1_WRITE") == "1"
+
+
+def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
+    """Only the existing direct, bounded K5 capture may select this path."""
+    if not (_C1_WRITE and _C1_WIDTH32 and _DIRECT_C1 and d.slots is None):
+        return False
+    req, table, out = inputs.req_rows, d.req_to_token, inputs.out_page_indices
+    if not (
+        d.lmax == 32768
+        and d.bs == 12
+        and inputs.is_verify
+        and inputs.compress_ratio == 1
+        and inputs.paged_metadata.rows_per_request == 6
+        and inputs.indexer.index_topk == 512
+        and d.scores.is_cuda
+        and get_platform().is_sm120
+        and d.scores.dtype == torch.float32
+        and d.scores.shape == (12, 32768)
+        and d.scores.stride(1) == 1
+        and table is not None
+        and table.ndim == 2
+        and table.shape[1] >= 32768
+        and table.dtype == torch.int32
+        and table.stride(1) == 1
+        and req.shape == d.lens.shape == (12,)
+        and req.dtype in (torch.int32, torch.int64)
+        and d.lens.dtype in (torch.int32, torch.int64)
+        and out.shape == (12, 512)
+        and out.dtype == torch.int32
+        and all(t.device == d.scores.device for t in (req, table, out, d.lens))
+    ):
+        return False
+
+    from sglang.kernels.ops.attention.dsv4 import c1_write
+
+    values = None
+    if blocks is not None:
+        if not (
+            inputs.indexer.uses_candidates
+            and block_size == 8
+            and blocks.shape == (12, 2048)
+            and blocks.stride(1) == 1
+            and blocks.dtype == torch.int32
+            and blocks.device == d.scores.device
+        ):
+            return False
+        candidates = c1_write.gather(d.scores, blocks, d.lens)
+        values, idx = candidates.topk(512, dim=-1, sorted=False)
+    elif not (
+        idx.shape == (12, 512)
+        and idx.dtype == torch.int64
+        and idx.device == d.scores.device
+    ):
+        return False
+
+    audit = c1shadow.enabled
+    raw, ordered = c1_write.write(
+        idx, values, blocks, d.lens, req, table, out, audit=audit
+    )
+    if audit:
+        c1shadow.indices(inputs, raw, ordered)
+    return True
+
+
 def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> None:
+    if _try_c1_write(inputs, d, idx):
+        return
     k = idx.shape[1]
+    raw_idx = idx
     idx = idx.sort(dim=-1).values
     reach = idx < d.lens[:, None]
-    inputs.out_page_indices[: d.bs, :k] = torch.where(
-        reach, d.slots.gather(1, idx.clamp_max(d.lmax - 1)), -1
-    ).to(torch.int32)
+    columns = idx.clamp_max(d.lmax - 1)
+    if d.slots is None:
+        # For C1 the request table already holds physical index-K slots.
+        pages = d.req_to_token[inputs.req_rows[:, None], columns]
+    else:
+        pages = d.slots.gather(1, columns)
+    inputs.out_page_indices[: d.bs, :k] = torch.where(reach, pages, -1).to(torch.int32)
+    if c1shadow.enabled and d.slots is None:
+        c1shadow.indices(inputs, raw_idx, idx)

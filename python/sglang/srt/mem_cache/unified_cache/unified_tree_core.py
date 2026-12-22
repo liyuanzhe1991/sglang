@@ -1439,8 +1439,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        # Keep the full key while walking. Only the committed leaf needs a
+        # separate suffix, including its boundary token in bigram mode.
+        offset = state.total_prefix_length
+        child_key = (
+            key.child_key_at(offset, self.page_size) if offset < len(key) else None
+        )
         if child_key not in state.node.children:
+            if offset:
+                state.key = key[offset:]
             state.phase = _InsertPhase.COMMIT
             return
         step_actions = state.pending_actions
@@ -1448,7 +1455,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1545,7 +1552,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0

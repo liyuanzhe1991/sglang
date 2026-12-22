@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 
 import torch
+from sglang.srt import cp2_ag
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
@@ -38,15 +39,78 @@ from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
+CP_FP4_MOE_AG = get_bool_env_var("SGLANG_CP_FP4_MOE_AG")
+_cp_fp4_moe_ag_active = False
+
+
+def is_cp_fp4_moe_ag_active() -> bool:
+    return _cp_fp4_moe_ag_active
+
+
+@contextmanager
+def _cp_fp4_moe_ag_scope(active: bool):
+    global _cp_fp4_moe_ag_active
+    if not active:
+        yield
+        return
+    prev = _cp_fp4_moe_ag_active
+    _cp_fp4_moe_ag_active = True
+    try:
+        yield
+    finally:
+        _cp_fp4_moe_ag_active = prev
 
 
 def shared_expert_runs_locally(moe):
     """Whether the replicated shared expert can run before the DP gather."""
     return (
         SHARED_EXPERT_LOCAL
-        and moe.shared_experts is not None
-        and moe._shared_expert_tp1
+        and getattr(moe, "shared_experts", None) is not None
+        and getattr(moe, "_shared_expert_tp1", False)
     )
+
+
+def _can_use_cp_fp4_moe_ag(
+    moe,
+    hidden_states: torch.Tensor,
+    forward_batch,
+    input_ids,
+    cp_return_contiguous: bool,
+    do_shared_local: bool,
+) -> bool:
+    if not (CP_FP4_MOE_AG and cp2_ag.mode in ("fp4","audit") and cp_return_contiguous):
+        return False
+    if getattr(moe, "shared_experts", None) is not None and not do_shared_local:
+        return False
+    if (
+        not hidden_states.is_cuda
+        or _is_hip
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.dim() != 2
+        or hidden_states.shape[1] % 16 != 0
+    ):
+        return False
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    if (
+        cp_size <= 1
+        or parallel.attn_dp_size != 1
+        or parallel.tp_size != cp_size
+        or parallel.tp_group.world_size != cp_size
+    ):
+        return False
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    per_rank = getattr(metadata, "per_rank_actual_token", None)
+    if (
+        per_rank is None
+        or len(per_rank) != cp_size
+        or per_rank[0] < 64
+        or any(r != per_rank[0] for r in per_rank)
+        or hidden_states.shape[0] != per_rank[0]
+    ):
+        return False
+    can_use = getattr(moe, "can_use_cp_fp4_moe_ag", None)
+    return bool(can_use is not None and can_use(input_ids, hidden_states.shape[0]))
 
 
 @contextmanager
@@ -102,6 +166,34 @@ def _attn_tp_all_gather_chunks(
 
 
 class MoeRowTransport(ComputeTransport):
+    cp_overlap_rs = get_bool_env_var("AX41_FOLD") and get_bool_env_var(
+        "SGLANG_EXPERIMENT_CP2_RS_SHARED"
+    )
+    _cp_shared_stream = None
+
+    def _reduce_with_shared(self, group, local, routed):
+        # Only the two CP ranks in the eager folded service use this path.
+        # The routed GEMMs and their final scaling have already been issued.
+        shared_fn, x = self._cp_deferred
+        main = torch.cuda.current_stream()
+        side = MoeRowTransport._cp_shared_stream
+        if side is None:
+            side = MoeRowTransport._cp_shared_stream = torch.cuda.Stream(device=x.device)
+        if side.device != main.device or side == main:
+            raise RuntimeError("unexpected CP shared-expert stream")
+        side.wait_stream(main)
+        x.record_stream(side)
+        try:
+            with torch.cuda.stream(side):
+                shared = shared_fn(x)
+                shared.record_stream(main)
+            # This path only exchanges bytes and performs the original BF16 sum.
+            # Keep every IPC event and slot on the same stream as the prior AG.
+            group.reduce_scatter_tensor(local, routed.contiguous())
+        finally:
+            main.wait_stream(side)
+        return shared
+
     def __init__(
         self,
         moe,
@@ -162,11 +254,47 @@ class MoeRowTransport(ComputeTransport):
         # A replicated shared expert can run on local rows before the gather;
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
-        do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
+        self._cp_deferred = None
+        _use_cp_fp4_ag = False
+        do_shared_local = (
+            (
+                _use_tp_moe_gather
+                and not getattr(moe, "_overlap_shared_experts", False)
+                and not getattr(moe, "_overlap_se_with_rs", False)
+            )
+            or (_use_cp and cp_return_contiguous and cp2_ag.mode != "base" and get_moe_a2a_backend().is_none())
+        ) and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
-                hidden_states = attn_cp_interleave_gather(hidden_states)
+                cp2_ag.hits[("local" if do_shared_local else "base",moe.layer_id,hidden_states.shape[0],hidden_states.shape[1]*hidden_states.element_size())]+=1
+                _use_cp_fp4_ag = _can_use_cp_fp4_moe_ag(
+                    moe,
+                    hidden_states,
+                    forward_batch,
+                    input_ids,
+                    cp_return_contiguous,
+                    do_shared_local,
+                )
+                if do_shared_local and hidden_states.shape[0] > 0:
+                    assert hidden_states.dtype == torch.bfloat16 and moe._shared_expert_tp1
+                    if (
+                        self.cp_overlap_rs
+                        and _use_cp_fp4_ag
+                        and cp2_ag.mode == "fp4"
+                        and get_parallel().attn_cp_size == 2
+                        and 0 <= moe.layer_id < 20
+                        and moe.shared_experts.is_replicated
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        # MoeTransport.prepare_output clears self.input before RS.
+                        self._cp_deferred = (moe._forward_shared_experts, hidden_states)
+                    else:
+                        _shared_local = moe._forward_shared_experts(hidden_states)
+                if _use_cp_fp4_ag:
+                    cp2_ag.validate_scale(moe)
+                else:
+                    hidden_states = attn_cp_interleave_gather(hidden_states)
             else:
                 assert (
                     moe_a2a_backend.is_deepep()
@@ -203,8 +331,13 @@ class MoeRowTransport(ComputeTransport):
                 input_ids = input_ids.tensor_split(s)[r].contiguous()
             if input_ids_global is not None:
                 input_ids_global = input_ids_global.tensor_split(s)[r].contiguous()
+        cp_routed_rows = (
+            hidden_states.shape[0] * get_parallel().attn_cp_size
+            if _use_cp_fp4_ag
+            else hidden_states.shape[0]
+        )
         gathered_rows = (
-            _every_row_routed(forward_batch, hidden_states.shape[0])
+            _every_row_routed(forward_batch, cp_routed_rows)
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )
@@ -213,6 +346,7 @@ class MoeRowTransport(ComputeTransport):
         self.batch = forward_batch
         self.cp_return_contiguous = cp_return_contiguous
         self._use_cp = _use_cp
+        self._use_cp_fp4_ag = _use_cp_fp4_ag
         self._use_tp_moe_gather = _use_tp_moe_gather
         self._use_tp_attn_a2a_scatter = _use_tp_attn_a2a_scatter
         self._use_reduce_scatterv = _use_reduce_scatterv
@@ -250,15 +384,25 @@ class MoeRowTransport(ComputeTransport):
                     local = hidden_states.new_empty(
                         (rows // cp_size, *hidden_states.shape[1:])
                     )
-                    parallel.tp_group.reduce_scatter_tensor(
-                        local, hidden_states.contiguous()
-                    )
+                    if self._cp_deferred is None:
+                        parallel.tp_group.reduce_scatter_tensor(
+                            local, hidden_states.contiguous()
+                        )
+                    else:
+                        _shared_local = self._reduce_with_shared(
+                            parallel.tp_group, local, hidden_states
+                        )
                     hidden_states = local
                 else:
+                    if self._cp_deferred is not None:
+                        raise RuntimeError("CP routed output cannot be scattered")
                     hidden_states = parallel.tp_group.all_reduce(hidden_states)
                     hidden_states = hidden_states.tensor_split(cp_size)[
                         parallel.attn_cp_rank
                     ].contiguous()
+                if _shared_local is not None:
+                    n = hidden_states.shape[0]
+                    hidden_states = hidden_states + _shared_local[:n]
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
@@ -306,6 +450,7 @@ class MoeRowTransport(ComputeTransport):
             get_forward().scoped(
                 mlp_reduce_scatter=self.mlp_reduce_scatter, defer_moe_finalize=False
             ),
+            _cp_fp4_moe_ag_scope(self._use_cp_fp4_ag),
             self.gathered_rows,
             row_layout,
         ):
@@ -339,6 +484,7 @@ class MoeRowTransport(ComputeTransport):
         return row_sizes
 
     def release(self):
+        self._cp_deferred = None
         self.input = self._shared_local = self._a2a_scatter_chunks = None
 
 

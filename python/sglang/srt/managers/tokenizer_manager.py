@@ -28,6 +28,7 @@ import socket
 import sys
 import threading
 import time
+from sglang.srt import observation as _obs
 import traceback
 from array import array
 from collections import deque
@@ -1021,7 +1022,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    _obs.emit("tokenized",rid=tokenized_obj.rid, created=state.time_stats.created_time)
                     await self._send_one_request(tokenized_obj)
+                    _obs.emit("enqueue",rid=tokenized_obj.rid)
                     async for response in self._wait_one_response(obj, request):
                         yield response
                 else:
@@ -2975,6 +2978,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 delta_output_ids = list(row_output_ids(recv_obj, i))
                 output_offset = state.last_output_offset
                 state.output_ids.extend(delta_output_ids)
+                if state.finished:
+                    _obs.complete(state.obj, state.output_ids)
 
                 if is_stream:
                     if incremental:

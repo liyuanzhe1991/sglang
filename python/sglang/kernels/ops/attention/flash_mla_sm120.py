@@ -12,7 +12,12 @@ separate region at the end of each page.
 """
 
 import logging
+from collections import Counter
+
+_ax_counts = Counter()
+_ax_pages = Counter()
 import math
+import os
 from functools import lru_cache
 from typing import FrozenSet, Optional, Tuple
 
@@ -211,6 +216,31 @@ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 
 SM120_DECODE_MAX_TOKENS = 64
 
+# P-only opt-in for the validated 584-byte V4 footer format. Keep logical
+# pages intact so the pool, cache transfer and index mapping stay unchanged.
+_native_p_swa = os.getenv("SGLANG_EXPERIMENT_SM120_P_NATIVE_SWA_256") == "1"
+_rsmla_run = None
+if _native_p_swa and os.getenv("AX41_RSMLA") == "1":
+    from sglang.kernels.ops.attention.rsmla import run as _rsmla_run
+
+
+def _use_native_p_swa(q, kv, idx, extra, extra_idx):
+    return (
+        _native_p_swa
+        and q.shape[0] in (64, 128, 2048, 4096)
+        and q.shape[-2:] == (64, 512)
+        and kv.ndim == 4 and kv.shape[1:] == (256, 1, 584)
+        and idx.shape[-1] == 128
+        and (
+            (extra is None and extra_idx is None)
+            or (extra is not None and extra.ndim == 4
+                and extra.shape[1] in (128, 256)
+                and extra.shape[2:] == (1, 584)
+                and extra_idx is not None and extra_idx.shape[-1] == 512)
+        )
+    )
+
+
 
 def _flash_mla_sm120_prefill(
     q,
@@ -235,8 +265,13 @@ def _flash_mla_sm120_prefill(
     kv_64 = (
         _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
         if src_pbs != _PBS_DST
+        and not _use_native_p_swa(q, kv_u8, idx, extra_k_cache, extra_indices)
         else kv_u8
     )
+    _ax_pages[(q.shape[0], q.shape[-2], kv_u8.shape[1], kv_u8.shape[-1],
+               idx.shape[-1], extra_k_cache.shape[1] if extra_k_cache is not None else 0,
+               extra_indices.shape[-1] if extra_indices is not None else 0,
+               kv_64.shape[1], kv_64 is kv_u8)] += 1
     extra_kv_u8 = (
         extra_k_cache.view(torch.uint8)
         if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
@@ -249,6 +284,11 @@ def _flash_mla_sm120_prefill(
     )
     output = q2.new_empty((num_tokens, num_heads, head_dim_v), dtype=torch.bfloat16)
     out_lse = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=dev)
+    if _rsmla_run is not None and _rsmla_run(
+        q2, kv_64, idx, output, out_lse, softmax_scale, topk_length,
+        attn_sink, extra_kv_u8, extra_idx, extra_topk_length,
+    ):
+        return (output.unsqueeze(1), None)
     _sparse_mla_sm120_paged_attention(
         q2,
         kv_64,
@@ -553,6 +593,7 @@ def _split_kv_pages_to_64(
             src_pbs,  # SRC_PBS
             _MARK_BLOCK,
         )
+        _ax_counts['_page_mark_kernel'] += 1
         mask_ptr = mask
 
     assert src_stride0 % 8 == 0 and _BYTES_PER_DST_PAGE_PADDED % 8 == 0
@@ -572,6 +613,7 @@ def _split_kv_pages_to_64(
         mask_ptr,
         use_mask,  # HAS_MASK
     )
+    _ax_counts['_page_split_kernel'] += 1
 
     bpt = _NOPE_ROPE_STRIDE + _SCALE_STRIDE  # 584
     return out.as_strided(
@@ -580,7 +622,34 @@ def _split_kv_pages_to_64(
     )
 
 
-def _flash_mla_flashinfer(
+def _flash_mla_flashinfer(*args):
+    from sglang.srt.models import decodeproj as dp
+    mode = dp.swa_variant
+    native = mode in ("swa256", "single_swa256", "dp4_swa256", "check_swa256")
+    q, cache, idx, _, _, _, _, extra, ids, _ = args
+    if native:
+        assert q.shape[0] in (6,12) and q.shape[-2:] == (64,512)
+        assert cache.shape[1:] == (256,1,584) and idx.shape[-1] == 128
+        assert extra is None or ids.shape[-1] == 512
+    if torch.cuda.is_current_stream_capturing() and q.shape[0] in (6,12):
+        dp.swa_calls.append((q.shape[0],cache.shape[1],0 if extra is None else extra.shape[1],
+                             64 if not native else cache.shape[1]))
+    out = _decode_pages(*args, native_swa=native, force_split=(mode == "check_swa256"))
+    if mode == "single_swa256":
+        from sglang.srt.layers.attention.dsv4.v41_indexer import c1shadow
+        if c1shadow.enabled:
+            c1shadow.attention(args,out[0],_decode_pages)
+    if mode == "check_swa256":
+        ref = _decode_pages(*args, native_swa=False, force_split=True)
+        counts = torch.stack((
+            (out[0].view(torch.int16) != ref[0].view(torch.int16)).sum(),
+            (~torch.isfinite(out[0])).sum()))
+        if torch.cuda.is_current_stream_capturing():
+            dp.shadow.append(counts)
+    return out
+
+
+def _decode_pages(
     q,
     k_cache,
     indices,
@@ -591,12 +660,13 @@ def _flash_mla_flashinfer(
     extra_k_cache,
     extra_indices,
     extra_topk_length,
+    *, native_swa, force_split=False,
 ):
     """FlashInfer SM120 sparse MLA via the paged-attention dispatcher.
 
     SGLang SWA pool uses page_size=256 (footer format: 256*576 bytes data + 256*8 bytes scale).
-    FlashInfer decode_dsv4 fast path requires page_block_size=64 (footer: 64*576 + 64*8).
-    We split 256-token pages into 4 virtual 64-token pages.
+    Default to 64-token subpages. The P experiment uses native 256-token
+    pages in FlashInfer builds with runtime page-size support.
     Token indices are invariant under page-split (identity mapping).
     """
     from flashinfer.mla._sparse_mla_sm120 import (
@@ -620,9 +690,18 @@ def _flash_mla_flashinfer(
     kv_64 = (
         _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
         if src_pbs != _PBS_DST
+        and not native_swa
+        and (
+            force_split
+            or not _use_native_p_swa(q, kv_u8, idx, extra_k_cache, extra_indices)
+        )
         else kv_u8
     )
 
+    _ax_pages[(q.shape[0], q.shape[-2], kv_u8.shape[1], kv_u8.shape[-1],
+               idx.shape[-1], extra_k_cache.shape[1] if extra_k_cache is not None else 0,
+               extra_indices.shape[-1] if extra_indices is not None else 0,
+               kv_64.shape[1], kv_64 is kv_u8)] += 1
     extra_kv_u8 = (
         extra_k_cache.view(torch.uint8)
         if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8

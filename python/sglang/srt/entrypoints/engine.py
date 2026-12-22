@@ -951,6 +951,11 @@ class Engine(EngineScoreMixin, EngineBase):
                         + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
 
+                    from sglang.srt import fold_test
+                    if not (pp_size_per_node == 8 and tp_size_per_node == 2 and 0 <= tp_rank < 2
+                            and get_device().base_gpu_id == 0 and not use_dp_controller):
+                        raise RuntimeError("fold probe only accepts standalone PP8, TP2")
+                    gpu_id = fold_test.MAPPING[2*pp_rank + tp_rank]
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
                         if prelaunch_dp_schedulers:
                             target = run_scheduler_process_with_init_pipe

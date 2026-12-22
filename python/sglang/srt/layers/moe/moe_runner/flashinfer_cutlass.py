@@ -8,6 +8,7 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -299,6 +300,9 @@ def _flashinfer_autotune_active() -> bool:
     return AutoTuner.get().is_tuning_mode
 
 
+_CP2_TAIL_PROFILE = ([12, 29] if os.getenv("AX41_CP2_TAIL_TACTIC") == "1" and os.getenv("AX41_FOLD") == "1" else None)
+
+
 def _run_flashinfer_cutlass(
     *,
     dispatch_output,
@@ -435,7 +439,31 @@ def _run_flashinfer_cutlass(
             quant_scales[5],
         ]
 
+    profile = None
+    if x_sf is not None and quant_info.quant_type == "fp4":
+        from sglang.srt import cp2_ag
+        assert x.dtype==torch.uint8 and output.dtype==torch.bfloat16 and output_col==5120
+        cp2_ag.hits[("cutlass", -1, x.shape[0], x.shape[1])]+=1
+        if (
+            _CP2_TAIL_PROFILE is not None
+            and x.shape == (128, 2560) and x_sf.nbytes == 40960
+            and topk_ids.shape == (128, 6)
+            and runner_config.layer_id in range(20, 40)
+            and runner_config.moe_ep_size == 2 and runner_config.moe_tp_size == 1
+            and runner_config.is_gated and not enable_alltoall
+            and quant_info.w13_weight.shape == (192, 4608, 2560)
+            and quant_info.w2_weight.shape == (192, 5120, 1152)
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().attn_cp_size == 2 and cp2_ag.mode == "fp4"
+            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+            and is_sm120() and not _flashinfer_autotune_active()
+        ):
+            import flashinfer
+
+            if flashinfer.__version__ == "0.7.4":
+                profile = _CP2_TAIL_PROFILE
     output = flashinfer_cutlass_fused_moe(
+        **({"profile_ids": profile} if profile is not None else {}),
         output=output,
         input=x,
         token_selected_experts=topk_ids.to(torch.int),
@@ -460,6 +488,8 @@ def _run_flashinfer_cutlass(
         **({"min_latency_mode": True} if (__import__("os").getenv("SGLANG_X_MOE_MIN_LATENCY", "0") == "1" and x.shape[0] <= 128) else {}),
     )[0]
 
+    if profile is not None:
+        cp2_ag.hits[("tactic", runner_config.layer_id, profile[0], profile[1])] += 1
     if quant_info.quant_type in ("bf16", "fp8"):
         _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
     return output

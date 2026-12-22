@@ -348,6 +348,13 @@ class SchedulerPPMixin:
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                    # A prefix hit can reuse a slot holding an unrelated tail.
+                    # PP owns only local tables, so do not stage global Engram rows.
+                    if (
+                        batch is not None
+                        and self.ngram_embedding_manager.engram_hasher is not None
+                    ):
+                        self.ngram_embedding_manager._prepare_engram_history(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 

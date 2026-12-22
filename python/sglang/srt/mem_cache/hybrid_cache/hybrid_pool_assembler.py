@@ -597,6 +597,22 @@ def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> N
         )
 
 
+def _dsv4_low_ratio_layer_mapping(
+    kvcache: Any, ratio: int, owners: tuple[int, ...]
+) -> dict[int, int]:
+    # A PP rank can carry a replica owned by an earlier stage. Its global
+    # owner ID is not a transfer event here. Restore each physical slot
+    # exactly once, before the first local layer that reads that slot.
+    first_use = {}
+    for layer in kvcache.stage_layer_ids:
+        item = kvcache.layer_mapping[layer]
+        if item.compress_ratio == ratio:
+            first_use.setdefault(item.compress_layer_id, layer - kvcache.start_layer)
+    if set(first_use) != set(range(len(owners))):
+        raise ValueError(f"C{ratio} host transfer does not cover every local KV slot")
+    return {event: slot for slot, event in first_use.items()}
+
+
 def _dsv4_low_ratio_regions(
     kvcache: Any, infos: dict[PoolName, DevicePoolInfo], page_size: int
 ) -> list[tuple[PoolName, Any, list, dict[int, int]]]:
@@ -631,7 +647,7 @@ def _dsv4_low_ratio_regions(
         slots_per_page = page_size // ratio
         assert slots_per_page % key.page_slots == 0
         index_pages_per_full_page = slots_per_page // key.page_slots
-        layer_mapping = _dsv4_transfer_layer_mapping(kv.layer_ids, kvcache.start_layer)
+        layer_mapping = _dsv4_low_ratio_layer_mapping(kvcache, ratio, kv.layer_ids)
         regions.append(
             (
                 names[0],

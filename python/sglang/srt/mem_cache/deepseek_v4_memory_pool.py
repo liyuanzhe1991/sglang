@@ -114,11 +114,14 @@ def collect_sources_by_ratio(
     sources_by_ratio: dict[int, List[int]] = {}
     for ratio in (4, 128, 1, 2):
         if ratio in (1, 2):
-            layers = [
-                l
-                for l in kv_source_layers
-                if l in stage and compression_ratios[l] == ratio
-            ]
+            # A stage starting inside a low-ratio run reads the preceding
+            # source's cached pages. Budget that replica in the same function
+            # used by the physical pool and by MemoryPoolConfigurator.
+            candidates = [l for l in kv_source_layers if compression_ratios[l] == ratio]
+            layers = sorted({
+                max(l for l in candidates if l <= i)
+                for i in stage if compression_ratios[i] == ratio
+            })
         else:
             layers = [l for l in stage if compression_ratios[l] == ratio]
         if layers:

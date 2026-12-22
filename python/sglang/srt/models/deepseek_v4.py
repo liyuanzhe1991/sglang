@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -37,9 +38,11 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
+    pack_lossless_fp8_wo_a,
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
+    wo_a_w8a16_small_batch,
 )
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
@@ -217,6 +220,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_mm,
     get_parallel,
     get_platform,
 )
@@ -514,6 +518,21 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     return result
 
 
+_SM120_GROUPED_WO_A_LOGGED = False
+
+
+def _sm120_grouped_wo_a_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_SM120_GROUPED_WO_A", "0") == "1"
+
+
+def _log_sm120_grouped_wo_a_once() -> None:
+    global _SM120_GROUPED_WO_A_LOGGED
+    if _SM120_GROUPED_WO_A_LOGGED:
+        return
+    _SM120_GROUPED_WO_A_LOGGED = True
+    log_info_on_rank0(logger, "Enabled SM120 grouped split-K wo_a")
+
+
 def _apply_wo_a_bf16_matmul(
     o: torch.Tensor,
     wo_a: torch.Tensor,
@@ -524,10 +543,31 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    wo_a_fp8_pack: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
     global _wo_a_aiter_batched_gemm_disabled
+    if (
+        wo_a_fp8_pack is not None
+        and (is_decode or is_target_verify)
+        and not fuse_mxfp8_quant
+        and fast_path
+        and _is_cuda
+        and get_platform().is_blackwell
+        and 1 <= o.shape[0] <= 32
+        and wo_a.ndim == 3
+        and wo_a.shape[0] in (1, 2, 4, 8)
+        and wo_a.shape[1:] == (1024, 4096)
+        and o.shape[1:] == (wo_a.shape[0], 4096)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.stride(2) == 1
+        and o.stride(1) == 4096
+        and o.stride(0) >= wo_a.shape[0] * 4096
+        and wo_a.is_contiguous()
+    ):
+        _log_sm120_grouped_wo_a_once()
+        return wo_a_w8a16_small_batch(o, *wo_a_fp8_pack, fuse_mxfp8=False)
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
     hip_fast_path = fast_path and _is_hip and _is_gfx95_supported
@@ -982,9 +1022,18 @@ def deepseek_v4_engram_hash_ids(
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
 
 
+def _v41_vision_enabled(config) -> bool:
+    return (
+        getattr(config, "model_type", None) == "deepseek_v41"
+        and getattr(config, "vision_n_layers", 0) > 0
+        and not getattr(config, "language_model_only", False)
+        and get_mm().enable_multimodal is not False
+    )
+
+
 def _engram_image_token_id(config) -> Optional[int]:
     """The image token Engram hashes as blocked and leaves ungated (V4.1 vision)."""
-    if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+    if _v41_vision_enabled(config):
         return config.image_token_id
     return None
 
@@ -1226,6 +1275,30 @@ class MqaAttentionBase(nn.Module):
         ) == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL and (
             getattr(quant_method, "use_mxfp8", False)
             or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
+        )
+
+    def prepare_sm120_grouped_wo_a(self) -> None:
+        self._wo_a_fp8_pack = None
+        if (
+            not _sm120_grouped_wo_a_enabled()
+            or not _is_cuda
+            or not get_platform().is_sm120
+            or self.wo_a_fp8
+            or self.use_npu_arch35_mxfp8_wo_a
+        ):
+            return
+        wo_a_weight = getattr(self.wo_a, "weight", None)
+        if (
+            wo_a_weight is None
+            or wo_a_weight.dtype != torch.bfloat16
+            or not wo_a_weight.is_cuda
+            or self.n_local_groups != 8
+            or self.o_lora_rank != 1024
+            or wo_a_weight.shape != (self.n_local_groups * 1024, 4096)
+        ):
+            return
+        self._wo_a_fp8_pack = pack_lossless_fp8_wo_a(
+            wo_a_weight.data.view(self.n_local_groups, 1024, 4096)
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
@@ -3160,6 +3233,7 @@ class MQALayer(MqaAttentionBase):
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
+                            wo_a_fp8_pack=getattr(self, "_wo_a_fp8_pack", None),
                         )
                 else:
                     o = _apply_gguf_grouped_wo_a(
@@ -3271,9 +3345,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
             is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False),
+            vl_correction_bias=_v41_vision_enabled(config),
         )
 
         if _use_aiter:
@@ -3439,6 +3511,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
         self.__dict__.pop("_can_fuse_ffn_mhc", None)
+        if hasattr(self, "self_attn") and hasattr(
+            self.self_attn, "prepare_sm120_grouped_wo_a"
+        ):
+            self.self_attn.prepare_sm120_grouped_wo_a()
 
     def _input_norm(
         self,
@@ -4027,7 +4103,14 @@ class DeepseekV4Model(nn.Module):
                 self.hc_head_scale,
             ) = make_hc_head_params(hc_mult, config.hidden_size)
         self.engram_hasher = None
+        self._cp_early_layer = None
         if self.engram_layout is not None:
+            local = [
+                i for i in self.engram_layout.layer_ids
+                if self.start_layer <= i < self.end_layer
+            ]
+            if len(local) == 1:
+                self._cp_early_layer = local[0]
             self.engram_hasher = EngramHasher.from_config(
                 config,
                 self.engram_layout,
@@ -4053,10 +4136,10 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
             last_source = max(config.kv_source_layer_ids)
-            self.tail_writes_source_kv = True
-            self.late_layer_start = (
-                last_source if self.tail_writes_source_kv else last_source + 1
-            )
+            # Only the rank containing last_source owns this layer. Its
+            # successors get its physical pages via the PP hand-off.
+            self.tail_writes_source_kv = self.start_layer <= last_source < self.end_layer
+            self.late_layer_start = last_source
             if self.tail_writes_source_kv:
                 assert self.layers[last_source].engram is None, (
                     "the last kv_source layer must not carry an Engram"
@@ -4080,12 +4163,14 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
-        self.late_layer_vl_routing = (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
+        self.late_layer_vl_routing = _v41_vision_enabled(config)
+        # The row-bucket CUDA graph assumes that one runner owns every tail
+        # layer. Pure PP uses the existing eager attention tail on each rank.
+        self.decoder_replay_tail = (
+            DecoderReplayTail.maybe_create(self)
+            if self.pp_group.world_size == 1
+            else None
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4135,6 +4220,13 @@ class DeepseekV4Model(nn.Module):
         if (
             forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL
             and self.dspark_layers_to_capture is None
+            # FULL is internal on PP nonfinal stages in standalone DSpark prefill.
+            and not (
+                self.pp_group.world_size == 8
+                and not self.pp_group.is_last_rank
+                and get_parallel().attn_cp_size == 2
+                and envs.SGLANG_STANDALONE_PREFILL_CACHE.get()
+            )
             and list(tail.extend_seq_lens_cpu) != list(extend_lens)
         ):
             raise ValueError(
@@ -4161,9 +4253,12 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        incoming_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
+        if not self.pp_group.is_first_rank and incoming_pre is None:
+            raise ValueError("PP stage missing its predecessor's mHC pre")
         hash_ids = None
+        prefetched = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
@@ -4187,6 +4282,20 @@ class DeepseekV4Model(nn.Module):
                     hash_ids = torch.cat(
                         [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
                     )
+                if (
+                    _is_cuda
+                    and Engram.cp_early_lookup
+                    and self._cp_early_layer is not None
+                    and self.pp_group.world_size == 8
+                    and parallel.attn_cp_size == 2
+                    and parallel.attn_tp_size == parallel.attn_dp_size == 1
+                    and self.late_layer_start is not None
+                    and self.end_layer <= self.late_layer_start
+                ):
+                    early = self.layers[self._cp_early_layer].engram
+                    prefetched = early.prefetch_rows(
+                        hash_ids[:, early.layer_hash_index], forward_batch
+                    )
             elif (
                 forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
             ):
@@ -4197,6 +4306,7 @@ class DeepseekV4Model(nn.Module):
         tail = None
         if (
             self.late_layer_start is not None
+            and self.end_layer > self.late_layer_start
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
             attn_backend = get_attn_backend()
@@ -4233,14 +4343,39 @@ class DeepseekV4Model(nn.Module):
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
+        if tail is not None and self.start_layer > self.late_layer_start:
+            # The predecessor has already taken tail.rows of the mHC state.
+            # This rank still received a full batch from its own scheduler.
+            # tail.rows() includes CP padding. This residual already has it.
+            if hidden_states.shape[0] != tail.token_indices.shape[0] + tail.pad_rows:
+                raise ValueError("PP residual does not match the local SWA tail")
+            if tail_in_graph or get_parallel().attn_dp_size != 1:
+                raise ValueError("compact PP hand-off requires eager prefill, attention DP1")
+            if cp_extend and (tail.cp_metadata is None or get_parallel().attn_cp_size != 2
+                              or get_parallel().attn_tp_size != 1):
+                raise ValueError("compact CP hand-off requires interleave CP2 and attention TP1")
+            saved_full = attn_backend.enter_late_layer_tail(forward_batch)
+            input_ids = tail.rows(input_ids)
+            input_ids_global = tail.rows(input_ids_global)
+            positions = tail.positions
+            if hash_ids is not None:
+                hash_ids = tail.rows(hash_ids)
         # The HIP defer_post gate excludes residual readers. CUDA materializes
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states, incoming_pre)
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        if not getattr(self, "_cp_wob_checked", False):
+            import os as _os
+
+            if _os.getenv("SGLANG_EXPERIMENT_CP2_WOB") == "1":
+                from sglang.srt.wo_b_nvfp4 import install
+
+                install(self)
+            self._cp_wob_checked = True
         for i in range(self.start_layer, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -4377,7 +4512,9 @@ class DeepseekV4Model(nn.Module):
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    prefetched=prefetched,
                 )
+                prefetched = None
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4687,6 +4824,14 @@ class DeepseekV4Model(nn.Module):
             assert not run_tbo, "two-batch overlap is not wired for this hc scheme"
             # Hand the layer input over without keeping a reference here, so the
             # layer loop can free it once the first residual replaces it.
+            incoming_pre = None
+            if not self.pp_group.is_first_rank:
+                from sglang.srt.models.deepseek_v41_pp import restore
+
+                incoming_pre = restore(
+                    self.config, self.start_layer, attn_backend,
+                    forward_batch, pp_proxy_tensors.tensors,
+                )
             layer_input = [hidden_states]
             del hidden_states
             hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
@@ -4697,6 +4842,7 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                incoming_pre,
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4766,6 +4912,13 @@ class DeepseekV4Model(nn.Module):
                 )
 
         if not self.pp_group.is_last_rank:
+            if self.hc_pre_from_prev_sublayer:
+                from sglang.srt.models.deepseek_v41_pp import publish
+
+                return PPProxyTensors(publish(
+                    self.config, self.end_layer, attn_backend,
+                    forward_batch, hidden_states, last_pre,
+                ))
             # Flatten 3D mHC tensor for PP IPC.
             return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
 
@@ -4879,11 +5032,7 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        ):
+        if _v41_vision_enabled(config):
             if (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
@@ -5060,6 +5209,8 @@ class DeepseekV4ForCausalLM(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
             )
         self.capture_aux_hidden_states = True
+        if any(i < self.model.start_layer or i >= self.model.end_layer for i in layer_ids):
+            raise ValueError("the last PP stage must host every DSpark capture layer")
         self.model.dspark_layers_to_capture = list(layer_ids)
 
     @classmethod
@@ -5265,6 +5416,11 @@ class DeepseekV4ForCausalLM(
         )
         if tail is not None:
             output.hidden_states_token_indices = token_indices
+            from sglang.srt import fold_ipc, fold_test
+            if not fold_ipc.channel.quiet:
+                fold_test.log("capture", layers=list(self.model.dspark_layers_to_capture),
+                   n=token_indices.numel(), aux=list(aux_hidden_states.shape),
+                   indices_sha=fold_test.digest(token_indices), aux_sha=fold_test.digest(aux_hidden_states))
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
@@ -5352,6 +5508,9 @@ class DeepseekV4ForCausalLM(
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
     def precompile_kernels_after_loading(self) -> None:
+        if isinstance(self, DeepseekV4ForCausalLM):
+            from sglang.srt.models import head_tp4
+            head_tp4.init(self)
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,

@@ -20,6 +20,7 @@ import os
 import signal
 import sys
 import time
+from sglang.srt import observation as _obs
 from array import array
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -2218,6 +2219,7 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        from sglang.srt.models import epaudit
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -2233,13 +2235,16 @@ class Scheduler(
                 break
             self.increment_scheduler_iterations()
 
-            # Receive requests
+            # Profile sparse EXTEND only. The switch comes from the prior synced batch.
+            _admit = getattr(self.last_batch, "admit_mode", 0)
+            if _admit:
+                barrier(group=get_parallel().tp_group.cpu_group)
             self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            process_last_batch_early = self.should_process_last_batch_early(
+            process_last_batch_early = _admit == 2 or self.should_process_last_batch_early(
                 self.last_batch
             )
             if process_last_batch_early:
@@ -2262,7 +2267,11 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if epaudit.enabled and (len(epaudit.routes) == 40 or any(len(r.origin_input_ids) > 512 for r in batch.reqs)):
+                    epaudit.disable(get_parallel().dp_rank)
                 batch_result = self.run_batch(batch)
+                from sglang.srt.models import head_tp4
+                head_tp4.finish()
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
@@ -3879,6 +3888,9 @@ class Scheduler(
             ):
                 return
             req.time_stats.set_wait_queue_entry_time()
+            _obs.emit("wait",rid=req.rid,rank=get_parallel().tp_rank,
+                      queued=len(self.waiting_queue),dpc=req.time_stats.dpc_dispatch_time,
+                      api=req.time_stats.api_server_dispatch_time)
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
@@ -5320,6 +5332,8 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        from sglang.srt.models import head_tp4
+        head_tp4.begin(batch)
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:
@@ -6981,8 +6995,10 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
         elif scheduler.enable_overlap_mlx:
             scheduler.event_loop_overlap_mlx()
         elif scheduler.enable_overlap:
+            logger.info("Decode audit: entering Scheduler.event_loop_overlap")
             scheduler.event_loop_overlap()
         else:
+            logger.info("Decode audit: entering Scheduler.event_loop_normal")
             scheduler.event_loop_normal()
     elif disaggregation_mode == DisaggregationMode.PREFILL:
         if get_parallel().pp_size > 1:
@@ -7073,6 +7089,8 @@ def run_scheduler_process(
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
+    *,
+    freeze_on_start: bool = False,
 ):
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
@@ -7116,6 +7134,10 @@ def run_scheduler_process(
     hit_exception = False
     try:
         scheduler = Scheduler(server_args, port_args)
+
+        # The parent already waits for each rank on its own pipe.
+        if freeze_on_start:
+            freeze_gc("Scheduler", get_device().gc_threshold)
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

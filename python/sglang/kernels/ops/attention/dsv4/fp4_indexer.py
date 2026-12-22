@@ -369,7 +369,9 @@ def _fp4_index_logits_tile(
 def _fp4_index_logits_kernel(
     q_ptr,  # [B, H, D] bf16, fq4 queries (already rope'd)
     w_ptr,  # [B, H] bf16 head weights (softmax scale folded in)
-    slots_ptr,  # [B, L] int64 pool slots per (request, compressed position)
+    slots_ptr,  # [B, L] slots or [requests, capacity] req_to_token for C1
+    req_ptr,
+    req_stride,
     lens_ptr,  # [B] int64 visible compressed positions per request
     table_ptr,  # [num_pages, page_size * 64 + page_size * 4] uint8
     out_ptr,  # [B, L] fp32 logits, -inf beyond lens
@@ -399,9 +401,15 @@ def _fp4_index_logits_kernel(
         tl.store(out_ptr + b * L + offs_l, float("-inf"), mask=offs_l < L)
     else:
         valid = offs_l < tl.minimum(n_vis, L)
-        slot = tl.load(slots_ptr + b * L + offs_l, mask=offs_l < L, other=0).to(
-            tl.int64
-        )
+        if req_ptr is None:
+            slot = tl.load(slots_ptr + b * L + offs_l, mask=offs_l < L, other=0).to(
+                tl.int64
+            )
+        else:
+            req = tl.load(req_ptr + b).to(tl.int64)
+            slot = tl.load(
+                slots_ptr + req * req_stride + offs_l, mask=valid, other=0
+            ).to(tl.int64)
         logit = _fp4_index_logits_tile(
             q_ptr,
             w_ptr,
@@ -427,18 +435,25 @@ def fp4_index_logits_decode(
     lens: torch.Tensor,
     table: torch.Tensor,
     page_size: int,
+    *,
+    req: torch.Tensor | None = None,
+    lmax: int | None = None,
 ) -> torch.Tensor:
     """Decode index logits from the fp4 index-K pool. q [B, H, 128] bf16, weights
     [B, H], slots [B, L] int64, lens [B] int64, table = the layer's index-K page
     buffer (uint8, 2D). Returns [B, L] fp32 logits, -inf at positions >= lens,
-    rounded as the torch reference does."""
+    rounded as the torch reference does. With req, slots is the C1 req_to_token
+    table and lmax remains the original graph score width."""
     assert q.dtype == torch.bfloat16 and q.shape[-1] == INDEX_HEAD_DIM
     B, H, _ = q.shape
-    L = slots.shape[1]
+    L = slots.shape[1] if req is None else lmax
+    if req is not None:
+        assert L is not None and L <= slots.shape[1] and slots.stride(1) == 1
     assert table.dtype == torch.uint8 and table.dim() == 2
     q = q.contiguous()
     weights = weights.to(torch.bfloat16).contiguous()
-    slots = slots.contiguous()
+    if req is None:
+        slots = slots.contiguous()
     out = torch.empty((B, L), dtype=torch.float32, device=q.device)
     if L == 0:
         return out
@@ -448,6 +463,8 @@ def fp4_index_logits_decode(
         q,
         weights,
         slots,
+        req.contiguous() if req is not None else None,
+        slots.stride(0),
         lens.to(torch.int64).contiguous(),
         table,
         out,

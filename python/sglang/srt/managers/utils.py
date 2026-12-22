@@ -314,6 +314,15 @@ def validate_input_length(
     return None
 
 
+def _pp_logprob_rows(rows):
+    """Keep nested tensor storage on the host when PP pickles request metadata."""
+    if rows is None or torch.is_tensor(rows):
+        return rows
+    from torch.utils._pytree import tree_map_only
+
+    return tree_map_only(torch.Tensor, lambda row: row.detach().cpu(), rows)
+
+
 def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
     """Build the tensor payload needed to reconstruct PP output processing state."""
 
@@ -328,10 +337,10 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
         "extend_input_len_per_req": result.extend_input_len_per_req,
         "extend_logprob_start_len_per_req": result.extend_logprob_start_len_per_req,
         "next_token_logprobs": result.logits_output.next_token_logprobs,
-        "next_token_top_logprobs_val": result.logits_output.next_token_top_logprobs_val,
-        "next_token_top_logprobs_idx": result.logits_output.next_token_top_logprobs_idx,
-        "next_token_token_ids_logprobs_val": result.logits_output.next_token_token_ids_logprobs_val,
-        "next_token_token_ids_logprobs_idx": result.logits_output.next_token_token_ids_logprobs_idx,
+        "next_token_top_logprobs_val": _pp_logprob_rows(logits_output.next_token_top_logprobs_val),
+        "next_token_top_logprobs_idx": _pp_logprob_rows(logits_output.next_token_top_logprobs_idx),
+        "next_token_token_ids_logprobs_val": _pp_logprob_rows(logits_output.next_token_token_ids_logprobs_val),
+        "next_token_token_ids_logprobs_idx": _pp_logprob_rows(logits_output.next_token_token_ids_logprobs_idx),
         "sampling_mask_token_ids": (
             None if sampling_mask_output is None else sampling_mask_output.token_ids
         ),
@@ -357,10 +366,10 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
             else sampling_mask_output.num_accept_tokens
         ),
         "input_token_logprobs": result.logits_output.input_token_logprobs,
-        "input_top_logprobs_val": result.logits_output.input_top_logprobs_val,
-        "input_top_logprobs_idx": result.logits_output.input_top_logprobs_idx,
-        "input_token_ids_logprobs_val": result.logits_output.input_token_ids_logprobs_val,
-        "input_token_ids_logprobs_idx": result.logits_output.input_token_ids_logprobs_idx,
+        "input_top_logprobs_val": _pp_logprob_rows(logits_output.input_top_logprobs_val),
+        "input_top_logprobs_idx": _pp_logprob_rows(logits_output.input_top_logprobs_idx),
+        "input_token_ids_logprobs_val": _pp_logprob_rows(logits_output.input_token_ids_logprobs_val),
+        "input_token_ids_logprobs_idx": _pp_logprob_rows(logits_output.input_token_ids_logprobs_idx),
     }
 
 

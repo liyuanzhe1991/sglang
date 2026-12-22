@@ -280,6 +280,27 @@ from sglang.kernels.ops.gemm.fused_a_gemm import (
     linear_with_fused_a_gemm,
 )
 
+from sglang.srt import cp2_ag
+from sglang.srt.models.deepseek_common.moe_transport import is_cp_fp4_moe_ag_active
+from sglang.srt.distributed.device_communicators.pynccl_allocator import use_symmetric_memory
+from sglang.srt.layers.dp_attention import is_allocation_symmetric, is_dp_attention_enabled
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
+try:
+    from flashinfer import (
+        nvfp4_block_scale_interleave as nvfp4_block_scale_interleave_flashinfer,
+    )
+
+    from sglang.srt.layers.quantization.fp4_utils import (
+        fp4_quantize as fp4_quantize_flashinfer,
+    )
+except ImportError:
+    fp4_quantize_flashinfer = None
+    nvfp4_block_scale_interleave_flashinfer = None
+
+
+_cp_fp4_moe_ag_logged = False
+
 logger = logging.getLogger(__name__)
 
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
@@ -1127,7 +1148,7 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            if self._can_dual_stream_graph(hidden_states):
+            if not skip_shared_experts and not is_cp_fp4_moe_ag_active() and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
                     routed, shared = dsv4_flashinfer_moe_dual_stream_outputs(
@@ -1150,6 +1171,8 @@ class DeepseekV2MoE(nn.Module):
                 )
             elif (
                 self.alt_stream is not None
+                and not skip_shared_experts
+                and not is_cp_fp4_moe_ag_active()
                 and self.num_fused_shared_experts == 0
                 and hidden_states.shape[0] > 0
                 and get_is_capture_mode()
@@ -1370,6 +1393,145 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def can_use_cp_fp4_moe_ag(
+        self,
+        input_ids: Optional[torch.Tensor],
+        local_rows: int,
+    ) -> bool:
+        if (
+            fp4_quantize_flashinfer is None
+            or nvfp4_block_scale_interleave_flashinfer is None
+            or self._enable_a2a_moe
+            or is_dp_attention_enabled()
+            or self.num_fused_shared_experts != 0
+            or not isinstance(self.experts, FusedMoE)
+            or getattr(self.experts, "_dwdp_bound", False)
+            or self.experts.runner_backend is None
+            or not self.experts.runner_backend.is_flashinfer_cutlass()
+            or not getattr(
+                self.experts.quant_method, "enable_flashinfer_cutlass_moe", False
+            )
+            or getattr(self.experts, "w13_input_scale_quant", None) is None
+            or getattr(
+                getattr(self.experts.quant_method, "quant_config", None),
+                "use_per_token_activation",
+                False,
+            )
+            or self.experts.moe_runner_config.apply_router_weight_on_input
+            or not self.experts.moe_runner_config.is_gated
+            or self.gate.e_score_correction_bias_vl is not None
+            or self._fuse_shared_experts_inside_sbo
+        ):
+            return False
+        if getattr(self, "is_hash", False) and (
+            input_ids is None or input_ids.shape[0] != local_rows
+        ):
+            return False
+        return True
+
+    def _forward_cp_fp4_moe_ag(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator = None,
+        input_ids: Optional[torch.Tensor] = None,
+        skip_shared_experts: bool = False,
+        return_moe_output: bool = False,
+        leave_output_sum: bool = False,
+    ) -> Union[torch.Tensor, MoEOutput]:
+        global _cp_fp4_moe_ag_logged
+        parallel = get_parallel()
+        cp_size = parallel.attn_cp_size
+        seq_len, x_col = hidden_states.shape
+        if not _cp_fp4_moe_ag_logged and parallel.tp_rank == 0:
+            _cp_fp4_moe_ag_logged = True
+            logger.info(
+                "Enabled CP local shared-expert and FP4 MoE gather "
+                "(layer_id=%s, local_rows=%d, cp_size=%d, shared_local=%s)",
+                self.layer_id,
+                seq_len,
+                cp_size,
+                skip_shared_experts,
+            )
+
+        assert skip_shared_experts and leave_output_sum and cp_size == 2
+        router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+        topk_kwargs = (
+            {"input_ids": input_ids} if getattr(self, "is_hash", False) else {}
+        )
+        topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+        if TopKOutputChecker.format_is_bypassed(topk_output):
+            topk_output = topk_output.to_standard()
+        topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
+        tw_dtype = topk_weights.dtype
+        ti_dtype = topk_ids.dtype
+
+        global_scale = self.experts.w13_input_scale_quant
+        b_x = x_col // 2
+        b_sf = x_col // 16
+        b_tw = topk_weights.shape[1] * topk_weights.element_size()
+        b_ti = topk_ids.shape[1] * topk_ids.element_size()
+
+        with use_symmetric_memory(
+            parallel.tp_group, disabled=not is_allocation_symmetric()
+        ):
+            x, x_sf = fp4_quantize_flashinfer(
+                hidden_states.contiguous(), global_scale, is_sf_swizzled_layout=False
+            )
+            x = x.view(torch.uint8).reshape(seq_len, b_x)
+            x_sf = x_sf.view(torch.uint8).reshape(seq_len, b_sf)
+            packed = torch.cat(
+                [
+                    x,
+                    x_sf,
+                    topk_weights.contiguous().view(torch.uint8),
+                    topk_ids.contiguous().view(torch.uint8),
+                ],
+                dim=-1,
+            ).contiguous()
+            gathered = packed.new_empty((seq_len * cp_size, b_x + b_sf + b_tw + b_ti))
+        parallel.tp_group.all_gather_into_tensor(gathered, packed)
+
+        o1 = b_x
+        o2 = o1 + b_sf
+        o3 = o2 + b_tw
+        x_gathered = gathered[:, :o1].contiguous()
+        x_sf_gathered = gathered[:, o1:o2].contiguous()
+        topk_weights_gathered = gathered[:, o2:o3].contiguous().view(tw_dtype)
+        topk_ids_gathered = gathered[:, o3:].contiguous().view(ti_dtype)
+        x_sf_gathered = nvfp4_block_scale_interleave_flashinfer(x_sf_gathered)
+
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=x_gathered,
+            hidden_states_scale=x_sf_gathered,
+            topk_output=StandardTopKOutput(
+                topk_weights=topk_weights_gathered,
+                topk_ids=topk_ids_gathered,
+                router_logits=None,
+            ),
+        )
+        combine_input = self.experts.run_moe_core(dispatch_output=dispatch_output)
+        final_hidden_states = combine_input.hidden_states
+        cp2_ag.record(self, hidden_states, packed, x_sf_gathered, topk_ids_gathered, topk_weights_gathered)
+        if cp2_ag.mode == "audit":
+            cp2_ag.audit(self,hidden_states,input_ids,x_gathered,x_sf_gathered,dispatch_output.topk_output,final_hidden_states)
+
+        if return_moe_output or leave_output_sum:
+            return MoEOutput(
+                routed=final_hidden_states,
+                shared=None,
+                experts=self.experts,
+                routed_scaling_factor=self.routed_scaling_factor,
+                shared_is_replicated=self._shared_expert_tp1,
+            )
+
+        final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+            self.experts,
+            final_hidden_states,
+            None,
+            self.routed_scaling_factor,
+        )
+        return self._finalize_normal_output(final_hidden_states, None)
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1385,6 +1547,15 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj
         ):
             return self.forward_cpu(hidden_states)
+        if is_cp_fp4_moe_ag_active() and hidden_states.shape[0] > 0:
+            return self._forward_cp_fp4_moe_ag(
+                hidden_states,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                input_ids=input_ids,
+                skip_shared_experts=skip_shared_experts,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+            )
         defer_shared = not self.experts.moe_runner_config.inplace
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
@@ -1590,6 +1761,7 @@ class DeepseekV2MoE(nn.Module):
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        from sglang.srt.models import early_shared
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
@@ -1618,6 +1790,20 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
+            early = early_shared.eligible(
+                self, hidden_states, forward_batch, torch.cuda, torch.bfloat16,
+                use_mega=use_mega,
+                external=(
+                    shared_on_alt and not shared_in_kernel and not sbo_enabled_flag
+                    and self.num_fused_shared_experts == 0 and sm120_fp4_mega.enabled()
+                ),
+                breakable=is_in_breakable_cuda_graph(),
+            )
+            if early_shared.enabled.get() and torch.cuda.is_current_stream_capturing() and not early:
+                raise RuntimeError("Shared expert fork unavailable in the 304 target graph")
+            # Both paths read the prepared hidden_states. Keep submission and join order.
+            if early:
+                self.alt_stream.wait_stream(torch.cuda.current_stream())
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if (
@@ -1626,7 +1812,8 @@ class DeepseekV2MoE(nn.Module):
                 and not shared_in_kernel
             ):
                 if shared_on_alt:
-                    self.alt_stream.wait_stream(torch.cuda.current_stream())
+                    if not early:
+                        self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
                         shared_output = self._forward_shared_experts(hidden_states)
                         shared_output.record_stream(self.alt_stream)

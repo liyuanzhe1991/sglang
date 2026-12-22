@@ -941,6 +941,11 @@ class HiCacheController:
             model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
         )
         unified_plan = self._build_unified_plan(model_name, attn_cp_size)
+        if is_compressed_mla_model and attn_cp_size > 1 and unified_plan is None:
+            # Legacy keys contain the CP rank. Select one replicated-KV
+            # writer per CP key using the attention-TP coordinate.
+            tp_rank = parallel.attn_tp_rank
+            tp_size = parallel.attn_tp_size
         unified_chunk_spans = None
         if unified_plan is not None:
             # Keys are layer-major/head-minor; the physical page is head-major.

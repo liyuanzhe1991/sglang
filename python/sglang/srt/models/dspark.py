@@ -139,6 +139,10 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[0] % 128 == 0
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
+    from sglang.srt.models import head_tp4
+    cooperative = head_tp4.project(hidden,weight,"draft")
+    if cooperative is not None:
+        return cooperative
     return torch.matmul(hidden.to(weight.dtype), weight.T)
 
 

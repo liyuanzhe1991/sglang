@@ -15,6 +15,7 @@ import logging
 import mmap
 import os
 import re
+import socket
 import time
 from typing import Optional
 
@@ -715,9 +716,94 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+_HUGEPAGE_SIZE = 2 * 1024 * 1024
+_MAP_FIXED = getattr(mmap, "MAP_FIXED", 0x10)
+_MAP_FAILED = ctypes.c_void_p(-1).value
+
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_longlong,
+    )
+    libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    return libc
+
+
+def _pid_namespace_key() -> tuple[str, int]:
+    """Identity of host + PID namespace shared by ranks that can open each other's
+    memfds through /proc/<pid>/fd/<fd>."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        boot_id = socket.gethostname()
+    try:
+        pid_ns = os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        pid_ns = 0
+    return (boot_id, pid_ns)
+
+
+def _local_host_peers(group) -> tuple[list[int], int]:
+    """Ranks in ``group`` sharing this process's host and PID namespace, and this
+    rank's local index among them."""
+    if group.world_size == 1:
+        return [0], 0
+    keys = group.all_gather_object(_pid_namespace_key())
+    my_key = keys[group.rank_in_group]
+    peers = [r for r, k in enumerate(keys) if k == my_key]
+    return peers, peers.index(group.rank_in_group)
+
+
+def _mmap_aligned_2m(fd: int, map_bytes: int, flags: int) -> tuple[int, ctypes.Array]:
+    """Map ``map_bytes`` (a multiple of 2 MiB) at a 2 MiB-aligned virtual address
+    so PMD huge pages and MADV_COLLAPSE succeed for both anonymous and shmem VMAs."""
+    libc = _libc()
+    reserve = libc.mmap(
+        0,
+        map_bytes + _HUGEPAGE_SIZE,
+        0,
+        mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+        -1,
+        0,
+    )
+    if not reserve or reserve == _MAP_FAILED:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    aligned = (reserve + _HUGEPAGE_SIZE - 1) & ~(_HUGEPAGE_SIZE - 1)
+    addr = libc.mmap(
+        aligned,
+        map_bytes,
+        mmap.PROT_READ | mmap.PROT_WRITE,
+        flags | _MAP_FIXED,
+        fd,
+        0,
+    )
+    if addr != aligned:
+        err = ctypes.get_errno()
+        libc.munmap(reserve, map_bytes + _HUGEPAGE_SIZE)
+        raise OSError(err, os.strerror(err))
+    if aligned > reserve:
+        libc.munmap(reserve, aligned - reserve)
+    tail = (reserve + map_bytes + _HUGEPAGE_SIZE) - (aligned + map_bytes)
+    if tail > 0:
+        libc.munmap(aligned + map_bytes, tail)
+    return aligned, (ctypes.c_ubyte * map_bytes).from_address(aligned)
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
-    replication per_node one whole table shared by the TP group.
+    replication per_node one whole table per physical host shared by the local
+    TP ranks on that host.
 
     Lives for the whole process: the mapping, the memfd and the cudaHostRegister
     pin are never released because the table is read by every forward.
@@ -729,34 +815,60 @@ class _HostTable:
         self.group = group
         self.dirty = False
         per_node = replication == EngramReplication.PER_NODE
+        self._map_bytes = (nbytes + _HUGEPAGE_SIZE - 1) & ~(_HUGEPAGE_SIZE - 1)
         if per_node:
-            self.fd = self._open_shared_fd(nbytes, name)
-            self.mm = mmap.mmap(
-                self.fd,
-                nbytes,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
+            peers, self.local_rank = _local_host_peers(group)
+            self.local_world_size = len(peers)
+            self.leader_rank = peers[0]
+            self.fd = self._open_shared_fd(self._map_bytes, name)
+            # Every rank holds the fd before node leaders proceed; the /proc path
+            # only resolves while each node leader keeps its descriptor.
+            group.barrier()
+            if self.local_rank == 0:
+                self._map_addr, self._buf = _mmap_aligned_2m(
+                    self.fd, self._map_bytes, mmap.MAP_SHARED
+                )
+                _libc().madvise(
+                    ctypes.c_void_p(self._map_addr),
+                    ctypes.c_size_t(self._map_bytes),
+                    mmap.MADV_HUGEPAGE,
+                )
+                # Pre-fault and collapse into 2 MiB huge pages on the node leader
+                # before any rank pins pages with cudaHostRegister.
+                _drop_page_cache_once("before pre-faulting the shared host table")
+                np.frombuffer(self._buf, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+                mapped_kb, huge_kb = _huge_pages_backing(self._map_addr)
+                if mapped_kb and huge_kb < mapped_kb * 0.98:
+                    self._collapse()
+            group.barrier()
+            if self.local_rank != 0:
+                self._map_addr, self._buf = _mmap_aligned_2m(
+                    self.fd, self._map_bytes, mmap.MAP_SHARED
+                )
+                _libc().madvise(
+                    ctypes.c_void_p(self._map_addr),
+                    ctypes.c_size_t(self._map_bytes),
+                    mmap.MADV_HUGEPAGE,
+                )
         else:
+            self.local_rank = 0
+            self.local_world_size = 1
+            self.leader_rank = group.rank_in_group
             self.fd = None
-            self.mm = mmap.mmap(
-                -1,
-                nbytes,
-                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            self._map_addr, self._buf = _mmap_aligned_2m(
+                -1, self._map_bytes, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
             )
-        # Advisory before the first touch: pages are allocated huge at fault time.
-        self.mm.madvise(mmap.MADV_HUGEPAGE)
-        self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
-        if not per_node:
+            # Advisory before the first touch: pages are allocated huge at fault time.
+            _libc().madvise(
+                ctypes.c_void_p(self._map_addr),
+                ctypes.c_size_t(self._map_bytes),
+                mmap.MADV_HUGEPAGE,
+            )
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
-        if per_node:
-            # Every rank holds the fd before rank 0 continues; the /proc path only
-            # resolves while rank 0 keeps its descriptor.
-            group.barrier()
+            np.frombuffer(self._buf, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+        self.bytes = torch.frombuffer(self._buf, dtype=torch.uint8)[:nbytes]
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -764,31 +876,32 @@ class _HostTable:
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
-        if self.group.rank_in_group == 0:
+        if self.local_rank == 0:
             fd = os.memfd_create(name, 0)
             os.ftruncate(fd, nbytes)
             owner = (os.getpid(), fd)
-        pid, owner_fd = self.group.broadcast_object(owner, src=0)
-        if self.group.rank_in_group == 0:
+        if self.group.world_size == 1:
             return fd
+        owners = self.group.all_gather_object(owner)
+        if self.local_rank == 0:
+            return fd
+        pid, owner_fd = owners[self.leader_rank]
         try:
             return os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
         except OSError as e:
             raise RuntimeError(
-                "engram host table: cannot open rank 0's memfd through /proc; the "
-                "TP ranks must share a PID namespace"
+                f"engram host table: cannot open node leader rank {self.leader_rank}'s "
+                "memfd through /proc; local TP ranks must share a PID namespace"
             ) from e
 
     def _collapse(self, tries: int = 3) -> None:
-        """Synchronously fold whatever is still on base pages into huge pages.
-        Anonymous memory only; shmem obeys shmem_enabled and refuses."""
+        """Synchronously fold whatever is still on base pages into huge pages."""
         MADV_COLLAPSE = 25  # Linux >= 6.1; not in Python's mmap module
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        libc = _libc()
         for attempt in range(tries):
             rc = libc.madvise(
-                ctypes.c_void_p(self.bytes.data_ptr()),
-                ctypes.c_size_t(self.nbytes),
+                ctypes.c_void_p(self._map_addr),
+                ctypes.c_size_t(self._map_bytes),
                 MADV_COLLAPSE,
             )
             if rc == 0:
@@ -1116,6 +1229,8 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        self._load_row_start = self.row_start
+        self._load_row_count = self.rows
         self.host_table: Optional[_HostTable] = None
         self._sort_host_reads = False
         self.staged_by_scheduler = False
@@ -1131,7 +1246,9 @@ class EngramEmbedding(nn.Module):
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.placement == EngramPlacement.CPU:
-            self._init_host_table(num_embeddings, dim, layer_id, config.replication)
+            self._init_host_table(
+                num_embeddings, dim, layer_id, column_bounds, config.replication
+            )
         else:
             self.weight = nn.Parameter(
                 torch.empty(self.rows, self.row_bytes, dtype=_table_dtype(mxfp4)),
@@ -1147,7 +1264,12 @@ class EngramEmbedding(nn.Module):
         self.scale.weight_loader = self._load_rows
 
     def _init_host_table(
-        self, num_embeddings: int, dim: int, layer_id: int, replication: str
+        self,
+        num_embeddings: int,
+        dim: int,
+        layer_id: int,
+        column_bounds: tuple[int, ...],
+        replication: str,
     ):
         per_node = replication == EngramReplication.PER_NODE
         n = num_embeddings if per_node else self.rows
@@ -1159,6 +1281,18 @@ class EngramEmbedding(nn.Module):
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
         )
+        if per_node:
+            # Each physical host holds a full replica; partition weight loading
+            # across the local ranks sharing this host's memfd so every host
+            # populates all rows without gaps or overlapping writes.
+            load_start, load_end = shard_range(
+                num_embeddings,
+                column_bounds,
+                self.host_table.local_rank,
+                self.host_table.local_world_size,
+            )
+            self._load_row_start = load_start
+            self._load_row_count = load_end - load_start
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
@@ -1190,7 +1324,7 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        rows = slice(self.row_start, self.row_start + self.rows)
+        rows = slice(self._load_row_start, self._load_row_start + self._load_row_count)
         dst = param.data[rows] if self._shared else param.data
         src = loaded_weight[rows]
         # uint8 on either side is an MXFP4 table.
@@ -1218,6 +1352,7 @@ class EngramEmbedding(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         *,
         cp_all_tokens: bool = False,
+        max_ctas: int = 0,
     ) -> torch.Tensor:
         if self.peer is not None:
             assert self.peer.ready, "engram peer shards are mapped in finish_load"
@@ -1236,6 +1371,7 @@ class EngramEmbedding(nn.Module):
                 FP8_BLOCK_SIZE,
                 sort_ids=self._sort_host_reads,
                 mxfp4=self.mxfp4,
+                max_ctas=max_ctas,
             )
             return out
         if cp_all_tokens and self.tp_size > 1:
@@ -1512,6 +1648,40 @@ def engram_gate(
 
 
 class Engram(nn.Module):
+    cp_early_lookup = os.getenv("SGLANG_EXPERIMENT_CP2_ENGRAM_ASYNC") == "1"
+    _lookup_stream = None
+
+    def prefetch_rows(
+        self, hash_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[tuple[torch.Tensor, torch.cuda.Event]]:
+        # Only the shared table bypasses TP/CP collectives. Submit its usual
+        # sorted gather after the original full-prompt hash and CP padding.
+        if (
+            not self.embed.shared_host_table_without_ats
+            or not self.embed.mxfp4
+            or self.embed.staged_by_scheduler
+            or forward_batch.engram_staged_rows is not None
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or hash_ids.shape[0] == 0
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if self._lookup_stream is None:
+            props = torch.cuda.get_device_properties(hash_ids.device)
+            if (props.major, props.minor) != (12, 0):
+                return None
+            self._lookup_ctas = max(1, props.multi_processor_count // 8)
+            self._lookup_stream = torch.cuda.Stream(device=hash_ids.device)
+        stream = self._lookup_stream
+        stream.wait_stream(torch.cuda.current_stream(hash_ids.device))
+        hash_ids.record_stream(stream)
+        with torch.cuda.stream(stream):
+            rows = self.embed(
+                hash_ids, forward_batch, cp_all_tokens=True, max_ctas=self._lookup_ctas
+            )
+            return rows, stream.record_event()
+
     def __init__(
         self,
         config,
@@ -1554,12 +1724,18 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        prefetched: Optional[tuple[torch.Tensor, torch.cuda.Event]] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if prefetched is not None:
+            emb, ready = prefetched
+            current = torch.cuda.current_stream(hash_ids.device)
+            current.wait_event(ready)
+            emb.record_stream(current)
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()

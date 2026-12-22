@@ -2522,6 +2522,18 @@ def hc_mix_stats_sinkhorn(
     if block_k == 32:
         # SM120's 8-row tile changes rounding relative to 16/32-row batches.
         block_m = max(16, block_m)
+    num_warps = _HC_MIX_NUM_WARPS
+    # SM120 full CP2 chunks. Keep K, the 80 slices and the TF32x3 dot unchanged.
+    if (
+        block_k == 32
+        and m == 2048
+        and k == 20480
+        and mix == 24
+        and x_flat.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and hc_fn.is_contiguous()
+    ):
+        block_m, num_warps = 32, 1
     _hc_mix_stats_partial_kernel[(triton.cdiv(m, block_m), num_slices)](
         x_flat,
         hc_fn,
@@ -2537,7 +2549,7 @@ def hc_mix_stats_sinkhorn(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
-        num_warps=_HC_MIX_NUM_WARPS,
+        num_warps=num_warps,
         num_stages=_HC_MIX_NUM_STAGES,
     )
     if _is_hip:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from sglang.srt import observation as _obs
 import pickle
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -120,12 +122,24 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
+        previous = self.get_last_batch()
+        after_extend = previous is not None and previous.is_extend_in_batch
+        t0 = time.perf_counter_ns()
         recv_reqs = self._pull_raw_reqs()
+        pulled = time.perf_counter_ns()
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+        if after_extend or recv_reqs:
+            ready = time.perf_counter_ns()
+            pending = bool(self.recv_from_tokenizer.poll(0, zmq.POLLIN))
+            from sglang.srt.models import head_tp4
+            _obs.emit("recv",rank=get_parallel().tp_rank,
+                      previous=head_tp4.step, local=previous.forward_mode.name if previous else None,
+                      mode=getattr(previous,"admit_mode",0), t0=t0, pulled=pulled, ready=ready,
+                      pending=pending,rids=[getattr(x,"rid",None) for x in recv_reqs])
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)

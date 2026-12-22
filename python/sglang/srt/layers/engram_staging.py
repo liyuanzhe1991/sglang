@@ -9,6 +9,7 @@ on a side stream while the previous forward runs; the layer only dequantizes the
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 # and the event of their copy.
 StagedRows = list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
 
+logger = logging.getLogger(__name__)
 _GATHER_THREADS = 16
 
 
@@ -73,6 +75,7 @@ class EngramRowStager:
             return None
         for e in embeds:
             e.enable_scheduler_staging()
+        logger.info("engram host staging: enabled for %d layers", len(embeds))
         return cls(hasher, embeds, device)
 
     def stage(self, batch: ScheduleBatch) -> Optional[StagedRows]:

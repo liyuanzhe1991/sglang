@@ -208,6 +208,15 @@ def _validate_ascend_no_a2a_layout(moe_runner_config: MoeRunnerConfig) -> None:
     )
 
 
+class _MegaMoEDispatcher(BaseDispatcher):
+    """MegaMoE owns the EP exchange. No second set of FlashInfer windows."""
+    def dispatch(self, hidden_states, topk_output):
+        raise RuntimeError("U375 must run dispatch and experts in one kernel")
+
+    def combine(self, combine_input):
+        raise RuntimeError("U375 must combine inside the expert kernel")
+
+
 def create_moe_dispatcher(
     moe_runner_config: MoeRunnerConfig,
     quant_method: FusedMoEMethodBase,
@@ -291,6 +300,12 @@ def create_moe_dispatcher(
                 "flashinfer_rdma requires gated ModelOpt NVFP4/flashinfer_cutlass "
                 "or native SM120 MXFP4/flashinfer_mxfp4 experts."
             )
+        from sglang.srt.layers.moe import sm120_fp4_mega
+
+        if sm120_fp4_mega.enabled():
+            if moe_runner_config.num_fused_shared_experts or moe_runner_config.apply_router_weight_on_input:
+                raise ValueError("U375 requires separate shared experts and output routing weights")
+            return _MegaMoEDispatcher()
         from sglang.srt.layers.moe.token_dispatcher.flashinfer_rdma import (
             FlashinferRdmaDispatcher,
         )

@@ -19,6 +19,7 @@ import multiprocessing as mp
 import signal
 import threading
 import time
+from sglang.srt import observation as _obs
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -868,7 +869,9 @@ class DataParallelController:
             ):
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
+            before = time.perf_counter_ns()
             sock_send(self.workers[rank], req)
+            _obs.emit("dispatch",rid=req.rid,rank=int(rank),before=before,sent=time.perf_counter_ns())
             return True
         return False
 

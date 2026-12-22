@@ -2231,6 +2231,10 @@ class DeepseekV4AttnBackend(
                 run_indexer=False,
             )
         self.tail_source_kv_layer_id = layer.layer_id
+        from sglang.srt import fold_ipc, fold_test
+        if not fold_ipc.channel.quiet:
+            fold_test.log("source",layer=layer.layer_id,local=x.shape[0],
+                full=self.forward_metadata.core_metadata.raw_out_loc.numel())
 
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
         """Switch the late layers onto the tail; the return value goes back to
@@ -4118,6 +4122,9 @@ class DeepseekV4AttnBackend(
             inputs = self._make_low_ratio_decode_indexer_inputs(
                 layer, x, q_lora, req, pos, mode
             )
+            from sglang.srt.models import dplocal
+            if dplocal.skip_index(inputs):
+                return
             if is_source:
                 published = self.decode_candidates.publish_decode(inputs)
                 self._publish_candidate_metadata(published)
@@ -4414,7 +4421,10 @@ class DeepseekV4AttnBackend(
             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
-            if compress_ratio != 0:
+            from sglang.srt.models import dplocal
+            if compress_ratio != 0 and not (
+                compress_ratio in (1, 2) and dplocal.idle_attention()
+            ):
                 extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
                 extra_indices = core_attn_metadata.sparse_page_indices(compress_ratio)
                 extra_topk_lengths = core_attn_metadata.sparse_topk_lengths(

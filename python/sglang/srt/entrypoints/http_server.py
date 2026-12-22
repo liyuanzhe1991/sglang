@@ -30,6 +30,7 @@ import ssl
 import tempfile
 import threading
 import time
+from sglang.srt import observation as _obs
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -453,6 +454,11 @@ async def lifespan(fast_api_app: FastAPI):
                 sidecar = start_sidecar()
 
         # Execute the general warmup
+        if warmup_thread_kwargs.get("workers_frozen"):
+            # Last process. Do not mark Up or yield the listener on failure.
+            from sglang.srt.runtime_context import get_device
+
+            freeze_gc("Tokenizer Manager", get_device().gc_threshold)
         warmup_thread = threading.Thread(
             target=_wait_and_warmup,
             kwargs=warmup_thread_kwargs,
@@ -483,7 +489,10 @@ class ORJSONRequest(Request):
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = orjson.loads(await self.body())
+            body = await self.body()
+            self.scope["_admit_body"] = time.perf_counter_ns()
+            self._json = orjson.loads(body)
+            self.scope["_admit_json"] = time.perf_counter_ns()
         return self._json
 
 
@@ -492,6 +501,7 @@ class ORJSONRoute(APIRoute):
         original_handler = super().get_route_handler()
 
         async def custom_handler(request: Request):
+            request.scope["_admit_http"] = time.perf_counter_ns()
             return await original_handler(ORJSONRequest(request.scope, request.receive))
 
         return custom_handler
@@ -969,7 +979,8 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     """Handle a generate request."""
     # Starlette caches the parsed body, so this is the schema check, not a
     # second decode.
-    contract_error = generate_contract_error(await request.json())
+    body = await request.json()
+    contract_error = _obs.contract(obj, body, request.scope, generate_contract_error)
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
     return await serve_generate_request(obj, request)
@@ -984,6 +995,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
+            _obs.emit("stream", rid=obj.rid)
             try:
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
@@ -2595,6 +2607,7 @@ def _wait_and_warmup(
     launch_callback: Optional[Callable[[], None]] = None,
     execute_warmup_func: Callable = _execute_server_warmup,
     post_warmup_callback: Optional[Callable[[], None]] = None,
+    workers_frozen: bool = False,
 ):
     if get_model().checkpoint_engine_wait_weights_before_ready:
         _wait_weights_ready()
@@ -2615,7 +2628,8 @@ def _wait_and_warmup(
 
     if post_warmup_callback is not None:
         post_warmup_callback()
-    _freeze_gc_after_server_warmup(server_args)
+    if not workers_frozen:
+        _freeze_gc_after_server_warmup(server_args)
 
     # The server is ready for requests
     logger.info("The server is fired up and ready to roll!")
@@ -2961,6 +2975,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    workers_frozen: bool = False,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -2989,6 +3004,7 @@ def _setup_and_run_http_server(
         app.server_args = server_args
         app.warmup_thread_kwargs = dict(
             server_args=server_args,
+            workers_frozen=workers_frozen,
             launch_callback=launch_callback,
             execute_warmup_func=execute_warmup_func,
         )
@@ -3251,6 +3267,35 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    frozen_event = None
+    if os.getenv("AX41_FREEZE_ON_START") == "1":
+        import multiprocessing as mp
+
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        server_args.resolve_once()
+        cfg = resolving_view(server_args)
+        if (
+            cfg.skip_server_warmup
+            and cfg.warmups is None
+            and cfg.disaggregation_mode == "prefill"
+            and cfg.nnodes == cfg.dp_size == 1
+            and cfg.tokenizer_worker_num == cfg.detokenizer_worker_num == 1
+            and not cfg.skip_tokenizer_init
+            and cfg.grpc_port is None
+            and not cfg.checkpoint_engine_wait_weights_before_ready
+            and cfg.ep_join_mode is None
+            and not envs.SGLANG_RUST_SERVER.get()
+            and run_scheduler_process_func is run_scheduler_process
+            and run_detokenizer_process_func is run_detokenizer_process
+        ):
+            # The engine sets the spawn context later, while launching workers.
+            frozen_event = mp.get_context("spawn").Event()
+            run_scheduler_process_func = partial(run_scheduler_process, freeze_on_start=True)
+            run_detokenizer_process_func = partial(
+                run_detokenizer_process, frozen_event=frozen_event
+            )
+
     reserved_socket = _reserve_http_socket(server_args)
     try:
         # Launch subprocesses
@@ -3303,6 +3348,10 @@ def launch_server(
                 else:
                     scheduler_init_result.block_until_scheduler_exits()
         else:
+            # Scheduler readiness covers all ranks. Only the detokenizer has
+            # no init pipe. Its per-launch event cannot leak across restarts.
+            if frozen_event is not None and not frozen_event.wait(timeout=10):
+                raise TimeoutError("Detokenizer did not confirm startup GC freeze")
             _setup_and_run_http_server(
                 server_args,
                 tokenizer_manager,
@@ -3313,6 +3362,7 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                workers_frozen=frozen_event is not None,
             )
     finally:
         if reserved_socket is not None:

@@ -1945,12 +1945,16 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
 
     from sglang.srt.disaggregation.base.conn import StateType
 
-    if kv_args.state_types.count(StateType.SWA) != 2:
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    pp_prefill = get_disagg().disaggregation_mode == "prefill" and parallel.pp_size > 1
+    if not pp_prefill and kv_args.state_types.count(StateType.SWA) != 2:
         raise RuntimeError(
             "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
         )
 
-    return {
+    layout = {
         "num_draft_tokens": get_spec().speculative_num_draft_tokens,
         "compression_ratios": list(ratios),
         "kv_layer_ids": list(kv_args.kv_layer_ids),
@@ -1958,6 +1962,26 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
         "state_types": [state_type.value for state_type in kv_args.state_types],
         "state_item_lens": [list(items) for items in kv_args.state_item_lens],
     }
+    if not pp_prefill:
+        return layout
+
+    # Every stage has its own target SWA. Only the last stage hosts DSpark.
+    # Publish the same ordered descriptor on all PP ranks. Keep this layout
+    # distinct from a flat PD peer so an incompatible decode is rejected.
+    stages = [None] * parallel.pp_size
+    dist.all_gather_object(stages, layout, group=parallel.pp_group.cpu_group)
+    for rank, stage in enumerate(stages):
+        expected = 2 if rank == len(stages) - 1 else 1
+        swa = [items for kind, items in zip(stage["state_types"], stage["state_item_lens"], strict=True)
+               if kind == StateType.SWA.value]
+        if len(swa) != expected or not all(swa):
+            raise RuntimeError(f"DSpark PP{rank}: expected {expected} SWA regions, got {swa}")
+        if stage["num_draft_tokens"] != layout["num_draft_tokens"] or stage["compression_ratios"] != layout["compression_ratios"]:
+            raise RuntimeError(f"Inconsistent DSpark configuration on PP{rank}")
+    logger.info("DSpark prefill layout: rank=%s/%s states=%s per-region layer counts=%s",
+                parallel.pp_rank, parallel.pp_size, layout["state_types"],
+                [len(items) for items in layout["state_item_lens"]])
+    return {"pp_prefill_stages": stages}
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:

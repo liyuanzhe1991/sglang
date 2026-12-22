@@ -243,6 +243,8 @@ class TargetVerifyExecutor:
         if self._simulated_correct_len is None:
             return
         rng = self._simulated_acc_len_rng
+        from sglang.srt.models import head_tp4
+        head_tp4.pair_rng(rng)
         simulated_acc_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
         )

@@ -1815,6 +1815,18 @@ class HybridFp8NvFp4Config(Fp8Config):
             # Fall back to MXFP4 for MTP MoE layers
             if self.is_fp4_experts:
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+                if get_platform().is_sm120 and (
+                    get_moe_runner_backend().is_flashinfer_cutlass()
+                    or sm120_fp4_mega.enabled()
+                ):
+                    # DSpark retains the target's global runner in draft_model_build_scope.
+                    # Select the native E8M0 loader directly for this layer.
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+
+                    return Mxfp4FlashinferCutlassMoEMethod(Fp8MoEMethod(self), prefix=prefix)
+
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )
@@ -2506,6 +2518,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             original_weight_loader=weight_loader,
         )
 
+    def _swizzle_moe_scale(self, scale: torch.Tensor) -> torch.Tensor:
+        # The CUTLASS post-load path aliases derived scales onto the source.
+        # For unpadded expert matrices the permutation is independent per expert.
+        # Keep the original out-of-place operation for other layouts.
+        if (
+            self.enable_flashinfer_cutlass_moe
+            and scale.ndim == 3
+            and scale.size(1) % 128 == 0
+            and scale.size(2) % 4 == 0
+        ):
+            for tile in scale.detach().split(16, dim=0):
+                tile.copy_(swizzle_blockscale(tile))
+            return scale
+        return swizzle_blockscale(scale)
+
     def _uses_serialized_fp8_source(self) -> bool:
         # nvfp4_online overrides this for serialized FP8 source weights.
         return False
@@ -2613,6 +2640,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # rebinds the swizzled scales for every backend that reads them.
         skip_swizzled_blockscales = (
             self.enable_flashinfer_trtllm_moe
+            or moe_runner_backend.is_flashinfer_cutlass()
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_lora_marlin()
@@ -3086,7 +3114,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 )
 
             # Process w13 weights
-            w13_blockscale_swizzled = swizzle_blockscale(layer.w13_weight_scale)
+            w13_blockscale_swizzled = self._swizzle_moe_scale(layer.w13_weight_scale)
             alias_or_bind_derived_param(
                 layer,
                 "w13_weight_scale",
@@ -3127,7 +3155,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 )
 
             # Process w2 weights
-            w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)
+            w2_blockscale_swizzled = self._swizzle_moe_scale(layer.w2_weight_scale)
             alias_or_bind_derived_param(
                 layer,
                 "w2_weight_scale",

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
+from sglang.srt.models import dplocal
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
@@ -152,6 +153,11 @@ def _resolve_elastic_world_num_dp_ranks(
     return live_num_dp_ranks
 
 
+def _admit_mode():
+    from sglang.srt import observation
+    return observation.service_setting()
+
+
 @dataclass
 class MLPSyncBatchInfo:
     num_dp_ranks: int
@@ -175,6 +181,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+
+    head_vote: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -204,6 +212,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                int(self.head_vote),
             ],
             device=device,
             dtype=dtype,
@@ -225,6 +234,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # head_vote
             ],
             device=device,
             dtype=dtype,
@@ -366,6 +376,31 @@ def _update_gather_batch(
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
+    if dplocal.ENABLED:
+        p = None if skip_global_metadata else dplocal.plan(mlp_sync_info, get_parallel().tp_rank)
+        batch.dp_local = p
+        batch.head_tp4 = bool(p and p["head"])
+        batch.direct_c1 = False
+    else:
+        # Decide from the same all-rank metadata, before local-only count truncation.
+        batch.head_tp4 = bool(
+            not skip_global_metadata and mlp_sync_info.num_dp_ranks == 16
+            and mlp_sync_info.can_run_decode_cuda_graph and mlp_sync_info.can_run_draft_cuda_graph
+            and not mlp_sync_info.is_extend_in_batch and not mlp_sync_info.any_health_check
+            and mlp_sync_info.global_num_tokens == [2]*16
+            and mlp_sync_info.tp0_info_cpu[:,13].min().item() > 0
+            and mlp_sync_info.tp0_info_cpu[:,13].min().item() == mlp_sync_info.tp0_info_cpu[:,13].max().item()
+        )
+        batch.direct_c1 = batch.head_tp4 and mlp_sync_info.tp0_info_cpu[0,13].item() == 2
+    batch.admit_mode = 0
+    batch.sim_slot = 0
+    if not skip_global_metadata and mlp_sync_info.is_extend_in_batch:
+        value = mlp_sync_info.tp0_info_cpu[0, 13].item()
+        setting = value // 4 if dplocal.ENABLED else max(0, -value)
+        batch.sim_slot = setting // 16
+        batch.c1_policy = (setting // 4) % 4
+        if setting % 4 == 2 and min(mlp_sync_info.global_num_tokens)==0:
+            batch.admit_mode = 2
     batch.can_run_dp_draft_cuda_graph = mlp_sync_info.can_run_draft_cuda_graph
     batch.can_run_dp_prefill_cuda_graph = mlp_sync_info.can_run_prefill_cuda_graph
     batch.dp_prefill_cuda_graph_max_prefix_len = (
@@ -713,6 +748,15 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        # The existing CPU column carries TP0's atomic setting and each rank's vote.
+        head_vote=((4 * _admit_mode() if parallel.tp_rank == 0 else 0) + dplocal.vote(
+            local_batch, num_tokens, device == "cpu" and not dwdp and not use_world_group
+            and not skip_all_gather and require_mlp_tp_gather
+            and draft_require_mlp_tp_gather is not False
+            and parallel.attn_dp_rank == parallel.tp_rank,
+        )) if dplocal.ENABLED else (1 if local_batch is not None and local_batch.forward_mode.is_decode()
+                   and num_tokens == 2 and len(local_batch.reqs)==num_tokens else
+                   -_admit_mode() if parallel.tp_rank == 0 else 0),
     )
 
     if num_dp_ranks == 1:

@@ -811,6 +811,8 @@ class ModelRunner:
                 moe_ep_rank=expert_rank,
             )
         )
+        from sglang.srt.models import epaudit
+        epaudit.metadata(get_global_expert_location_metadata(), expert_rank)
         if (
             get_parallel().tp_rank == 0
             and envs.SGLANG_LOG_EXPERT_LOCATION_METADATA.get()

@@ -481,6 +481,8 @@ def run_detokenizer_process(
     server_args: ServerArgs,
     port_args: PortArgs,
     detokenizer_manager_class=DetokenizerManager,
+    *,
+    frozen_event=None,
 ):
     kill_itself_when_parent_died()
     setproctitle.setproctitle("sglang::detokenizer")
@@ -492,6 +494,9 @@ def run_detokenizer_process(
     manager = None
     try:
         manager = detokenizer_manager_class(server_args, port_args)
+        if frozen_event is not None:
+            freeze_gc("Detokenizer Manager", get_device().gc_threshold)
+            frozen_event.set()
         if get_serving().tokenizer_worker_num == 1:
             manager.event_loop()
         else:

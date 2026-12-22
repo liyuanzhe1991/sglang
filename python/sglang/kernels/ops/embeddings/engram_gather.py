@@ -118,6 +118,43 @@ def _engram_gather_kernel(
         mask=valid[:, None],
     )
 
+@triton.jit
+def _engram_gather_grid_kernel(
+    w_ptr, s_ptr, ids_ptr, dst_ptr, out_ptr,
+    row_lo, row_hi, n,
+    DIM: tl.constexpr, BLK: tl.constexpr, ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+):
+    # Limit resident work while reading the sorted, pinned MXFP4 table.
+    # Each iteration still scatters to the original token/head position.
+    for base in tl.range(tl.program_id(0) * ROWS, n, tl.num_programs(0) * ROWS):
+        row = base.to(tl.int64) + tl.arange(0, ROWS)
+        valid = row < n
+        idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64)
+        dst = tl.load(dst_ptr + row, mask=valid, other=0).to(tl.int64)
+        # The table holds rows [row_lo, row_hi); an id outside it is not read and
+        # comes out as zeros, which is what the sharded all-reduce sums.
+        owned = valid & (idx >= row_lo) & (idx < row_hi)
+        local = tl.where(owned, idx - row_lo, 0)
+        offs = tl.arange(0, DIM)
+        vals = _dequant_rows(
+            w_ptr.to(tl.int64),
+            s_ptr.to(tl.int64),
+            local[:, None],
+            offs[None, :],
+            owned[:, None],
+            DIM,
+            BLK,
+            E8M0_ZERO,
+            True,
+        )
+        out = tl.where(owned[:, None], vals, 0.0)
+        tl.store(
+            out_ptr + dst[:, None] * DIM + offs[None, :],
+            out.to(tl.bfloat16),
+            mask=valid[:, None],
+        )
+
 
 def _gather_rows_per_program() -> int:
     """Rows per program of the local gather: 16 on SM103 and SM107, where one row
@@ -137,6 +174,7 @@ def engram_gather(
     row_hi: int = 2**62,
     sort_ids: bool = False,
     mxfp4: bool = False,
+    max_ctas: int = 0,
 ) -> torch.Tensor:
     """Gather rows ``ids`` ([N] int) into ``out`` ([N, dim] bf16, contiguous).
 
@@ -162,6 +200,14 @@ def engram_gather(
         dst = None
         if sort_ids:
             ids, dst = torch.sort(ids)
+        if max_ctas > 0 and sort_ids and mxfp4 and (dim, block_size) == (256, 32):
+            rows = 4
+            _engram_gather_grid_kernel[(min(max_ctas, triton.cdiv(n, rows)),)](
+                weight_ptr, scale_ptr, ids, dst, out, row_lo, row_hi, n,
+                DIM=dim, BLK=block_size, ROWS=rows, E8M0_ZERO=_E8M0_ZERO,
+                num_warps=4,
+            )
+            return out
         rows = _gather_rows_per_program()
         _engram_gather_kernel[(triton.cdiv(n, rows),)](
             weight_ptr,

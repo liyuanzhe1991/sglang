@@ -1,4 +1,4 @@
-"""Routed experts of an NVFP4 MoE layer on the DeepGEMM-based SM120 mega kernel.
+"""Routed NVFP4 and DSpark MXFP4 experts on the SM120 MegaMoE kernel.
 
 One persistent kernel per rank does dispatch, FC1 + SwiGLU, FC2 and combine over
 the expert-parallel group (NVFP4 weights x NVFP4 activations), in place of
@@ -84,16 +84,17 @@ def _watch_errors(buffer, rank: int, device: torch.device) -> None:
             )
 
 
-def _buffer(layer, hidden: int, intermediate: int):
+def _buffer(layer, hidden: int, intermediate: int, fmt="nvfp4"):
     # Collective over the EP group; has to exist before CUDA graph capture.
-    if "buffer" not in _state:
+    key = ("buffer", fmt)
+    if key not in _state:
         from sglang.srt.distributed.parallel_state import get_parallel
 
         transport, tile = _transport_and_tile()
         group = get_parallel().moe_ep_group.device_group
         buffer = _fp4().Sm120Fp4MegaMoeBuffer(
             group,
-            "nvfp4",
+            fmt,
             layer.num_experts,
             _max_rows(),
             layer.top_k,
@@ -101,7 +102,7 @@ def _buffer(layer, hidden: int, intermediate: int):
             intermediate,
             transport,
         )
-        _state["buffer"] = buffer
+        _state[key] = buffer
         logger.info(
             "SM120 FP4 MegaMoE buffer: EP%d rank %d, %d experts (%d local) / top-%d, "
             "hidden %d, intermediate %d, %d rows per rank, transport %s, tile %s",
@@ -121,7 +122,38 @@ def _buffer(layer, hidden: int, intermediate: int):
             args=(buffer, buffer.rank, layer.w13_weight.device),
             daemon=True,
         ).start()
-    return _state["buffer"]
+    buf = _state[key]
+    if (buf.num_experts, buf.num_topk, buf.hidden, buf.intermediate_hidden) != (
+        layer.num_experts, layer.top_k, hidden, intermediate
+    ):
+        raise ValueError(f"Inconsistent SM120 {fmt} expert geometry")
+    from sglang.srt.models import u375_capture
+    u375_capture.prepare(buf,layer.w13_weight.device)
+    layer._sm120_fp4_buffer = buf
+    return buf
+
+
+def build_dspark_weights(layer, up_first: bool) -> None:
+    """Repack MXFP4 directly from DSpark's raw E8M0 scales, before swizzling."""
+    w13, s13 = layer.w13_weight.data, layer.w13_weight_scale_inv.data
+    w2, s2 = layer.w2_weight.data, layer.w2_weight_scale_inv.data
+    if s13.dtype != torch.float8_e8m0fnu or s2.dtype != s13.dtype:
+        raise ValueError("Expected native E8M0 scale bytes for DSpark")
+    buf = _buffer(layer, w13.shape[2] * 2, w13.shape[1] // 2, "w4a8")
+    if w13.shape[0] != buf.num_local_experts:
+        raise ValueError("DSpark expert partition disagrees with the EP group")
+    if up_first:
+        w13, s13 = [torch.cat(t.view(torch.uint8).chunk(2, dim=1)[::-1], dim=1)
+                    for t in (w13, s13)]
+    from sglang.srt.models import epaudit
+    epaudit.weight(layer, buf, w13, s13, w2, s2)
+    l1, l2 = _fp4().transform_fp4_weights_for_mega_moe_sm120(
+        (w13.view(torch.uint8), s13.view(torch.uint8)),
+        (w2.view(torch.uint8), s2.view(torch.uint8)), "w4a8"
+    )
+    layer.w13_weight.data, layer.w13_weight_scale_inv.data = l1
+    layer.w2_weight.data, layer.w2_weight_scale_inv.data = l2
+    layer._sm120_fp4_global_scales = None
 
 
 def build_layer_weights(layer, up_first: bool) -> None:
@@ -156,6 +188,8 @@ def build_layer_weights(layer, up_first: bool) -> None:
         w13.shape,
         buffer.num_local_experts,
     )
+    from sglang.srt.models import epaudit
+    epaudit.weight(layer, buffer, w13, sf13, w2, sf2, (w13_scale_2, w2_scale_2))
     l1, l2 = fp4.transform_fp4_weights_for_mega_moe_sm120(
         (w13, sf13), (w2, sf2), "nvfp4"
     )
@@ -184,17 +218,47 @@ def run_routed_experts(layer, hidden_states: torch.Tensor, topk_output) -> torch
     Every rank of the EP group has to call this for every layer of a forward.
     Rows with expert id -1 are not routed.
     """
-    buffer = _state["buffer"]
-    if "aligned" not in _state:
+    buffer = layer._sm120_fp4_buffer
+    key = ("aligned", buffer.fmt)
+    if key not in _state:
         # The kernel waits 30 s for its peers; the ranks reach their first
         # forward further apart than that at boot (rank 0 compiles alone).
         from sglang.srt.distributed.parallel_state import get_parallel
 
         get_parallel().moe_ep_group.barrier()
-        _state["aligned"] = True
+        _state[key] = True
+        logger.info("U375 HP first call rank=%d format=%s rows=%d GIN=%#x kernel=%s",
+                    buffer.rank, buffer.fmt, hidden_states.shape[0], buffer.gin_mask,
+                    buffer.ext.__file__)
     _, tile = _transport_and_tile()
+    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens, get_is_extend_in_batch
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+    if TopKOutputChecker.format_is_bypassed(topk_output):
+        topk_output = topk_output.to_standard()
     rows = hidden_states.shape[0]
     topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
+    # Context preparation may be longer than a decode window. All EP ranks
+    # must issue the same number of calls, including ranks with no local rows.
+    cap = buffer.num_max_tokens_per_rank
+    if get_is_extend_in_batch():
+        sizes = get_dp_global_num_tokens()
+        longest = max(sizes) if sizes else rows
+        if longest > cap:
+            if not sizes or rows > longest:
+                raise ValueError("Missing or inconsistent DP lengths for U375 prefill")
+            return torch.cat([
+                _run_chunk(layer, hidden_states[i:i+cap], topk_ids[i:i+cap],
+                           topk_weights[i:i+cap], buffer, tile)
+                for i in range(0, longest, cap)
+            ])
+    if rows > cap:
+        raise ValueError(f"SM120 verify rows {rows} exceed capacity {cap}")
+    return _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile)
+
+
+def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
+    rows = hidden_states.shape[0]
     if rows == 0:  # a rank without rows still enters the kernel: one unrouted row
         hidden_states = hidden_states.new_zeros((1, hidden_states.shape[1]))
         topk_ids = torch.full(
@@ -203,22 +267,36 @@ def run_routed_experts(layer, hidden_states: torch.Tensor, topk_output) -> torch
         topk_weights = torch.zeros(
             (1, layer.top_k), dtype=torch.float32, device=hidden_states.device
         )
-    if hidden_states.shape[0] > _max_rows():
-        raise RuntimeError(
-            f"SM120 FP4 MegaMoE takes at most {_max_rows()} rows per rank, "
-            f"got {hidden_states.shape[0]}"
-        )
+    if buffer.fmt == "w4a8":
+        s13, s2 = layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    else:
+        s13, s2 = layer.w13_weight_scale, layer.w2_weight_scale
     output = torch.empty_like(hidden_states, dtype=torch.bfloat16)
+    from sglang.srt.models import epaudit
+    if epaudit.enabled:
+        epaudit.u375(layer, buffer, topk_ids)
+    from sglang.srt.models import u375_capture
+    sample=u375_capture.slot(int(layer.layer_id),buffer,tile,topk_ids)
     _fp4().fp4_mega_moe_sm120(
         output,
         hidden_states,
         topk_ids,
         topk_weights,
-        (layer.w13_weight.data, layer.w13_weight_scale.data),
-        (layer.w2_weight.data, layer.w2_weight_scale.data),
+        (layer.w13_weight.data, s13.data),
+        (layer.w2_weight.data, s2.data),
         buffer,
         layer._sm120_fp4_global_scales,
         activation_clamp=layer.moe_runner_config.swiglu_limit,
         tile_tokens=tile,
+        stamps=sample,
     )
+    if sample is not None:
+        u375_capture.keep_ids(int(layer.layer_id),topk_ids)
+    if not layer.__dict__.get("_u375_audited", False):
+        layer.__dict__["_u375_audited"] = True
+        logger.info(
+            "U375 layer call rank=%d format=%s layer=%s GIN=%#x transport=%s",
+            buffer.rank, buffer.fmt, layer.layer_id,
+            buffer.gin_mask, buffer.transport,
+        )
     return output[:rows]

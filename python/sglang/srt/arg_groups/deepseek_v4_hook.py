@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import json
 import logging
 from typing import TYPE_CHECKING
@@ -133,11 +134,6 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
                 f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
-    # One mapping per TP group, which its ranks open through /proc.
-    if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
-        raise ValueError(
-            "--engram-config: replication 'per_node' needs the TP group on one node."
-        )
     declare_resolution(server_args, "_resolve_engram_config", engram_config=config)
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
@@ -426,7 +422,29 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
         ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
+        (
+            "pipeline parallelism outside independent SM120 DSpark text prefill",
+            cfg.pp_size > 1 and not (
+                get_platform().is_sm120
+                and cfg.pp_size == 8 and cfg.tp_size == 2 and cfg.ep_size == 2
+                and cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"
+                and cfg.attn_dp_size == cfg.dcp_size == cfg.moe_dp_size == 1
+                and os.getenv("AX41_FOLD") == "1"
+                and os.getenv("SGLANG_PP_LAYER_PARTITION") == "5,5,5,5,5,5,5,5"
+                and cfg.speculative_dspark_block_size == 5
+                and cfg.skip_server_warmup
+                and not cfg.enable_return_hidden_states
+                and envs.SGLANG_STANDALONE_PREFILL_CACHE.get()
+                and cfg.disaggregation_mode == "prefill"
+                and cfg.speculative_algorithm == "DSPARK"
+                and cfg.speculative_dspark_block_size is not None
+                and cfg.speculative_dspark_block_size >= 3
+                and cfg.language_model_only
+                and cfg.cuda_graph_config.prefill.backend == Backend.DISABLED
+                and cfg.enable_decoder_swa_bounded_replay is True
+                and not cfg.enable_encoder_swa_bounded_replay
+            ),
+        ),
     )
     for feature, enabled in unsupported:
         if enabled:

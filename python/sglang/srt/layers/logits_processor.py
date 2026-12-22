@@ -1363,6 +1363,13 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
+                from sglang.srt.models import head_tp4
+                cooperative = head_tp4.project(lhs,lm_head.weight,"target")
+                if cooperative is not None:
+                    if out is not None and out.dtype == lm_head.weight.dtype:
+                        out.copy_(cooperative)
+                        return out
+                    return cooperative
                 if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:

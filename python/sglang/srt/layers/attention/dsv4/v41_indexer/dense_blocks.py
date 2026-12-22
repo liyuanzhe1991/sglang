@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALI
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
+    _try_c1_write,
     decode_scores,
     get_deep_gemm_prefill_data,
     prefill_requests,
@@ -117,6 +118,9 @@ class DenseBlocksBackend:
                 )
             )
         select_decode(inputs, d, inputs.indexer.index_topk)
+        from . import c1shadow
+        if c1shadow.enabled:
+            c1shadow.publish(published.blocks)
         return published
 
     def consume_decode(
@@ -136,6 +140,8 @@ class DenseBlocksBackend:
         if isinstance(d, PagedDecodeScores):
             assert published.decode_mask is not None
             select_decode(inputs, d, inputs.indexer.index_topk)
+            return
+        if _try_c1_write(inputs, d, blocks=published.blocks, block_size=self.block_size):
             return
         k = min(inputs.indexer.index_topk, d.lmax)
         idx = topk_among_blocks(

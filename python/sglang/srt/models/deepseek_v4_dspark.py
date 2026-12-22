@@ -896,6 +896,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 positions=positions,
             )
 
+        from sglang.srt import fold_ipc, fold_test
+        if not fold_ipc.channel.quiet:
+            fold_test.log("draft_store",layers=[s.self_attn.layer_id for s in self.stages],
+                pos=positions.cpu().tolist(),loc=swa_loc.cpu().tolist(),
+                rows=[kv.shape[0] for kv in kvs],input_sha=[fold_test.digest(kv) for kv in kvs])
+
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.embed_tokens is None:
             raise ValueError(
@@ -1098,6 +1104,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             params_dict=params_dict, loaded_params=loaded_params
         )
         self.post_load_weights()
+        from sglang.srt import fold_test
+        fold_test.log("full_draft", layers=[s.self_attn.layer_id for s in self.stages],
+           experts=[s.mlp.experts.num_local_experts for s in self.stages],
+           params=sorted(loaded_params))
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:

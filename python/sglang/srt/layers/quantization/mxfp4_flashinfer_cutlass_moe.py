@@ -139,6 +139,11 @@ class Mxfp4FlashinferCutlassMoEMethod:
         return requested_method
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        from sglang.srt.layers.moe import sm120_fp4_mega
+
+        if self._use_mxfp8_act_scaling and sm120_fp4_mega.enabled():
+            sm120_fp4_mega.build_dspark_weights(layer, self.load_up_proj_weight_first)
+            return
         # Preserve the base FP4 post-load handling.
         self._fp8.process_weights_after_loading(layer)
 
