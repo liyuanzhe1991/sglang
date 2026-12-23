@@ -36,13 +36,76 @@ _ALLOWED_MODES = ("", "0", "off", "false", "resmx", "w", "wa")
 
 _lib = None
 _lib_has_fast_add = False
-_SCRATCH_CACHE: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+_lib_has_wave4 = False
+_SCRATCH_CACHE: Dict[Tuple[int, int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 _target_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _draft_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _shared_active_layers: Set[int] = set()
 _installed_target = False
 _installed_draft = False
 _installed_shared = False
+
+
+def wave4_fused_enabled() -> bool:
+    return os.environ.get("AX41_WAVE4_FUSE", "0") == "1"
+
+
+def wave4_mhc_resmx_enabled() -> bool:
+    return os.environ.get("AX41_WAVE4_MHC_RESMX", "0") == "1"
+
+
+class Resmx2MOutput:
+    """Deferred 2M resmx GEMM output [2*M, N] bf16 awaiting fused downstream consumer (0 bit diffs)."""
+
+    __slots__ = ("y2m", "m")
+
+    def __init__(self, y2m: torch.Tensor, m: int):
+        self.y2m = y2m
+        self.m = m
+
+    @property
+    def shape(self):
+        return (self.m, self.y2m.shape[1])
+
+    @property
+    def dtype(self):
+        return self.y2m.dtype
+
+    @property
+    def device(self):
+        return self.y2m.device
+
+    def materialize(self) -> torch.Tensor:
+        return _resmx_add(self.y2m, self.m)
+
+
+class RoutedSharedResmx:
+    """Deferred (routed [M, 5120], shared_2m [2*M, 5120]) awaiting fused mHC post+combine+norm."""
+
+    __slots__ = ("routed", "shared_2m", "m")
+
+    def __init__(self, routed: torch.Tensor, shared_2m: torch.Tensor, m: int):
+        self.routed = routed
+        self.shared_2m = shared_2m
+        self.m = m
+
+    @property
+    def shape(self):
+        return self.routed.shape
+
+    @property
+    def dtype(self):
+        return self.routed.dtype
+
+    @property
+    def device(self):
+        return self.routed.device
+
+    def materialize(self) -> torch.Tensor:
+        if self.m > 0:
+            s = _resmx_add(self.shared_2m, self.m)
+            return s.add_(self.routed)
+        return self.shared_2m.add_(self.routed)
 
 
 def _parse_mode(env_name: str) -> str:
@@ -114,7 +177,7 @@ def is_draft_layer_nvfp4(layer_id: int, proj: str) -> bool:
 
 
 def _load_lib():
-    global _lib, _lib_has_fast_add
+    global _lib, _lib_has_fast_add, _lib_has_wave4
     if _lib is not None:
         return _lib
     so_path = os.environ.get("AX41_PROJ_FLEX_SO", "")
@@ -134,8 +197,108 @@ def _load_lib():
     _lib_has_fast_add = hasattr(lib, "proj_resmx_add_inplace")
     if _lib_has_fast_add:
         lib.proj_resmx_add_inplace.argtypes = [C.c_void_p, C.c_int, C.c_void_p]
+    _lib_has_wave4 = (
+        hasattr(lib, "proj_fused_resmx_q_norm_rope")
+        and hasattr(lib, "proj_fused_qnorm_resmx_pack_1280")
+        and hasattr(lib, "proj_fused_shared_resmx_swiglu_pack_2304")
+    )
+    if _lib_has_wave4:
+        lib.proj_fused_resmx_q_norm_rope.argtypes = [C.c_void_p] * 4 + [C.c_int] * 5 + [C.c_float, C.c_void_p]
+        lib.proj_fused_qnorm_resmx_pack_1280.argtypes = [C.c_void_p] * 6 + [C.c_int, C.c_int, C.c_float, C.c_int, C.c_void_p]
+        lib.proj_fused_shared_resmx_swiglu_pack_2304.argtypes = [C.c_void_p] * 4 + [C.c_int, C.c_void_p]
     _lib = lib
     return lib
+
+
+def fused_qnorm_resmx_pack_1280(
+    q_raw: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    q_lin,
+    write_bf16: bool,
+) -> Tuple[torch.Tensor | None, Tuple[torch.Tensor, torch.Tensor]]:
+    """Wave 4 F2: Fused RMSNorm(1280) + resmx_pack(mode=3, K=1280), 0 bit diffs."""
+    lib = _load_lib()
+    m = q_raw.shape[0]
+    payload, scales = _get_resmx_scratch(q_raw.device, m, 1280)
+    y_bf16 = torch.empty((m, 1280), dtype=torch.bfloat16, device=q_raw.device) if write_bf16 else None
+    rc = lib.proj_fused_qnorm_resmx_pack_1280(
+        q_raw.data_ptr(),
+        norm_weight.data_ptr(),
+        q_lin.a_mul.data_ptr(),
+        y_bf16.data_ptr() if write_bf16 else 0,
+        payload.data_ptr(),
+        scales.data_ptr(),
+        m,
+        q_raw.stride(0),
+        float(eps),
+        1 if write_bf16 else 0,
+        torch.cuda.current_stream().cuda_stream,
+    )
+    if rc:
+        raise RuntimeError(f"proj_fused_qnorm_resmx_pack_1280 failed with CUDA error {rc}")
+    return y_bf16, (payload, scales)
+
+
+def fused_resmx_q_norm_rope(
+    q_2m: torch.Tensor,
+    q_out: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    apply_norm: bool,
+    eps: float,
+) -> torch.Tensor:
+    """Wave 4 F1: Fused resmx_add([2M, H*512]) + optional per-head RMSNorm + RoPE(64), 0 bit diffs."""
+    lib = _load_lib()
+    m = q_out.shape[0]
+    h = q_out.shape[1]
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    pos_i64 = 1 if positions.dtype == torch.int64 else 0
+    rc = lib.proj_fused_resmx_q_norm_rope(
+        q_2m.data_ptr(),
+        q_out.data_ptr(),
+        freqs_real.data_ptr(),
+        positions.data_ptr(),
+        pos_i64,
+        m,
+        h,
+        q_out.stride(0),
+        1 if apply_norm else 0,
+        float(eps),
+        torch.cuda.current_stream().cuda_stream,
+    )
+    if rc:
+        raise RuntimeError(f"proj_fused_resmx_q_norm_rope failed with CUDA error {rc}")
+    return q_out
+
+
+def fused_shared_resmx_forward(
+    x: torch.Tensor,
+    q_gu,
+    q_dn,
+    backend: str,
+    defer_down_add: bool = False,
+):
+    """Wave 4 F3: gate_up(resmx 2M) -> fused(resmx_add + silu_and_mul + resmx_pack 2304) -> down_proj(resmx 2M)."""
+    lib = _load_lib()
+    m = x.shape[0]
+    a_gu, s_gu = _pack_flex(x.contiguous(), q_gu.a_mul, 2)
+    y_gu_2m = q_gu._gemm(a_gu, s_gu, q_gu.weight, q_gu.scales, backend=backend)
+    a_dn, s_dn = _get_resmx_scratch(x.device, m, 2304)
+    rc = lib.proj_fused_shared_resmx_swiglu_pack_2304(
+        y_gu_2m.data_ptr(),
+        q_dn.a_mul.data_ptr(),
+        a_dn.data_ptr(),
+        s_dn.data_ptr(),
+        m,
+        torch.cuda.current_stream().cuda_stream,
+    )
+    if rc:
+        raise RuntimeError(f"proj_fused_shared_resmx_swiglu_pack_2304 failed with CUDA error {rc}")
+    y_dn_2m = q_dn._gemm(a_dn, s_dn, q_dn.weight, q_dn.scales, backend=backend)
+    if defer_down_add:
+        return Resmx2MOutput(y_dn_2m, m)
+    return _resmx_add(y_dn_2m, m)
 
 
 def _proj_flex_fast_enabled() -> bool:
@@ -265,6 +428,37 @@ def _wrap_linear(module, q, method: str, valid_rows: Tuple[int, ...], is_target:
     module._t21_nvfp4_method = method
     module._t21_nvfp4_layer = layer_id
     module._t21_nvfp4_name = name
+    module._t21_nvfp4_q = q
+    module._t21_nvfp4_valid_rows = valid_rows
+
+
+def _wrap_shared_mlp(mlp_mod, q_gu, q_dn, method: str, backend: str, valid_rows: Tuple[int, ...]):
+    """Wave 4 F3: wrap DeepseekV2MLP.forward for fused shared-expert resmx + swiglu + pack."""
+    orig_mlp_fwd = mlp_mod.forward
+
+    def forward(x, forward_batch=None, gemm_output_zero_allocator=None, gateup_pre_quant=None):
+        if (
+            wave4_fused_enabled()
+            and method == "resmx"
+            and gateup_pre_quant is None
+            and getattr(mlp_mod, "swiglu_limit", None) is None
+            and torch.is_tensor(x)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[0] in valid_rows
+            and _proj_flex_fast_enabled()
+        ):
+            return fused_shared_resmx_forward(
+                x, q_gu, q_dn, backend, defer_down_add=wave4_mhc_resmx_enabled()
+            )
+        return orig_mlp_fwd(
+            x,
+            forward_batch=forward_batch,
+            gemm_output_zero_allocator=gemm_output_zero_allocator,
+            gateup_pre_quant=gateup_pre_quant,
+        )
+
+    mlp_mod.forward = forward
 
 
 @torch.no_grad()
@@ -496,6 +690,7 @@ def install_target_shared(model, emit_fn=None) -> dict:
             warmed = True
         _wrap_shared_linear(se.gate_up_proj, q_gu, mode, backend, valid_rows, i, "gate_up_proj")
         _wrap_shared_linear(se.down_proj, q_dn, mode, backend, valid_rows, i, "down_proj")
+        _wrap_shared_mlp(se, q_gu, q_dn, mode, backend, valid_rows)
         _shared_active_layers.add(i)
         summary["layers"].append(i)
 

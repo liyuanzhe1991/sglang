@@ -1920,6 +1920,27 @@ class MQALayer(MqaAttentionBase):
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
                 )
                 return y, Mxfp8SwizzledInput(quant, scale)
+        if _is_cuda and getattr(self.wq_b, "_t21_nvfp4_method", None) == "resmx":
+            from sglang.srt.models import t21_proj
+
+            if (
+                t21_proj.wave4_fused_enabled()
+                and t21_proj._proj_flex_fast_enabled()
+                and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+                and q.ndim == 2
+                and q.shape[1] == 1280
+                and q.stride(1) == 1
+                and q.shape[0] in getattr(self.wq_b, "_t21_nvfp4_valid_rows", ())
+            ):
+                need_bf16 = self.indexer is not None
+                y_bf16, packed = t21_proj.fused_qnorm_resmx_pack_1280(
+                    q,
+                    self.q_norm.weight.data,
+                    self.q_norm.variance_epsilon,
+                    self.wq_b._t21_nvfp4_q,
+                    write_bf16=need_bf16,
+                )
+                return y_bf16, packed
         q = self.q_norm(q)
         return q, q
 
@@ -1940,6 +1961,33 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            isinstance(q, tuple)
+            and len(q) == 2
+            and getattr(self.wq_b, "_t21_nvfp4_method", None) == "resmx"
+            and not self.use_mega_attention
+            and (q_out is None or q_out.dtype == torch.bfloat16)
+        ):
+            from sglang.srt.models import t21_proj
+
+            q_lin = self.wq_b._t21_nvfp4_q
+            a, s = q
+            m = a.shape[0] // 2
+            y_2m = q_lin._gemm(a, s, q_lin.weight, q_lin.scales)
+            if q_out is None:
+                q_out = torch.empty(
+                    (m, self.n_local_heads, self.head_dim),
+                    dtype=torch.bfloat16,
+                    device=y_2m.device,
+                )
+            return t21_proj.fused_resmx_q_norm_rope(
+                y_2m,
+                q_out,
+                self.freqs_cis,
+                positions,
+                apply_norm=bool(self.q_head_norm),
+                eps=self.eps,
+            )
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
@@ -2789,6 +2837,8 @@ class MQALayer(MqaAttentionBase):
             )
         if isinstance(out, mhc.AttnOutput):
             return mhc.AttnOutput(pad_with_zero_rows(out.partial, x.shape[0]))
+        if hasattr(out, "materialize"):
+            out = out.materialize()
         return pad_with_zero_rows(out, x.shape[0])
 
     def forward(
@@ -3305,6 +3355,26 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
+        if (
+            not defer_all_reduce
+            and self.attn_tp_size == 1
+            and isinstance(o, torch.Tensor)
+            and getattr(self.wo_b, "_t21_nvfp4_method", None) == "resmx"
+            and o.ndim == 3
+            and o.dtype == torch.bfloat16
+        ):
+            from sglang.srt.models import t21_proj
+
+            if (
+                t21_proj.wave4_mhc_resmx_enabled()
+                and t21_proj._proj_flex_fast_enabled()
+                and o.shape[0] in getattr(self.wo_b, "_t21_nvfp4_valid_rows", ())
+            ):
+                x2d = o.flatten(1).contiguous()
+                q_lin = self.wo_b._t21_nvfp4_q
+                a, s = t21_proj._pack_flex(x2d, q_lin.a_mul, 2)
+                y_2m = q_lin._gemm(a, s, q_lin.weight, q_lin.scales)
+                return t21_proj.Resmx2MOutput(y_2m, x2d.shape[0])
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,

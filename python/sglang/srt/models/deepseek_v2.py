@@ -669,6 +669,26 @@ def _scale_routed_and_add_shared(
 ) -> torch.Tensor:
     """Apply any outstanding routed scale before adding the shared output."""
     if shared is not None:
+        from sglang.srt.models.t21_proj import Resmx2MOutput, RoutedSharedResmx, wave4_mhc_resmx_enabled
+
+        if isinstance(shared, Resmx2MOutput):
+            if fused_in_topk:
+                return RoutedSharedResmx(routed, shared.y2m, shared.m)
+            return shared.materialize().add_(routed, alpha=routed_scaling_factor)
+        if (
+            fused_in_topk
+            and wave4_mhc_resmx_enabled()
+            and routed.is_cuda
+            and shared.is_cuda
+            and routed.dtype == shared.dtype == torch.bfloat16
+            and routed.shape == shared.shape
+            and routed.ndim == 2
+            and routed.shape[1] == 5120
+            and routed.is_contiguous()
+            and shared.is_contiguous()
+            and routed.shape[0] <= 128
+        ):
+            return RoutedSharedResmx(routed, shared, 0)
         if fused_in_topk:
             return shared.add_(routed)
         return shared.add_(routed, alpha=routed_scaling_factor)
@@ -1804,8 +1824,34 @@ class DeepseekV2MoE(nn.Module):
             # Both paths read the prepared hidden_states. Keep submission and join order.
             if early:
                 self.alt_stream.wait_stream(torch.cuda.current_stream())
-            # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+            from sglang.kernels.ops.moe import sm120_router_wave4
+
+            use_w4_router = (
+                sm120_router_wave4.enabled()
+                and not getattr(self, "is_hash", False)
+                and not self.is_nextn
+                and self.is_deepseek_v4
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and 1 <= hidden_states.shape[0] <= 32
+                and hidden_states.shape[1] == 5120
+                and self.gate.weight.shape == (384, 5120)
+                and self.gate.weight.dtype == torch.bfloat16
+                and self.gate.e_score_correction_bias is not None
+                and self.gate.e_score_correction_bias_vl is None
+                and self.num_fused_shared_experts == 0
+                and not getattr(self.topk, "enable_waterfill", False)
+                and self.topk.topk_config.scoring_func == "sqrtsoftplus"
+                and self.topk.topk_config.sqrtsoftplus_log1p
+                and self.topk.topk_config.renormalize
+                and self.topk.topk_config.top_k == 6
+                and not get_exec().deterministic.enable_deterministic_inference
+            )
+            router_logits = None
+            if not use_w4_router:
+                # router_logits: (num_tokens, n_experts)
+                router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if (
                 not sbo_enabled_flag
                 and self.num_fused_shared_experts == 0
@@ -1816,7 +1862,10 @@ class DeepseekV2MoE(nn.Module):
                         self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
                         shared_output = self._forward_shared_experts(hidden_states)
-                        shared_output.record_stream(self.alt_stream)
+                        if hasattr(shared_output, "record_stream"):
+                            shared_output.record_stream(self.alt_stream)
+                        elif hasattr(shared_output, "y2m"):
+                            shared_output.y2m.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
                     if is_in_breakable_cuda_graph():
                         # The MoE call below is an eager break, so record
@@ -1827,16 +1876,46 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if use_w4_router:
+                num_non_pad, dispatch_info = self.topk._resolve_routing_inputs(None, None)
+                l2p_map = None
+                if dispatch_info is not None:
+                    if dispatch_info.ep_dispatch_algorithm == "static":
+                        l2p_map = dispatch_info.partial_logical_to_rank_dispatch_physical_map
+                    else:
+                        use_w4_router = False
+                if use_w4_router:
+                    scale = (
+                        float(self.topk.topk_config.routed_scaling_factor or 1.0)
+                        if self.topk.topk_config.apply_routed_scaling_factor_on_output
+                        else 1.0
+                    )
+                    w4_w, w4_i = sm120_router_wave4.sm120_router_gemm_topk6(
+                        hidden_states,
+                        self.gate.weight,
+                        self.gate.e_score_correction_bias,
+                        routed_scaling_factor=scale,
+                        l2p_map=l2p_map,
+                        num_token_non_padded=num_non_pad,
+                    )
+                    topk_output = StandardTopKOutput(
+                        topk_weights=w4_w,
+                        topk_ids=w4_i,
+                        router_logits=w4_w,
+                    )
+            if not use_w4_router:
+                if router_logits is None:
+                    router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
+                )
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                    **topk_kwargs,
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

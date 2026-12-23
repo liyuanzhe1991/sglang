@@ -2,6 +2,7 @@ import functools
 import importlib
 import logging
 import math
+import os
 import threading
 from typing import Tuple
 
@@ -2687,7 +2688,8 @@ def hc_mix_stats_sinkhorn_bf16x3(
     mix = (2 + hc_mult) * hc_mult
     hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
     if decode_grid:
-        slices, block_m = 64, 64
+        slices = 64
+        block_m = 16 if (m <= 32 and os.environ.get("AX41_WAVE4_MHC_BF16", "0") == "1") else 64
     else:
         slices = _HC_MIX_COMPENSATED_SLICES
         block_m = 64 if hopper_medium else _HC_MIX_BF16X3_BLOCK_M

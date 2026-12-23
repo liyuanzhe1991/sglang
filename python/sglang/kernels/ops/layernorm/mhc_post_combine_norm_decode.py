@@ -89,6 +89,8 @@ def _mhc_post_combine_norm_decode(
     moe_sf: Optional[torch.Tensor] = None,
     moe_shared_sf: Optional[torch.Tensor] = None,
     moe_shared_block_m: int = 0,
+    x_extra: Optional[torch.Tensor] = None,
+    x_extra_stride_rows: int = 0,
 ) -> None:
     _module(threads, split).run(
         x,
@@ -107,6 +109,8 @@ def _mhc_post_combine_norm_decode(
         moe_sf,
         moe_shared_sf,
         moe_shared_block_m,
+        x_extra,
+        x_extra_stride_rows,
     )
 
 
@@ -121,6 +125,8 @@ def mhc_post_combine_norm_decode(
     *,
     quant: bool = False,
     moe_input: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = None,
+    x_extra: Optional[torch.Tensor] = None,
+    x_extra_stride_rows: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Return ``(updated_residual, normed_rows, q, sf)``; ``q``/``sf`` are None
     unless ``quant``. ``moe_input`` is ``MegaMoeInput.views()``: the normed rows
@@ -134,6 +140,7 @@ def mhc_post_combine_norm_decode(
         )
     else:
         q = sf = x.new_empty(0)
+    mx, ms, ss, mbm = (None, None, None, 0) if moe_input is None else moe_input
     _mhc_post_combine_norm_decode(
         x,
         residual,
@@ -148,7 +155,12 @@ def mhc_post_combine_norm_decode(
         eps,
         quant,
         *_pick_config(m, x.device, quant),
-        *(() if moe_input is None else moe_input),
+        mx,
+        ms,
+        ss,
+        mbm,
+        x_extra,
+        x_extra_stride_rows,
     )
     if not quant:
         return updated, normalized, None, None

@@ -22,6 +22,7 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -382,9 +383,15 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    sm120_decode_bf16 = (
+        get_platform().is_sm120
+        and _SM120_MHC_BF16_MID
+        and os.environ.get("AX41_WAVE4_MHC_BF16", "0") == "1"
+        and x_flat.shape[0] >= 6
+    )
     if (
         x.is_cuda
-        and x_flat.shape[0] >= 32
+        and (x_flat.shape[0] >= 32 or sm120_decode_bf16)
         and x_flat.is_contiguous()
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
@@ -401,7 +408,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         bf16_parts is not None
         and get_platform().is_sm120
         and _SM120_MHC_BF16_MID
-        and 32 <= x_flat.shape[0] < 4096
+        and ((32 <= x_flat.shape[0] < 4096) or (sm120_decode_bf16 and x_flat.shape[0] < 32))
         and x_flat.shape[1] % 4096 == 0
     )
     bf16_decode_grid = (
@@ -604,6 +611,8 @@ def post(
     comb: torch.Tensor,
 ) -> torch.Tensor:
     """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
+    if hasattr(x, "materialize"):
+        x = x.materialize()
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
@@ -751,6 +760,31 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    from sglang.srt.models.t21_proj import Resmx2MOutput, RoutedSharedResmx
+
+    x_extra = None
+    x_extra_stride_rows = 0
+    y_deferred = None
+    if isinstance(y, (Resmx2MOutput, RoutedSharedResmx)):
+        y_deferred = y
+        if (
+            next is not None
+            and next.norm_fusable
+            and _can_use_decode_post_combine(cfg, y.shape[0])
+            and not (next.hc is not None and next.extend and _can_use_mega_mhc(cfg))
+        ):
+            if isinstance(y, Resmx2MOutput):
+                y_main = y.y2m[: y.m]
+                x_extra = y.y2m[y.m :]
+                x_extra_stride_rows = 0
+            else:
+                y_main = y.routed
+                x_extra = y.shared_2m
+                x_extra_stride_rows = y.m
+            y = y_main
+        else:
+            y = y.materialize()
+            y_deferred = None
     if (
         next is not None
         and next.norm_fusable
@@ -812,6 +846,8 @@ def _post_fusion(
             next.norm.variance_epsilon,
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
+            x_extra=x_extra,
+            x_extra_stride_rows=x_extra_stride_rows,
         )
         if quant:
             return HcState(

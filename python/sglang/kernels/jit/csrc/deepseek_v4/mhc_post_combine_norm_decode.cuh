@@ -57,9 +57,14 @@ struct MhcPostCombineNormDecodeParams {
   uint8_t *moe_x, *moe_sf, *moe_shared_sf;
   uint64_t moe_sf_stride_bytes, moe_shared_col_stride;
   uint32_t moe_shared_block_m;
+  // Wave 4 (T37) optional fused resmx/shared inputs (0 bit diffs vs separate resmx_add + shared.add_(routed)):
+  //   x_extra != nullptr, x_extra_stride_rows == 0: x_eff = bf16(x[row] + x_extra[row])  (wo_b resmx 2nd half or routed+shared)
+  //   x_extra != nullptr, x_extra_stride_rows > 0:  x_eff = bf16(bf16(x_extra[row] + x_extra[row+rows]) + x[row])  (routed + shared_resmx)
+  const bf16_t *x_extra;
+  int64_t x_extra_stride_rows;
 };
 
-template <int Threads, int Split, bool Quant, bool MoeQuant = false>
+template <int Threads, int Split, bool Quant, bool MoeQuant = false, bool HasExtra = false>
 __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
     const __grid_constant__ MhcPostCombineNormDecodeParams p) {
   using namespace device;
@@ -127,6 +132,30 @@ __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
     const int vid = rank * kVectors + tid + j * Threads;
     V x, residual[4];
     x.load(x_ptr + row * 5120, vid);
+    if constexpr (HasExtra) {
+      V xe1;
+      xe1.load(p.x_extra + row * 5120, vid);
+      if (p.x_extra_stride_rows > 0) {
+        V xe2;
+        xe2.load(p.x_extra + (row + p.x_extra_stride_rows) * 5120, vid);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const auto a = cast<fp32x2_t>(xe1[k]);
+          const auto b = cast<fp32x2_t>(xe2[k]);
+          // Exact resmx_add rounding then shared.add_(routed) rounding
+          const auto sh = cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{a.x + b.x, a.y + b.y}));
+          const auto rt = cast<fp32x2_t>(x[k]);
+          x[k] = cast<bf16x2_t>(fp32x2_t{sh.x + rt.x, sh.y + rt.y});
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const auto a = cast<fp32x2_t>(x[k]);
+          const auto b = cast<fp32x2_t>(xe1[k]);
+          x[k] = cast<bf16x2_t>(fp32x2_t{a.x + b.x, a.y + b.y});
+        }
+      }
+    }
 #pragma unroll
     for (int r = 0; r < 4; ++r)
       residual[r].load(residual_ptr + row * 20480 + r * 5120, vid);
@@ -314,7 +343,9 @@ struct MhcPostCombineNormDecode {
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_x,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_sf,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_shared_sf,
-      int64_t moe_shared_block_m) {
+      int64_t moe_shared_block_m,
+      tvm::ffi::Optional<tvm::ffi::TensorView> x_extra,
+      int64_t x_extra_stride_rows) {
     using namespace host;
     auto m = SymbolicSize{"num_tokens"};
     auto dev = SymbolicDevice{};
@@ -333,6 +364,13 @@ struct MhcPostCombineNormDecode {
     for (const auto* ptr :
          {x.data_ptr(), residual.data_ptr(), weight.data_ptr(), residual_out.data_ptr(), output.data_ptr()}) {
       CHECK_HOST(reinterpret_cast<uintptr_t>(ptr) % 16 == 0) << "BF16 pointers must be 16-byte aligned";
+    }
+    const bf16_t* x_extra_ptr = nullptr;
+    if (x_extra.has_value()) {
+      const auto xe = x_extra.value();
+      CHECK_HOST(xe.size(1) == 5120 && xe.stride(1) == 1 && xe.stride(0) == 5120) << "x_extra must be [>=rows, 5120] contiguous";
+      CHECK_HOST(reinterpret_cast<uintptr_t>(xe.data_ptr()) % 16 == 0) << "x_extra must be 16B aligned";
+      x_extra_ptr = static_cast<const bf16_t*>(xe.data_ptr());
     }
     if (rows == 0) return;
     CHECK_HOST(Split == 1 || rows <= 65535) << "rows go in grid.y";
@@ -354,7 +392,9 @@ struct MhcPostCombineNormDecode {
         nullptr,
         0,
         0,
-        0};
+        0,
+        x_extra_ptr,
+        x_extra_stride_rows};
     LaunchKernel launch(Split > 1 ? dim3(Split, rows) : dim3(rows), Threads, dev.unwrap());
     if (Split > 1) launch.enable_cluster(dim3(Split, 1, 1));
     launch.enable_pdl(true);
@@ -376,13 +416,22 @@ struct MhcPostCombineNormDecode {
       params.moe_shared_sf = static_cast<uint8_t*>(ss.data_ptr());
       params.moe_shared_col_stride = static_cast<uint64_t>(ss.stride(1));
       params.moe_shared_block_m = static_cast<uint32_t>(moe_shared_block_m);
-      launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false, true>, params);
+      if (x_extra_ptr != nullptr)
+        launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false, true, true>, params);
+      else
+        launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false, true, false>, params);
       return;
     }
-    if (quant)
-      launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, true>, params);
-    else
-      launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false>, params);
+    if (x_extra_ptr != nullptr) {
+      if (quant)
+        launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, true, false, true>, params);
+      else
+        launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false, false, true>, params);
+    } else if (quant) {
+      launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, true, false, false>, params);
+    } else {
+      launch.launch(mhc_post_combine_norm_decode_kernel<Threads, Split, false, false, false>, params);
+    }
   }
 };
 }  // namespace sglang

@@ -51,6 +51,10 @@ FLAGS = (
     os.getenv("AX41_HEAD_TP4_DRAFT_NVFP4", "0"),
     os.getenv("AX41_WQKV_TILE16", "0"),
     os.getenv("AX41_PROJ_FLEX_FAST", "0"),
+    os.getenv("AX41_WAVE4_FUSE", "0"),
+    os.getenv("AX41_WAVE4_MHC_RESMX", "0"),
+    os.getenv("AX41_WAVE4_MHC_BF16", "0"),
+    os.getenv("AX41_WAVE4_ROUTER", "0"),
 )
 
 SIZES = (1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3)

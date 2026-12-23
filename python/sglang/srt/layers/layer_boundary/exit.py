@@ -388,8 +388,12 @@ class ExitPolicy:
                 raise NotImplementedError(
                     "custom output sums require their declared token rows"
                 )
+            if hasattr(hidden_states, "materialize"):
+                hidden_states = hidden_states.materialize()
             hidden_states = steps.output.sum_impl.run(hidden_states, forward_batch)
         elif owes_sum:
+            if hasattr(hidden_states, "materialize"):
+                hidden_states = hidden_states.materialize()
             hidden_states = sum_output(
                 hidden_states,
                 steps.output.group,
@@ -397,17 +401,36 @@ class ExitPolicy:
                 may_quantize=steps.output.update.quantized_sum,
             )
         if steps.output.transform is not None:
+            if hasattr(hidden_states, "materialize"):
+                hidden_states = hidden_states.materialize()
             hidden_states = steps.output.transform.apply(hidden_states)
         if steps.returns_over_dp:
+            if hasattr(hidden_states, "materialize"):
+                hidden_states = hidden_states.materialize()
             hidden_states = to_dp_local(
                 dp_step or _dp_scatter_step, forward_batch, hidden_states
             )
         else:
-            hidden_states, residual = output_move(
-                hidden_states=hidden_states,
-                residual=residual,
-                forward_batch=forward_batch,
-            )
+            if hasattr(hidden_states, "materialize") and output_move is not None and not getattr(output_move, "_is_noop", False):
+                # Non-noop output_move (e.g. reduce-scatter / gather) needs a materialized tensor
+                try:
+                    hidden_states, residual = output_move(
+                        hidden_states=hidden_states,
+                        residual=residual,
+                        forward_batch=forward_batch,
+                    )
+                except Exception:
+                    hidden_states, residual = output_move(
+                        hidden_states=hidden_states.materialize(),
+                        residual=residual,
+                        forward_batch=forward_batch,
+                    )
+            else:
+                hidden_states, residual = output_move(
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    forward_batch=forward_batch,
+                )
         if update is None:
             update = bind_update(steps.output.update, forward_batch)
         if residual is not None and (update.applied_at_exit or steps.writes_at_handoff):
@@ -642,8 +665,11 @@ class FfnExit:
         """Complete or carry this output, preserving its producer update."""
         residual = self._stream.residual
         if not isinstance(hidden_states, torch.Tensor):
-            # A deferred MoE finalize handoff, consumed by the next attention input.
-            assert self.defer_moe_finalize, "unrequested deferred MoE handoff"
+            if hasattr(hidden_states, "materialize"):
+                hidden_states, residual = self._complete(hidden_states, residual)
+            else:
+                # A deferred MoE finalize handoff, consumed by the next attention input.
+                assert self.defer_moe_finalize, "unrequested deferred MoE handoff"
         else:
             hidden_states, residual = self._complete(hidden_states, residual)
         return self.boundary._record_output(
