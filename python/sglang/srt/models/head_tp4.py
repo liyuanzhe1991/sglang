@@ -94,15 +94,19 @@ def _trials(m, cpu_group):
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=cpu_group)
         if vote.item():
             return (2, 3)
+    if m == 20:
+        return (1, 2, 4)
+    if m == 24:
+        return (1, 2, 3, 4)
     return (1, 3) if m in (15, 18) else (1,)
 
 
 def _mm(y, shard, m, parts):
-    if parts == 2:
-        assert m == 18 and y.shape == (72, H) and shard.shape == (H, N // P)
+    if parts == 2 and m == 18:
+        assert y.shape == (72, H) and shard.shape == (H, N // P)
         # The cut crosses rank 2. Restore all rows before the 4 x 18 exchange.
         return torch.cat([torch.mm(y[:48], shard), torch.mm(y[48:], shard)], dim=0)
-    assert parts == 1 or (parts == 3 and m in (15, 18))
+    assert parts == 1 or (parts == 3 and m in (15, 18, 24)) or (parts in (2, 4) and m in (20, 24))
     assert y.shape == (P * m, H) and y.shape[0] % parts == 0
     if parts == 1:
         return torch.mm(y, shard)
@@ -126,14 +130,18 @@ def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) ->
     if role == "target":
         if not mixed and variant == _C1_NARROW and rows == 12 and _u375_grid:
             return _u375_grid, _early_shared_enabled
-        if _u375_grid_b3 and rows in (12, 18):
+        target_rows = (12, 18, 24) if dplocal.BS4_ENABLE else (12, 18)
+        if _u375_grid_b3 and rows in target_rows:
             if mixed:
                 return _u375_grid_b3, _early_shared_enabled
             if variant != _SHADOW:
                 return _u375_grid_b3, _early_shared_enabled
+        if dplocal.BS4_ENABLE and rows == 24 and _u375_grid and variant != _SHADOW:
+            return _u375_grid, _early_shared_enabled
         return 0, False
     if role == "draft":
-        if _u375_grid_draft and rows in (10, 15):
+        draft_rows = (10, 15, 20) if dplocal.BS4_ENABLE else (10, 15)
+        if _u375_grid_draft and rows in draft_rows:
             return _u375_grid_draft, _early_shared_enabled
         return 0, False
     return 0, False
@@ -154,9 +162,11 @@ def _enter_u375_grid(role: str, rows: int, grid_val: int):
             grid_buf.ext.grid_size(2) != 312 or torch.cuda.get_device_properties(
                 torch.cuda.current_device()).multi_processor_count != 156):
         raise RuntimeError(f"U375 gridcap={grid_val} requires EP16 host_p2p native grid 312 ({role} M{rows})")
-    if role == "target" and rows not in (12, 18):
+    target_rows = (12, 18, 24) if dplocal.BS4_ENABLE else (12, 18)
+    draft_rows = (10, 15, 20) if dplocal.BS4_ENABLE else (10, 15)
+    if role == "target" and rows not in target_rows:
         raise RuntimeError(f"Unsupported target rows {rows} for U375 gridcap")
-    if role == "draft" and rows not in (10, 15):
+    if role == "draft" and rows not in draft_rows:
         raise RuntimeError(f"Unsupported draft rows {rows} for U375 gridcap")
     grid_ext = grid_buf.ext
     previous_grid = grid_ext.set_u375_gridcap(grid_val)
@@ -228,7 +238,7 @@ def init(model):
         gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
         cpu_group = p.tp_group.cpu_group
         assert dist.get_backend(cpu_group) == "gloo" and dist.get_world_size(cpu_group) == 16
-        rows_list = (10, 12, 15, 18, 5, 6) if dplocal.ENABLED else (10, 12, 15, 18)
+        rows_list = (10, 12, 15, 18, 20, 24, 5, 6) if (dplocal.ENABLED and dplocal.BS4_ENABLE) else ((10, 12, 15, 18, 5, 6) if dplocal.ENABLED else (10, 12, 15, 18))
         for m in rows_list:
             x = torch.randn((m, H), device=w.device, dtype=w.dtype, generator=gen)
             for parts in _trials(m, cpu_group):
@@ -239,7 +249,7 @@ def init(model):
                 raise ValueError(f"No bitwise resident-weight TP4 projection for {m} rows")
         if dplocal.ENABLED:
             for width in (5, 6):
-                for size in (2, 3):
+                for size in dplocal.FULL_SIZES:
                     full = torch.randn((size * width, H), device=w.device, dtype=w.dtype, generator=gen)
                     for local in range(1, size):
                         m = local * width
@@ -285,8 +295,9 @@ def _prepare_head_draft_nvfp4(w, cpu_group):
     else:
         q = orig
     backend = "cute-dsl"
-    # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, 60)
-    for rows in (20, 40, 60):
+    # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, 60[, 80])
+    draft_warm_rows = (20, 40, 60, 80) if dplocal.BS4_ENABLE else (20, 40, 60)
+    for rows in draft_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         _ = _mm_draft_nvfp4_with(dummy, q, mode, backend)
     gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
@@ -359,7 +370,8 @@ def _prepare_head_mxfp8(w, cpu_group):
     ).contiguous()
     backend = "b12x"
     # Warm up FlashInfer b12x 1-shot kernels outside CUDA graph capture for all TP4 row counts
-    for rows in (20, 24, 40, 48, 60, 72):
+    mxfp8_warm_rows = (20, 24, 40, 48, 60, 72, 80, 96) if dplocal.BS4_ENABLE else (20, 24, 40, 48, 60, 72)
+    for rows in mxfp8_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         hq, hsf = mxfp8_quantize(dummy, is_sf_swizzled_layout=True, alignment=32)
         _ = mm_mxfp8(hq, w_q.t(), hsf, w_sf, out_dtype=torch.bfloat16, backend=backend)
@@ -484,7 +496,12 @@ def project(x, w, role):
     if capture != role:
         return None
     m = x.shape[0]
-    assert m == capture_rows and m in ((5, 10, 15) if role == "draft" else (6, 12, 18))
+    allowed_m = (
+        ((5, 10, 15, 20) if role == "draft" else (6, 12, 18, 24))
+        if dplocal.BS4_ENABLE
+        else ((5, 10, 15) if role == "draft" else (6, 12, 18))
+    )
+    assert m == capture_rows and m in allowed_m
     assert x.shape == (m, H) and x.dtype == w.dtype == torch.bfloat16 and w.shape == (N, H)
     full = x
     if dplocal.capturing:
@@ -562,7 +579,7 @@ def project(x, w, role):
 
 def extra(runner, key, run_once, hook, n):
     global capture, capture_rows
-    if not enabled or not runner.capture_forward_mode.is_target_verify() or key.size not in (1, 2, 3) or runner.ragged_verify_mode:
+    if not enabled or not runner.capture_forward_mode.is_target_verify() or key.size not in dplocal.SIZES or runner.ragged_verify_mode:
         return
     role = "draft" if runner.model_runner.is_draft_worker else "target"
     assert group is not None and key.variant_label is None
@@ -584,7 +601,9 @@ def extra(runner, key, run_once, hook, n):
         variants = (*variants, _C1_NARROW)
         if key.size == (3 if has_bs3 else 2):
             variants = (*variants, _SHADOW)
-    if dplocal.MLA_CPB5 and role == "target" and key.size == 3 and runner.captured_req_width == 6:
+    if role == "target" and runner.captured_req_width == 6 and (
+        (dplocal.MLA_CPB5 and key.size == 3) or (dplocal.BS4_CPB5 and key.size == 4)
+    ):
         variants = (*variants, *b3att18.full_variants(key.attention_variant, _CAPTURE_C1_32K))
     for variant in variants:
         candidate = dataclasses.replace(key, variant_label=variant)
@@ -598,8 +617,8 @@ def extra(runner, key, run_once, hook, n):
             scoring._C1_WIDTH32 = is_narrow
             scoring._C1_COMPACT = dplocal.COMPACT and use_slots and variant != _SHADOW
             scoring._C1_L20_PAGED = dplocal.L20_PAGED and use_slots and variant != _SHADOW
-            scoring._C1_WRITE18 = dplocal.WRITE18 and n == 18 and is_narrow
-            scoring._c1_write_trace = [] if (dplocal.WRITE18 and n == 18 and use_slots) else None
+            scoring._C1_WRITE18 = dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24)) and is_narrow
+            scoring._c1_write_trace = [] if (dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24)) and use_slots) else None
             scoring.c1shadow.enabled = variant == _SHADOW
             scoring.c1shadow.same_width = scoring._C1_WRITE18
             b3att18.capturing_cpb5 = is_cpb5
@@ -649,14 +668,14 @@ def extra(runner, key, run_once, hook, n):
             if scoring.c1shadow.enabled:
                 scoring.c1shadow.check_capture()
             if scoring._c1_write_trace is not None:
-                expected_w = [[20, 18, "direct"]] + [[l, 18, "map"] for l in (24, 28, 32, 36)]
+                expected_w = [[20, n, "direct"]] + [[l, n, "map"] for l in (24, 28, 32, 36)]
                 if scoring._c1_write_trace != (expected_w if scoring._C1_WRITE18 else []):
                     raise RuntimeError(f"Unexpected C1 writes for {candidate}: {scoring._c1_write_trace}")
                 _emit("c1_write18", key=str(candidate), writes=scoring._c1_write_trace)
             if is_cpb5:
-                assert role == "target" and n == 18
-                assert variant not in b3att18.keys
-                b3att18.keys[variant] = candidate
+                assert role == "target" and n in ((18, 24) if dplocal.BS4_CPB5 else (18,))
+                assert (key.size, variant) not in b3att18.keys
+                b3att18.keys[(key.size, variant)] = candidate
             else:
                 graph_keys.add((role, candidate))
             sampled = u375_capture._active
@@ -748,7 +767,7 @@ def begin(batch):
     if dplocal.ENABLED and state.get("dp_local") and not state["dp_local"]["full"]:
         return
     if record:
-        assert batch.forward_mode.is_decode() and len(batch.reqs) in (2, 3)
+        assert batch.forward_mode.is_decode() and len(batch.reqs) in dplocal.FULL_SIZES
         if _CAPTURE_C1_32K:
             from sglang.srt.speculative.dspark_components.dspark_verify import candidate_request_length_bound
             # Reserve one in-flight result and the current six-row verify.
@@ -760,7 +779,7 @@ def _use_c1_32k(runner, key, batch, bound):
     from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import _C1_LIMIT
     return (
         _CAPTURE_C1_32K and key.attention_variant == "candidate_filtered"
-        and key.size in (2, 3) and runner.captured_req_width == 6
+        and key.size in dplocal.FULL_SIZES and runner.captured_req_width == 6
         and runner.raw_bs == batch.batch_size == key.size and runner.raw_num_token == 6 * key.size
         and batch.forward_mode.is_target_verify() and not runner.ragged_verify_mode
         and batch.positions.numel() == 6 * key.size and bound is not None and 0 < bound <= _C1_LIMIT
@@ -773,7 +792,7 @@ def replay(runner, key, batch):
     role = "draft" if runner.model_runner.is_draft_worker else "target"
     if record:
         assert key.size == len(state["rids"]) == runner.raw_bs == batch.batch_size
-        assert key.size in (2, 3) and not runner.ragged_verify_mode
+        assert key.size in dplocal.FULL_SIZES and not runner.ragged_verify_mode
         assert runner.captured_req_width == (5 if role == "draft" else 6)
         assert runner.raw_num_token == runner.captured_req_width * key.size
         from sglang.srt.models import decodeproj

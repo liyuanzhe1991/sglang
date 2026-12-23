@@ -60,7 +60,8 @@ installed = set()
 
 
 def variants(role, key):
-    assert key.size in (2, 3) and SETTING == "ab"
+    from sglang.srt.models import dplocal
+    assert key.size in dplocal.FULL_SIZES and SETTING == "ab"
     if role == "draft":
         return ("head_single",)
     if role == "target":

@@ -149,7 +149,7 @@ def _get_resmx_scratch(device: torch.device, m: int, k: int) -> Tuple[torch.Tens
 def _pack_flex(x: torch.Tensor, mul: torch.Tensor, mode: int) -> Tuple[torch.Tensor, torch.Tensor]:
     lib = _load_lib()
     m, k = x.shape
-    if mode == 2 and _proj_flex_fast_enabled() and m <= 64 and (m * k) % 256 == 0:
+    if mode == 2 and _proj_flex_fast_enabled() and m <= 128 and (m * k) % 256 == 0:
         payload, scales = _get_resmx_scratch(x.device, m, k)
         rc = lib.proj_pack_flex(
             x.data_ptr(),
@@ -269,7 +269,8 @@ def install_target(model, emit_fn=None) -> dict:
         "wo_b": _parse_skip("AX41_D_WOB_SKIP", _DEFAULT_WOB_SKIP, len(model.model.layers)),
     }
     min_r = min_target_rows()
-    valid_rows = tuple(r for r in (6, 12, 18) if r >= min_r)
+    all_target_rows = (6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18)
+    valid_rows = tuple(r for r in all_target_rows if r >= min_r)
     assert valid_rows, f"Invalid AX41_D_PROJ_MIN_ROWS={min_r}"
 
     summary = {"valid_rows": list(valid_rows), "wq_b": [], "wo_b": [], "backends": {}}
@@ -335,7 +336,7 @@ def install_draft(draft_model, emit_fn=None) -> dict:
         return {}
     _installed_draft = True
 
-    valid_rows = (5, 10, 15)
+    valid_rows = (5, 10, 15, 20) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (5, 10, 15)
     # Conservative amax bounds for draft 3-layer activations (no saturation)
     default_amax = {"wq_b": 24.0, "wo_b": 4.0}
     summary = {"mode": mode, "valid_rows": list(valid_rows), "stages": len(draft_model.stages), "backends": {}}

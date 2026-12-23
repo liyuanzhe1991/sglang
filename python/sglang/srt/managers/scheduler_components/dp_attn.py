@@ -761,7 +761,7 @@ def prepare_mlp_sync_batch_raw(
         # The existing CPU column carries TP0's atomic setting and each rank's vote.
         head_vote=((4 * _admit_mode() if parallel.tp_rank == 0 and not (
             local_batch is not None and local_batch.forward_mode.is_decode()
-            and num_tokens in (2, 3) and len(local_batch.reqs) == num_tokens
+            and num_tokens in dplocal.FULL_SIZES and len(local_batch.reqs) == num_tokens
         ) else 0) + dplocal.vote(
             local_batch, num_tokens, device == "cpu" and not dwdp and not use_world_group
             and not skip_all_gather and require_mlp_tp_gather

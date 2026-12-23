@@ -646,11 +646,11 @@ def decode_scores(
     if (
         _DIRECT_C1 and get_platform().is_sm120 and inputs.is_verify
         and ratio == 1 and metadata.rows_per_request == 6
-        and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (6, 12, 18)
+        and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (6, 12, 18, 24)
         and candidate_mask is None and req_to_token.stride(1) == 1
     ):
         # Keep the full request table and page metadata for all other users.
-        if _C1_WIDTH32 and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (12, 18) and (
+        if _C1_WIDTH32 and (_C1_ROWS is None or bs == _C1_ROWS) and bs in (12, 18, 24) and (
             indexer.is_candidate_source or indexer.uses_candidates
         ):
             lmax = min(lmax, _C1_LIMIT)
@@ -787,7 +787,7 @@ def select_decode(
             and torch.cuda.is_current_stream_capturing()
             and _C1_WRITE18
             and _C1_WIDTH32
-            and d.bs == 18
+            and d.bs in (18, 24)
             and inputs.layer_id == 20
         ):
             _c1_write_trace.append([inputs.layer_id, d.bs, "direct"])
@@ -846,7 +846,7 @@ def _try_c1_compact_topk_v2(inputs, d, *, blocks, block_size):
         inputs.out_page_indices,
         sentinel=d.lmax,
     )
-    if _c1_write_trace is not None and torch.cuda.is_current_stream_capturing() and _C1_WRITE18 and _C1_WIDTH32 and d.bs == 18:
+    if _c1_write_trace is not None and torch.cuda.is_current_stream_capturing() and _C1_WRITE18 and _C1_WIDTH32 and d.bs in (18, 24):
         _c1_write_trace.append([inputs.layer_id, d.bs, "map"])
     return True
 
@@ -854,7 +854,7 @@ def _try_c1_compact_topk_v2(inputs, d, *, blocks, block_size):
 def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     """Only the existing direct, bounded K5 capture may select this path."""
     rows = d.bs
-    enabled = (rows == 12 and _C1_WRITE) or (rows == 18 and _C1_WRITE18)
+    enabled = (rows == 12 and _C1_WRITE) or (rows in (18, 24) and _C1_WRITE18)
     if not (
         enabled
         and (_C1_ROWS is None or rows == _C1_ROWS)
@@ -897,7 +897,7 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
         if not (
             inputs.indexer.uses_candidates
             and (
-                rows != 18
+                rows not in (18, 24)
                 or (
                     inputs.layer_id in (24, 28, 32, 36)
                     and not inputs.indexer.is_candidate_source
@@ -917,7 +917,7 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     elif not (
         not d.compact
         and (
-            rows != 18
+            rows not in (18, 24)
             or (
                 inputs.layer_id == 20
                 and inputs.indexer.is_candidate_source
@@ -938,7 +938,7 @@ def _try_c1_write(inputs, d, idx=None, *, blocks=None, block_size=None):
     if _c1_write_trace is not None and torch.cuda.is_current_stream_capturing():
         _c1_write_trace.append([inputs.layer_id, rows, "direct" if blocks is None else "map"])
     if audit:
-        if rows == 18:
+        if rows in (18, 24):
             # Compare the pages actually produced by the timed specialization.
             out.fill_(-1)
             c1_write.write(idx, values, blocks, d.lens, req, table, out, audit=False)

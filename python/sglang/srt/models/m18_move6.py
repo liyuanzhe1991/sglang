@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 ENABLED = os.getenv("AX41_M18_MOVE6") == "1"
 MIX_ENABLED = os.getenv("AX41_M18_MOVE6_MIX", "1") == "1"
 M12_ENABLED = os.getenv("AX41_M18_MOVE6_M12", "1") == "1"
+M24_ENABLED = os.getenv("AX41_M18_MOVE6_M24", "0") == "1"
 COOP = int(os.getenv("AX41_M18_MOVE6_COOP", "1"))
 GRID = int(os.getenv("AX41_M18_MOVE6_GRID", "312"))
 EARLY_SHARED = os.getenv("AX41_M18_MOVE6_EARLY_SHARED", "0") == "1"
@@ -34,6 +35,8 @@ ARM = int(os.getenv("AX41_M18_MOVE6_ARM", "1"))
 FULL_ARM = int(os.getenv("AX41_M18_MOVE6_FULL_ARM", "3"))
 MIX_ARM = int(os.getenv("AX41_M18_MOVE6_MIX_ARM", "1"))
 M12_ARM = int(os.getenv("AX41_M18_MOVE6_M12_ARM", "3"))
+M24_FULL_ARM = int(os.getenv("AX41_M18_MOVE6_M24_FULL_ARM", "3"))
+M24_MIX_ARM = int(os.getenv("AX41_M18_MOVE6_M24_MIX_ARM", "1"))
 
 PER_SLOT_BYTES = 4777574400 // 6  # 40 * (3 * 5120 * 2304 * 9 // 16) = 796262400 bytes per slot across 40 layers
 SHAPES = [(4608, 2560), (4608, 320), (5120, 1152), (5120, 144)]
@@ -50,12 +53,15 @@ FULL_VARIANTS = frozenset((
 ))
 MIX_VARIANTS = frozenset((
     "direct_group",
+    "direct_bs3",
     "direct_bs2",
     "direct_bs1",
     "group",
+    "bs3",
     "bs2",
     "bs1",
     "idle_group",
+    "idle_bs3",
     "idle_bs2",
     "idle_bs1",
     "idle_empty",
@@ -435,6 +441,12 @@ def verify_startup(primary_buf, rank: int):
             mix21_rows = int(mix21_layout[rank]) * 6
             s_m12 = _run_bitwise_suite(primary_buf, rank, "m12_arm3", 12, mix21_rows, M12_ARM)
             suites.append(s_m12)
+        if M24_ENABLED:
+            s_m24_full = _run_bitwise_suite(primary_buf, rank, "full_m24_arm3", 24, 24, M24_FULL_ARM)
+            mix48_layout = "4443333333333322"
+            mix48_rows = int(mix48_layout[rank]) * 6
+            s_m24_mix = _run_bitwise_suite(primary_buf, rank, "mix48_pad_arm1", 24, mix48_rows, M24_MIX_ARM)
+            suites.extend([s_m24_full, s_m24_mix])
         bitwise_summary = dict(
             skipped=False,
             replica_cross_rank_verified=True,
@@ -491,6 +503,15 @@ def begin_capture(role: str, variant: str, n: int) -> bool:
             _capturing = True
             _capture_arm = M12_ARM if ARM >= 0 else -1
             _capture_rows = 12
+    elif role == "target" and n == 24 and M24_ENABLED:
+        if variant in FULL_VARIANTS:
+            _capturing = True
+            _capture_arm = M24_FULL_ARM if ARM >= 0 else -1
+            _capture_rows = 24
+        elif MIX_ENABLED and variant in MIX_VARIANTS:
+            _capturing = True
+            _capture_arm = M24_MIX_ARM if ARM >= 0 else -1
+            _capture_rows = 24
     return _capturing
 
 

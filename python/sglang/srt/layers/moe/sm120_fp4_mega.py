@@ -339,7 +339,7 @@ def _run_chunk(layer, hidden_states, topk_ids, topk_weights, buffer, tile):
     is_target_nvfp4 = buffer.fmt == "nvfp4" and buffer.slot == 0
     use_move6 = is_target_nvfp4 and m18_move6.active()
     if rows == 0:  # a rank without rows still enters the kernel: unrouted -1 rows
-        pad_rows = 18 if use_move6 else 1
+        pad_rows = m18_move6._capture_rows if use_move6 else 1
         hidden_states = hidden_states.new_zeros((pad_rows, hidden_states.shape[1]))
         topk_ids = torch.full(
             (pad_rows, layer.top_k), -1, dtype=torch.int32, device=hidden_states.device

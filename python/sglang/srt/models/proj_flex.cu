@@ -84,7 +84,8 @@ __global__ void search(const __nv_bfloat16* input, const float* multiplier,
     if ((lane & 1) == 0) output[offset / 2] = encode(v, other, decode(c));
     if (lane == 0) scales[swizzle<k>(row, col)] = static_cast<uint8_t>(c);
     if constexpr (!weight) {
-        for (int pad = row + rows * (lane + 1); pad < 128; pad += rows * 16) {
+        const int pad_m = ((rows + 127) / 128) * 128;
+        for (int pad = row + rows * (lane + 1); pad < pad_m; pad += rows * 16) {
             scales[swizzle<k>(pad, col)] = 0;
         }
     }
@@ -124,8 +125,9 @@ __global__ void split_rows(const __nv_bfloat16* in, const float* mul,
         const __half2 h{__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1)};
         v -= __half22float2(h).x * sc;
     }
-    // Zero-pad remaining scale rows up to 128
-    for (int pad = row + rows * (lane + 2); pad < 128; pad += rows * 16) {
+    // Zero-pad remaining scale rows up to 128-row boundary
+    const int pad_m = ((2 * rows + 127) / 128) * 128;
+    for (int pad = row + rows * (lane + 2); pad < pad_m; pad += rows * 16) {
         s[swizzle<k>(pad, col)] = 0;
     }
 }
@@ -197,11 +199,11 @@ int launch_k(const __nv_bfloat16* x, const float* mul, uint8_t* q, uint8_t* s,
     int blocks = (m * k) / 128;
     if (mode == 0) {
         search<k, true><<<blocks, 128, 0, stream>>>(x, mul, q, s, m);
-    } else if (mode == 1 && m <= 64) {
+    } else if (mode == 1 && m <= 128) {
         search<k, false><<<blocks, 128, 0, stream>>>(x, mul, q, s, m);
-    } else if (mode == 2 && m <= 64) {
+    } else if (mode == 2 && m <= 128) {
         split_rows<k><<<blocks, 128, 0, stream>>>(x, mul, q, s, m);
-    } else if (mode == 3 && m <= 64 && (m * k) % 256 == 0) {
+    } else if (mode == 3 && m <= 128 && (m * k) % 256 == 0) {
         split_rows_nopad<k><<<(m * k) / 256, 256, 0, stream>>>(x, mul, q, s, m);
     } else {
         return cudaErrorInvalidValue;

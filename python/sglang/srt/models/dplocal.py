@@ -12,8 +12,11 @@ HEAD_48_24 = os.getenv("AX41_B3_HEAD_48_24", "1" if ENABLED else "0") == "1"
 MLA_CPB5 = os.getenv("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_CPB5 = MLA_CPB5 and os.getenv("AX41_B3_MIXED_CPB5", "0") == "1"
 # Static serving (real PD / non-simulated decode) uses the existing bounded 32K
-# full graphs on full BS2/BS3 steps even without a prior EXTEND step.
+# full graphs on full BS2/BS3(/BS4) steps even without a prior EXTEND step.
 STATIC_C1 = os.getenv("AX41_B3_STATIC_C1", "1" if (ENABLED and NARROW) else "0") == "1"
+BS4_ENABLE = os.getenv("AX41_BS4_ENABLE", "0") == "1"
+BS4_CPB5 = MLA_CPB5 and BS4_ENABLE and os.getenv("AX41_BS4_MLA_CPB5", "1") == "1"
+BS4_MIXED_CPB5 = MIXED_CPB5 and BS4_CPB5
 
 FLAGS = (
     ENABLED,
@@ -26,6 +29,8 @@ FLAGS = (
     MLA_CPB5,
     MIXED_CPB5,
     STATIC_C1,
+    BS4_ENABLE,
+    BS4_CPB5,
     os.getenv("AX41_HEAD_TP4") == "1",
     os.getenv("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1",
     os.getenv("SGLANG_RAGGED_VERIFY_MODE"),
@@ -46,7 +51,8 @@ FLAGS = (
     os.getenv("AX41_PROJ_FLEX_FAST", "0"),
 )
 
-SIZES = (1, 2, 3)
+SIZES = (1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3)
+FULL_SIZES = (2, 3, 4) if BS4_ENABLE else (2, 3)
 WIDTH = {"draft": 5, "target": 6}
 ATTENTION = {"draft": (None,), "target": ("candidate_filtered", "candidate_unfiltered")}
 runners, keys, parent = {}, {}, set()
@@ -55,9 +61,11 @@ capturing = None
 
 
 def _active_sizes():
-    """Return captured batch sizes supported by both runners (always includes 1, 2; includes 3 when captured)."""
+    """Return captured batch sizes supported by both runners (1,2; +3; +4 when AX41_BS4_ENABLE=1)."""
     if len(runners) != 2:
         return ()
+    if BS4_ENABLE and all({1, 2, 3, 4}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
+        return (1, 2, 3, 4)
     if all(3 in runners[r].capture_bs for r in ("draft", "target")):
         return (1, 2, 3)
     if all({1, 2}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
@@ -165,7 +173,7 @@ def ready():
                     key = keys.get((role, size, attn, name))
                     if key is None or not runner.backend.can_run(None, key):
                         return False
-    full_sizes = tuple(s for s in sizes if s in (2, 3))
+    full_sizes = tuple(s for s in sizes if s in FULL_SIZES)
     expected = {
         (size, role, name, attn)
         for size in full_sizes
@@ -186,7 +194,7 @@ def ready():
 
 
 def vote(batch, n, eligible):
-    """Column 13 low bits are 0 (reject), 1 (idle), 2 (active). Bit 30 carries M18 CPB5 vote."""
+    """Column 13 low bits are 0 (reject), 1 (idle), 2 (active). Bit 30 carries M18/M24 CPB5 vote."""
     if not eligible or not ready():
         return 0
     sizes = _active_sizes()
@@ -198,7 +206,7 @@ def vote(batch, n, eligible):
         return int(n == 0)
     if not batch.forward_mode.is_decode() or n not in sizes:
         return 0
-    if MLA_CPB5 and n == 3:
+    if (MLA_CPB5 and n == 3) or (BS4_CPB5 and n == 4):
         from sglang.kernels.ops.attention import b3att18
         return 2 | b3att18.vote_bit(batch, n, runners.get("target"))
     return 2
@@ -226,7 +234,7 @@ def plan(info, rank):
     if votes != [2 if n else 1 for n in counts]:
         return None
     size = max(counts)
-    full = min(counts) == size and size in (2, 3)
+    full = min(counts) == size and size in FULL_SIZES
     local = counts[rank]
     start = rank // 4 * 4
     width = max(counts[start : start + 4])
@@ -255,7 +263,7 @@ def head_rows(name, rows, role):
     name = name.removeprefix("idle_").removeprefix("direct_")
     if name == "empty":
         return 0
-    if name in ("bs1", "bs2"):
+    if name in ("bs1", "bs2", "bs3"):
         count = int(name[-1]) * WIDTH[role]
         assert 0 < count < rows
         return count
@@ -302,7 +310,7 @@ def extra(head, runner, key, run_once, hook, n):
     if existing is not runner:
         raise RuntimeError(f"Mismatched runner for role {role}")
     capture_items = [(name, name, False) for name in labels(role, key.size, attn)]
-    if MIXED_CPB5 and role == "target" and key.size == 3:
+    if role == "target" and ((MIXED_CPB5 and key.size == 3) or (BS4_MIXED_CPB5 and key.size == 4)):
         for base_name in labels(role, key.size, attn):
             cpb_name = b3att18.mixed_variant_for(base_name, attn)
             if cpb_name is not None:
@@ -379,8 +387,8 @@ def extra(head, runner, key, run_once, hook, n):
                 swa_calls=decodeproj.swa_check(candidate, role),
             )
             if is_cpb5:
-                assert variant_name not in b3att18.mixed_keys
-                b3att18.mixed_keys[variant_name] = candidate
+                assert (key.size, variant_name) not in b3att18.mixed_keys
+                b3att18.mixed_keys[(key.size, variant_name)] = candidate
             else:
                 keys[role, key.size, attn, base_name] = candidate
         finally:

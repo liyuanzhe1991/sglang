@@ -11,6 +11,9 @@ import torch
 
 ENABLED = os.environ.get("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_ENABLED = ENABLED and os.environ.get("AX41_B3_MIXED_CPB5", "0") == "1"
+BS4_ENABLED = ENABLED and os.environ.get("AX41_BS4_ENABLE", "0") == "1" and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
+ALLOWED_SIZES = (3, 4) if BS4_ENABLED else (3,)
+ALLOWED_ROWS = (18, 24) if BS4_ENABLED else (18,)
 
 # Active only during capture of M18 CPB5 target graph variants.
 capturing_cpb5 = False
@@ -50,39 +53,39 @@ def full_variants(attention_variant, capture_c1_32k):
     return tuple(out)
 
 
-def enough_history(batch):
-    """Check conservative CPU kv_committed_len lower bound for all 3 requests.
+def enough_history(batch, expected_n=3):
+    """Check conservative CPU kv_committed_len lower bound for all expected_n requests.
 
     Static K5 verify rows see committed+1 .. committed+6. C2 is the limiting
     cache: floor((committed + 1) / 2) >= 512 <=> committed >= 1023 ensures full
     128 SWA + 512 C1/C2 slots (10 chunks total, cleanly split 5+5).
     """
     reqs = getattr(batch, "reqs", None)
-    if reqs is None or len(reqs) != 3:
+    if reqs is None or len(reqs) != expected_n:
         return False
     for req in reqs:
         length = getattr(getattr(req, "kv", None), "kv_committed_len", None)
         if type(length) is not int or length < 1023:
             return False
-    return live_ok(getattr(batch, "seq_lens_cpu", None))
+    return live_ok(getattr(batch, "seq_lens_cpu", None), expected_n)
 
 
-def live_ok(lengths):
+def live_ok(lengths, expected_n=3):
     if lengths is None:
         return True
     return (
         lengths.device.type == "cpu"
-        and lengths.shape == (3,)
+        and lengths.shape == (expected_n,)
         and lengths.dtype in (torch.int32, torch.int64)
         and int(lengths.min()) >= 1023
     )
 
 
 def vote_bit(batch, n, target_runner):
-    """Return VOTE_BIT if this rank is eligible for M18 CPB5 on this step, else 0."""
-    if not ENABLED or n != 3 or target_runner is None:
+    """Return VOTE_BIT if this rank is eligible for M18/M24 CPB5 on this step, else 0."""
+    if not ENABLED or n not in ALLOWED_SIZES or target_runner is None:
         return 0
-    if len(keys) != len(PRIVATE):
+    if not all((n, label) in keys for label in PRIVATE):
         return 0
     from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
         has_replay_hooks,
@@ -90,13 +93,13 @@ def vote_bit(batch, n, target_runner):
 
     if has_replay_hooks():
         return 0
-    if not enough_history(batch):
+    if not enough_history(batch, n):
         return 0
     backend = target_runner.backend
-    if not all(label in keys and backend.can_run(None, keys[label]) for label in PRIVATE):
+    if not all((n, label) in keys and backend.can_run(None, keys[(n, label)]) for label in PRIVATE):
         return 0
     if MIXED_ENABLED and not all(
-        label in mixed_keys and backend.can_run(None, mixed_keys[label])
+        (n, label) in mixed_keys and backend.can_run(None, mixed_keys[(n, label)])
         for label in MIXED_PRIVATE
     ):
         return 0
@@ -104,10 +107,10 @@ def vote_bit(batch, n, target_runner):
 
 
 def choose(plan_dict, raw_votes):
-    """All 16 ranks must be full BS=3 and vote VOTE_BIT to permit M18 CPB5."""
+    """All 16 ranks must be full BS=3/BS=4 and vote VOTE_BIT to permit CPB5."""
     if not ENABLED or not plan_dict:
         return False
-    if not (plan_dict["full"] and plan_dict["size"] == 3):
+    if not (plan_dict["full"] and plan_dict["size"] in ALLOWED_SIZES):
         return False
     if len(raw_votes) != 16:
         return False
@@ -115,22 +118,23 @@ def choose(plan_dict, raw_votes):
 
 
 def mixed_variant_for(name, attention_variant):
-    """Return mixed M18 CPB5 label for a base mixed label if enabled, else None."""
+    """Return mixed CPB5 label for a base mixed label if enabled, else None."""
     if not MIXED_ENABLED:
         return None
     return MIXED_PAIRS.get((name, attention_variant))
 
 
 def choose_mixed(plan_dict, raw_votes, rank):
-    """In a size=3 mixed step, allow CPB5 locally on ranks with local==3 that voted VOTE_BIT.
+    """In a size=3/4 mixed step, allow CPB5 locally on ranks with local==size that voted VOTE_BIT.
 
     MLA is strictly DP-local (no cross-rank communication). The TP4 LM-head and
     EP16 U375 collectives are identical between direct_group and cpb5_direct_group.
-    Ranks with local in (0, 1, 2) never take CPB5.
+    Ranks with local < size never take CPB5.
     """
     if not MIXED_ENABLED or not plan_dict:
         return False
-    if plan_dict["full"] or plan_dict["size"] != 3 or plan_dict["local"] != 3:
+    sz = plan_dict["size"]
+    if plan_dict["full"] or sz not in ALLOWED_SIZES or plan_dict["local"] != sz:
         return False
     if len(raw_votes) != 16 or not (0 <= rank < 16):
         return False
@@ -139,21 +143,22 @@ def choose_mixed(plan_dict, raw_votes, rank):
 
 
 def override_mixed(state, runner, base_name, key, batch=None):
-    """Swap a size=3 mixed target graph key to its CPB5 twin on local==3 ranks."""
+    """Swap a size=3/4 mixed target graph key to its CPB5 twin on local==size ranks."""
     if not MIXED_ENABLED or not state or not state.get("cpb5_ok"):
         return key, base_name
     cpb_label = MIXED_PAIRS.get((base_name, key.attention_variant))
     if cpb_label is None or batch is None:
         return key, base_name
     dp_local = state.get("dp_local")
+    sz = dp_local["size"] if dp_local else 0
     if not (
         dp_local
         and not dp_local["full"]
-        and dp_local["size"] == 3
-        and dp_local["local"] == 3
-        and dp_local["head"] == 3
-        and key.size == runner.raw_bs == batch.batch_size == 3
-        and runner.raw_num_token == batch.positions.numel() == batch.input_ids.numel() == 18
+        and sz in ALLOWED_SIZES
+        and dp_local["local"] == sz
+        and dp_local["head"] == sz
+        and key.size == runner.raw_bs == batch.batch_size == sz
+        and runner.raw_num_token == batch.positions.numel() == batch.input_ids.numel() == 6 * sz
         and runner.captured_req_width == 6
         and not runner.ragged_verify_mode
         and batch.forward_mode.is_target_verify()
@@ -161,11 +166,11 @@ def override_mixed(state, runner, base_name, key, batch=None):
     ):
         return key, base_name
     spec_info = getattr(batch, "spec_info", None)
-    if not live_ok(getattr(spec_info, "live_seq_lens_cpu", None)) or not live_ok(
-        getattr(batch, "seq_lens_cpu", None)
+    if not live_ok(getattr(spec_info, "live_seq_lens_cpu", None), sz) or not live_ok(
+        getattr(batch, "seq_lens_cpu", None), sz
     ):
         return key, base_name
-    cand = mixed_keys.get(cpb_label)
+    cand = mixed_keys.get((sz, cpb_label))
     if (
         cand is None
         or cand.attention_variant != key.attention_variant
@@ -178,19 +183,20 @@ def override_mixed(state, runner, base_name, key, batch=None):
 
 
 def override(state, runner, key, batch=None):
-    """Swap a verified M18 parent graph key to its CPB5 twin when all guards pass."""
+    """Swap a verified M18/M24 parent graph key to its CPB5 twin when all guards pass."""
     if not ENABLED or not state or not state.get("cpb5_ok"):
         return key
     cpb_label = PAIRS.get((key.variant_label, key.attention_variant))
     if cpb_label is None or batch is None:
         return key
     dp_local = state.get("dp_local")
+    sz = dp_local["size"] if dp_local else 0
     if not (
         dp_local
         and dp_local["full"]
-        and dp_local["size"] == 3
-        and key.size == runner.raw_bs == batch.batch_size == 3
-        and runner.raw_num_token == batch.positions.numel() == batch.input_ids.numel() == 18
+        and sz in ALLOWED_SIZES
+        and key.size == runner.raw_bs == batch.batch_size == sz
+        and runner.raw_num_token == batch.positions.numel() == batch.input_ids.numel() == 6 * sz
         and runner.captured_req_width == 6
         and not runner.ragged_verify_mode
         and batch.forward_mode.is_target_verify()
@@ -198,11 +204,11 @@ def override(state, runner, key, batch=None):
     ):
         return key
     spec_info = getattr(batch, "spec_info", None)
-    if not live_ok(getattr(spec_info, "live_seq_lens_cpu", None)) or not live_ok(
-        getattr(batch, "seq_lens_cpu", None)
+    if not live_ok(getattr(spec_info, "live_seq_lens_cpu", None), sz) or not live_ok(
+        getattr(batch, "seq_lens_cpu", None), sz
     ):
         return key
-    cand = keys.get(cpb_label)
+    cand = keys.get((sz, cpb_label))
     if (
         cand is None
         or cand.attention_variant != key.attention_variant
@@ -228,24 +234,26 @@ def eligible(
     mid_out,
     mid_lse,
 ):
+    rows = q.shape[0]
     return (
-        q.shape == output.shape == (18, 64, 512)
-        and lse.shape == (18, 64)
+        rows in ALLOWED_ROWS
+        and q.shape == output.shape == (rows, 64, 512)
+        and lse.shape == (rows, 64)
         and extra_kv_cache is not None
         and extra_indices is not None
         and cache.shape[1:] == (256, 1, 584)
         and extra_kv_cache.shape[1:] in ((128, 1, 584), (256, 1, 584))
-        and indices.shape == (18, 128)
-        and extra_indices.shape == (18, 512)
+        and indices.shape == (rows, 128)
+        and extra_indices.shape == (rows, 512)
         and topk_length is not None
         and extra_topk_length is not None
         and attn_sink is not None
-        and topk_length.shape == extra_topk_length.shape == (18,)
+        and topk_length.shape == extra_topk_length.shape == (rows,)
         and attn_sink.shape == (64,)
         and mid_out is not None
         and mid_lse is not None
-        and mid_out.shape == (18, 64, 10, 512)
-        and mid_lse.shape == (18, 64, 10)
+        and mid_out.shape == (rows, 64, 10, 512)
+        and mid_lse.shape == (rows, 64, 10)
         and q.dtype == output.dtype == mid_out.dtype == torch.bfloat16
         and indices.dtype
         == extra_indices.dtype
