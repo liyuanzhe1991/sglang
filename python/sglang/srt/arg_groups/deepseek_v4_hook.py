@@ -426,14 +426,25 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "pipeline parallelism outside independent SM120 DSpark text prefill",
             cfg.pp_size > 1 and not (
                 get_platform().is_sm120
-                and cfg.pp_size == 8 and cfg.tp_size == 2 and cfg.ep_size == 2
-                and cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"
-                and cfg.attn_dp_size == cfg.dcp_size == cfg.moe_dp_size == 1
-                and os.getenv("AX41_FOLD") == "1"
-                and os.getenv("SGLANG_PP_LAYER_PARTITION") in (
-                    "5,5,5,5,5,5,5,5",
-                    "5,5,5,6,4,5,5,5",
+                and (
+                    (
+                        cfg.pp_size == 8 and cfg.tp_size == 2 and cfg.ep_size == 2
+                        and cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"
+                        and os.getenv("AX41_FOLD") == "1"
+                        and os.getenv("SGLANG_PP_LAYER_PARTITION") in (
+                            "5,5,5,5,5,5,5,5",
+                            "5,5,5,6,4,5,5,5",
+                        )
+                    )
+                    or (
+                        os.getenv("AX41_REDUCED_PP") == "1"
+                        and cfg.pp_size in (2, 4)
+                        and cfg.pp_size * cfg.tp_size == 8
+                        and cfg.ep_size == cfg.tp_size
+                        and (not cfg.enable_prefill_cp or cfg.cp_strategy == "interleave")
+                    )
                 )
+                and cfg.attn_dp_size == cfg.dcp_size == cfg.moe_dp_size == 1
                 and cfg.speculative_dspark_block_size == 5
                 and cfg.skip_server_warmup
                 and not cfg.enable_return_hidden_states

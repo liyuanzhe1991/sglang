@@ -1453,7 +1453,7 @@ class DeepseekV2MoE(nn.Module):
                 skip_shared_experts,
             )
 
-        assert skip_shared_experts and leave_output_sum and cp_size == 2
+        assert skip_shared_experts and leave_output_sum and cp_size >= 2
         router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
         topk_kwargs = (
             {"input_ids": input_ids} if getattr(self, "is_hash", False) else {}

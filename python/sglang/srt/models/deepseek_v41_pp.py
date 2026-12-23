@@ -5,6 +5,7 @@ The receiving stage may have allocated entirely different physical page ids.
 """
 from __future__ import annotations
 
+import os
 import torch
 from sglang.srt import fold_test, fold_ipc
 
@@ -80,10 +81,13 @@ def _wire_metadata(config, boundary, backend, batch, nrows):
 
         parallel = get_parallel()
         rank = parallel.attn_cp_rank
-        if parallel.attn_cp_size != 2 or parallel.attn_tp_size != 1:
-            raise ValueError("expected interleave CP2 with attention TP1")
+        cp_size = parallel.attn_cp_size
+        if parallel.attn_tp_size != 1 or (
+            cp_size != 2 and not (os.getenv("AX41_REDUCED_PP") == "1" and cp_size >= 2)
+        ):
+            raise ValueError("expected interleave CP with attention TP1")
         if query is full:
-            counts = interleave_rows_per_request(counts, rank, 2)
+            counts = interleave_rows_per_request(counts, rank, cp_size)
         else:
             # The old global row, not its compact offset, decides ownership.
             tail = query.late_layer_tail

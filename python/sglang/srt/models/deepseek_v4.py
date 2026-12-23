@@ -4271,10 +4271,15 @@ class DeepseekV4Model(nn.Module):
             and self.dspark_layers_to_capture is None
             # FULL is internal on PP nonfinal stages in standalone DSpark prefill.
             and not (
-                self.pp_group.world_size == 8
-                and not self.pp_group.is_last_rank
-                and get_parallel().attn_cp_size == 2
+                not self.pp_group.is_last_rank
                 and envs.SGLANG_STANDALONE_PREFILL_CACHE.get()
+                and (
+                    (self.pp_group.world_size == 8 and get_parallel().attn_cp_size == 2)
+                    or (
+                        os.getenv("AX41_REDUCED_PP") == "1"
+                        and self.pp_group.world_size in (2, 4)
+                    )
+                )
             )
             and list(tail.extend_seq_lens_cpu) != list(extend_lens)
         ):
@@ -4400,9 +4405,18 @@ class DeepseekV4Model(nn.Module):
                 raise ValueError("PP residual does not match the local SWA tail")
             if tail_in_graph or get_parallel().attn_dp_size != 1:
                 raise ValueError("compact PP hand-off requires eager prefill, attention DP1")
-            if cp_extend and (tail.cp_metadata is None or get_parallel().attn_cp_size != 2
-                              or get_parallel().attn_tp_size != 1):
-                raise ValueError("compact CP hand-off requires interleave CP2 and attention TP1")
+            if cp_extend and (
+                tail.cp_metadata is None
+                or get_parallel().attn_tp_size != 1
+                or (
+                    get_parallel().attn_cp_size != 2
+                    and not (
+                        os.getenv("AX41_REDUCED_PP") == "1"
+                        and get_parallel().attn_cp_size >= 2
+                    )
+                )
+            ):
+                raise ValueError("compact CP hand-off requires interleave CP and attention TP1")
             saved_full = attn_backend.enter_late_layer_tail(forward_batch)
             input_ids = tail.rows(input_ids)
             input_ids_global = tail.rows(input_ids_global)
