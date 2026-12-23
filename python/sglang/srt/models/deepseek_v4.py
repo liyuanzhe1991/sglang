@@ -402,6 +402,17 @@ def _flashinfer_hc_pre(
 
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_CP_KV_AG_OVERLAP = get_bool_env_var("SGLANG_CP_KV_AG_OVERLAP")
+_cp_kv_ag_stream_by_device: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_cp_kv_ag_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _cp_kv_ag_stream_by_device.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _cp_kv_ag_stream_by_device[idx] = stream
+    return stream
 
 
 def _tbo_collective_sizes(
@@ -2684,48 +2695,38 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-            if _is_hip:
-                q, q_lora, fuse_q_rope = _hip.compute_q_b(
-                    self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
-                )
-            else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
-                fuse_q_rope = False
-            if unified:
-                # unified_kv prefill: keep bf16 kv; the backend writes
-                # the ring AFTER attention (2-source path).
-                kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
-                if use_cp:
-                    # 2-source attention reads the whole logical chunk.
-                    kv = cp_materialize_global_token_order(
-                        kv.contiguous(),
-                        forward_batch,
-                        torch.cuda.current_stream(),
-                    )
-            elif use_cp and not self.is_dsv41:
-                kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                attn_backend.store_cache(
-                    layer_id=self.layer_id,
-                    swa_k=kv,
-                    forward_batch=forward_batch,
-                )
-            elif use_cp:
-                # every rank writes the whole chunk's window KV with the fused fp32 store
+            _overlap_cp_kv = (
+                _CP_KV_AG_OVERLAP
+                and use_cp
+                and self.is_dsv41
+                and not unified
+                and not _is_hip
+                and not _is_npu
+                and x.is_cuda
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            if _overlap_cp_kv:
                 if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
+                    kv_local = qkv_a[..., self.q_lora_rank :].contiguous()
                 else:
-                    kv, _ = self.wkv(x_linear)
+                    kv_local, _ = self.wkv(x_linear)
+                    kv_local = kv_local.contiguous()
+                main_stream = torch.cuda.current_stream()
+                comm_stream = _get_cp_kv_ag_stream(kv_local.device)
+                comm_stream.wait_stream(main_stream)
+                kv_local.record_stream(comm_stream)
                 kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
+                    kv_local,
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    comm_stream,
                 )
+                kv.record_stream(main_stream)
+                try:
+                    q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+                    q = self._compute_q_b(q_for_wqb, positions, q_out)
+                    fuse_q_rope = False
+                finally:
+                    main_stream.wait_stream(comm_stream)
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
                     tail.pos_global
@@ -2742,20 +2743,79 @@ class MQALayer(MqaAttentionBase):
                     positions=global_positions,
                 )
                 kv = None
-            elif in_replay_tail_graph():
-                assert not fuse_q_rope
-                bcg_tail_kv_store(self, x_linear, positions, qkv_a)
-                kv = None
             else:
-                self._compute_kv_to_cache(
-                    x_linear,
-                    positions,
-                    forward_batch,
-                    attn_backend,
-                    qkv_a=qkv_a,
-                    q_rope=q if fuse_q_rope else None,
-                )
-                kv = None
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+                if _is_hip:
+                    q, q_lora, fuse_q_rope = _hip.compute_q_b(
+                        self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
+                    )
+                else:
+                    q = self._compute_q_b(q_for_wqb, positions, q_out)
+                    fuse_q_rope = False
+                if unified:
+                    # unified_kv prefill: keep bf16 kv; the backend writes
+                    # the ring AFTER attention (2-source path).
+                    kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
+                    if use_cp:
+                        # 2-source attention reads the whole logical chunk.
+                        kv = cp_materialize_global_token_order(
+                            kv.contiguous(),
+                            forward_batch,
+                            torch.cuda.current_stream(),
+                        )
+                elif use_cp and not self.is_dsv41:
+                    kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    attn_backend.store_cache(
+                        layer_id=self.layer_id,
+                        swa_k=kv,
+                        forward_batch=forward_batch,
+                    )
+                elif use_cp:
+                    # every rank writes the whole chunk's window KV with the fused fp32 store
+                    if qkv_a is not None:
+                        kv = qkv_a[..., self.q_lora_rank :]
+                    else:
+                        kv, _ = self.wkv(x_linear)
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
+                    kv = None
+                elif in_replay_tail_graph():
+                    assert not fuse_q_rope
+                    bcg_tail_kv_store(self, x_linear, positions, qkv_a)
+                    kv = None
+                else:
+                    self._compute_kv_to_cache(
+                        x_linear,
+                        positions,
+                        forward_batch,
+                        attn_backend,
+                        qkv_a=qkv_a,
+                        q_rope=q if fuse_q_rope else None,
+                    )
+                    kv = None
 
         del qkv_a
 

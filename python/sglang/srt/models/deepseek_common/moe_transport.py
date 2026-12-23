@@ -166,13 +166,20 @@ def _attn_tp_all_gather_chunks(
 
 
 class MoeRowTransport(ComputeTransport):
-    cp_overlap_rs = get_bool_env_var("AX41_FOLD") and get_bool_env_var(
-        "SGLANG_EXPERIMENT_CP2_RS_SHARED"
+    cp_overlap_rs = (
+        get_bool_env_var("SGLANG_CP_RS_SHARED_OVERLAP")
+        or (
+            get_bool_env_var("AX41_FOLD")
+            and get_bool_env_var("SGLANG_EXPERIMENT_CP2_RS_SHARED")
+        )
     )
+    cp_overlap_rs_general = get_bool_env_var("SGLANG_CP_RS_SHARED_OVERLAP")
+    _is_ax41_fold = get_bool_env_var("AX41_FOLD")
     _cp_shared_stream = None
 
     def _reduce_with_shared(self, group, local, routed):
-        # Only the two CP ranks in the eager folded service use this path.
+        # Overlap local replicated shared-expert MLP on a side CUDA stream with
+        # the CP ReduceScatter on the main stream (both folded CP=2 and general CP>=2).
         # The routed GEMMs and their final scaling have already been issued.
         shared_fn, x = self._cp_deferred
         main = torch.cuda.current_stream()
@@ -278,15 +285,23 @@ class MoeRowTransport(ComputeTransport):
                 )
                 if do_shared_local and hidden_states.shape[0] > 0:
                     assert hidden_states.dtype == torch.bfloat16 and moe._shared_expert_tp1
-                    if (
+                    _cp_size = get_parallel().attn_cp_size
+                    _can_rs_overlap = (
                         self.cp_overlap_rs
                         and _use_cp_fp4_ag
                         and cp2_ag.mode == "fp4"
-                        and get_parallel().attn_cp_size == 2
-                        and 0 <= moe.layer_id < 20
                         and moe.shared_experts.is_replicated
                         and not torch.cuda.is_current_stream_capturing()
-                    ):
+                        and (
+                            (
+                                _cp_size >= 2
+                                and self.cp_overlap_rs_general
+                                and not self._is_ax41_fold
+                            )
+                            or (_cp_size == 2 and 0 <= moe.layer_id < 20)
+                        )
+                    )
+                    if _can_rs_overlap:
                         # MoeTransport.prepare_output clears self.input before RS.
                         self._cp_deferred = (moe._forward_shared_experts, hidden_states)
                     else:

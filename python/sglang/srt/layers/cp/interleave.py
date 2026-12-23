@@ -286,6 +286,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
+        if stream is not None and x.is_cuda:
+            with torch.cuda.stream(stream):
+                return self._gather_interleaved_tensor(x, forward_batch)
         return self._gather_interleaved_tensor(x, forward_batch)
 
     def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
