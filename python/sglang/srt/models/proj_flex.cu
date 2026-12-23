@@ -217,6 +217,7 @@ extern "C" int proj_pack_flex(const __nv_bfloat16* x, const float* mul,
     if (k == 1280) return launch_k<1280>(x, mul, q, s, m, mode, stream);
     if (k == 8192) return launch_k<8192>(x, mul, q, s, m, mode, stream);
     if (k == 5120) return launch_k<5120>(x, mul, q, s, m, mode, stream);
+    if (k == 2304) return launch_k<2304>(x, mul, q, s, m, mode, stream);
     return cudaErrorInvalidValue;
 }
 

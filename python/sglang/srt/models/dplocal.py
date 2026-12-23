@@ -43,6 +43,8 @@ FLAGS = (
     os.getenv("AX41_D_WQB_SKIP", "16,32,34,36"),
     os.getenv("AX41_D_WOB_SKIP", "16,17,18,22,23,27,31,37"),
     os.getenv("AX41_D_WOB_CUTEDSL", "1"),
+    os.getenv("AX41_BS4_MLA_CPB", "7"),
+    os.getenv("AX41_D_SHARED_NVFP4", "0"),
     os.getenv("AX41_C1_FAST", "0"),
     os.getenv("AX41_C2_PAGED", "0"),
     os.getenv("AX41_L20_PAGED_ALL", "0"),

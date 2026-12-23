@@ -12,6 +12,7 @@ import torch
 ENABLED = os.environ.get("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_ENABLED = ENABLED and os.environ.get("AX41_B3_MIXED_CPB5", "0") == "1"
 BS4_ENABLED = ENABLED and os.environ.get("AX41_BS4_ENABLE", "0") == "1" and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
+BS4_CPB = int(os.environ.get("AX41_BS4_MLA_CPB", "7"))
 ALLOWED_SIZES = (3, 4) if BS4_ENABLED else (3,)
 ALLOWED_ROWS = (18, 24) if BS4_ENABLED else (18,)
 
@@ -349,6 +350,7 @@ def dispatch(
         )
     ):
         return original()
+    cpb = BS4_CPB if q.shape[0] == 24 else 5
     fi.sparse_mla_sm120_decode_dsv4(
         q,
         cache,
@@ -363,5 +365,5 @@ def dispatch(
         extra_kv_cache=extra_kv_cache,
         extra_indices=extra_indices,
         extra_topk_length=extra_topk_length,
-        chunks_per_block=5,
+        chunks_per_block=cpb,
     )

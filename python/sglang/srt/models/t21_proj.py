@@ -31,6 +31,7 @@ _DEFAULT_WQB_SKIP = "16,32,34,36"
 _DEFAULT_WOB_SKIP = "16,17,18,22,23,27,31,37"
 
 _DIMS = {"wq_b": (32768, 1280), "wo_b": (5120, 8192)}
+_SHARED_DIMS = {"gate_up_proj": (4608, 5120), "down_proj": (5120, 2304)}
 _ALLOWED_MODES = ("", "0", "off", "false", "resmx", "w", "wa")
 
 _lib = None
@@ -38,8 +39,10 @@ _lib_has_fast_add = False
 _SCRATCH_CACHE: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 _target_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _draft_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
+_shared_active_layers: Set[int] = set()
 _installed_target = False
 _installed_draft = False
+_installed_shared = False
 
 
 def _parse_mode(env_name: str) -> str:
@@ -80,6 +83,14 @@ def wob_mode() -> str:
 
 def draft_proj_mode() -> str:
     return _parse_mode("AX41_DRAFT_PROJ_NVFP4")
+
+
+def shared_mode() -> str:
+    return _parse_mode("AX41_D_SHARED_NVFP4")
+
+
+def shared_enabled() -> bool:
+    return bool(shared_mode())
 
 
 def min_target_rows() -> int:
@@ -133,7 +144,8 @@ def _proj_flex_fast_enabled() -> bool:
 
 def _get_resmx_scratch(device: torch.device, m: int, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, m, k)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev_idx, stream_id, m, k)
     cached = _SCRATCH_CACHE.get(key)
     if cached is not None:
         return cached
@@ -373,6 +385,128 @@ def install_draft(draft_model, emit_fn=None) -> dict:
         len(draft_model.stages),
         summary["backends"].get("wq_b", "off"),
         summary["backends"].get("wo_b", "off"),
+        valid_rows,
+        summary["total_mib"],
+    )
+    return summary
+
+
+def _prepare_shared_weight(module, expected_shape: Tuple[int, int], amax: float, mode: str):
+    from sglang.srt.models import dp4linear
+
+    n, k = expected_shape
+    assert module.weight.dtype == torch.float8_e4m3fn and tuple(module.weight.shape) == (n, k), (
+        expected_shape,
+        module.weight.dtype,
+        tuple(module.weight.shape),
+    )
+    w_bf16 = dp4linear.unpack_weight(module)
+    orig = dp4linear.Nvfp4Linear.prepare(w_bf16, amax)
+    if mode in ("resmx", "wa"):
+        w_q, s_q = _pack_flex(w_bf16, orig.w_mul, 0)
+        q = replace(orig, weight=w_q, scales=s_q.view_as(orig.scales))
+    else:
+        q = orig
+    del w_bf16
+    return q
+
+
+def _apply_nvfp4_backend(x: torch.Tensor, q, method: str, backend: str) -> torch.Tensor:
+    if method == "w":
+        from sglang.srt.models import dp4linear
+        a, s = dp4linear.pack(x, q.a_mul)
+        return q._gemm(a, s, q.weight, q.scales, backend=backend)
+    mode = 2 if method == "resmx" else 1
+    m = x.shape[0]
+    a, s = _pack_flex(x, q.a_mul, mode)
+    y = q._gemm(a, s, q.weight, q.scales, backend=backend)
+    return _resmx_add(y, m) if mode == 2 else y
+
+
+def _wrap_shared_linear(module, q, method: str, backend: str, valid_rows: Tuple[int, ...], layer_id: int, name: str):
+    original = module.forward
+    assert module.bias is None
+
+    def forward(x, *args, **kwargs):
+        if (
+            torch.is_tensor(x)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[0] in valid_rows
+            and not args
+            and not kwargs.get("skip_all_reduce", False)
+            and kwargs.get("output_tensor") is None
+        ):
+            return _apply_nvfp4_backend(x.contiguous(), q, method, backend), None
+        return original(x, *args, **kwargs)
+
+    module.forward = forward
+    module._t32_shared_nvfp4_method = method
+    module._t32_shared_nvfp4_layer = layer_id
+    module._t32_shared_nvfp4_name = name
+
+
+@torch.no_grad()
+def install_target_shared(model, emit_fn=None) -> dict:
+    """T32: Install optional Target Shared Expert NVFP4 cute-dsl hooks (default OFF: AX41_D_SHARED_NVFP4=0)."""
+    global _installed_shared
+    mode = shared_mode()
+    if _installed_shared or not mode:
+        return {}
+    _installed_shared = True
+
+    skip_set = _parse_skip("AX41_D_SHARED_SKIP", "none", len(model.model.layers))
+    min_r = int(os.environ.get("AX41_D_SHARED_MIN_ROWS", "6"))
+    all_target_rows = (6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18)
+    valid_rows = tuple(r for r in all_target_rows if r >= min_r)
+    assert valid_rows, f"Invalid AX41_D_SHARED_MIN_ROWS={min_r}"
+
+    amax_in = float(os.environ.get("AX41_D_SHARED_AMAX_IN", "24.0"))
+    amax_mid = float(os.environ.get("AX41_D_SHARED_AMAX_MID", "12.0"))
+    backend = os.environ.get("AX41_D_SHARED_BACKEND", "cute-dsl")
+
+    summary = {
+        "mode": mode,
+        "backend": backend,
+        "valid_rows": list(valid_rows),
+        "amax_in": amax_in,
+        "amax_mid": amax_mid,
+        "layers": [],
+        "skips": sorted(skip_set),
+    }
+    total_bytes = 0
+    warmed = False
+    for i, layer in enumerate(model.model.layers):
+        if i in skip_set:
+            continue
+        se = getattr(getattr(layer, "mlp", None), "shared_experts", None)
+        if se is None:
+            continue
+        q_gu = _prepare_shared_weight(se.gate_up_proj, _SHARED_DIMS["gate_up_proj"], amax_in, mode)
+        q_dn = _prepare_shared_weight(se.down_proj, _SHARED_DIMS["down_proj"], amax_mid, mode)
+        total_bytes += q_gu.weight.nbytes + q_gu.scales.nbytes + q_dn.weight.nbytes + q_dn.scales.nbytes
+        if not warmed:
+            for r in valid_rows:
+                d_in = torch.ones((r, 5120), device=q_gu.weight.device, dtype=torch.bfloat16)
+                y_gu = _apply_nvfp4_backend(d_in, q_gu, mode, backend)
+                assert y_gu.shape == (r, 4608) and torch.isfinite(y_gu).all().item()
+                d_mid = torch.ones((r, 2304), device=q_dn.weight.device, dtype=torch.bfloat16)
+                y_dn = _apply_nvfp4_backend(d_mid, q_dn, mode, backend)
+                assert y_dn.shape == (r, 5120) and torch.isfinite(y_dn).all().item()
+            warmed = True
+        _wrap_shared_linear(se.gate_up_proj, q_gu, mode, backend, valid_rows, i, "gate_up_proj")
+        _wrap_shared_linear(se.down_proj, q_dn, mode, backend, valid_rows, i, "down_proj")
+        _shared_active_layers.add(i)
+        summary["layers"].append(i)
+
+    summary["total_mib"] = round(total_bytes / (1024 * 1024), 2)
+    if emit_fn is not None:
+        emit_fn("t32_target_shared", **summary)
+    logger.info(
+        "T32 target shared experts NVFP4 installed: mode=%s backend=%s layers=%d rows=%s extra=%.1fMiB",
+        mode,
+        backend,
+        len(summary["layers"]),
         valid_rows,
         summary["total_mib"],
     )

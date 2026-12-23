@@ -263,6 +263,8 @@ def init(model):
         from sglang.srt.models import t21_proj
         if t21_proj.target_enabled():
             t21_proj.install_target(model, _emit)
+        if t21_proj.shared_enabled():
+            t21_proj.install_target_shared(model, _emit)
 
 
 def _head_draft_nvfp4_active_for(role: str) -> bool:
