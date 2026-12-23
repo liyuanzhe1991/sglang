@@ -650,6 +650,17 @@ class CommonKVManager(BaseKVManager):
         return self.request_status[bootstrap_room]
 
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
+        if self.is_dummy_cp_rank and envs.SGLANG_PP_FAST_BOOTSTRAP.get():
+            # Dummy CP ranks never receive Decode TransferInfo; they only
+            # transition to WaitingForInput when their scheduler ingests the
+            # request (and to Failed on local AbortReq). Waiting on later PP
+            # dummy ranks in PPConsensusStore stalls PP0 for the full PP0->PP_{N-1}
+            # hop relay even after all real CP transfer ranks have already
+            # received TransferInfo. The local status on PP0 (WaitingForInput,
+            # or Failed on AbortReq) is authoritative for the dummy CP rank;
+            # real CP ranks still enforce full PP0..PP_{N-1} consensus via
+            # PPConsensusStore before attn_cp_cpu_group MIN all-reduce.
+            return self.request_status[bootstrap_room]
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping

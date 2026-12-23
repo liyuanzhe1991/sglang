@@ -850,6 +850,13 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Fast PP+CP disagg prefill bootstrap: skip waiting for dummy CP ranks in
+    # PPConsensusStore (they never receive Decode TransferInfo and would
+    # otherwise force PP0 to wait for the full PP0->PP_{N-1} recv_reqs relay),
+    # and hoist recv_reqs + capacity_digest + transferred_rids sends before
+    # forward/d2h_sync in event_loop_pp_disagg_prefill with an isolated
+    # DISAGG_RELEASE_PP_SYNC P2P tag.
+    SGLANG_PP_FAST_BOOTSTRAP = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

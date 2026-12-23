@@ -12,6 +12,7 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -328,6 +329,7 @@ class SchedulerPPMixin:
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
 
+                fast_pp_bootstrap = envs.SGLANG_PP_FAST_BOOTSTRAP.get()
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
@@ -336,6 +338,17 @@ class SchedulerPPMixin:
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
                 self._pp_commit_comm_work(send_transfer_work)
                 tmbs[mb_id] = transferred_rids
+
+                if fast_pp_bootstrap and not self.pp_group.is_last_rank:
+                    # Hoist recv_reqs + capacity_digest + transferred_rids sends
+                    # together in exact tag=0 FIFO order (before forward & d2h_sync)
+                    # so downstream stages receive the iteration's requests and
+                    # transfer consensus immediately without reordering tag=0 messages.
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    self._pp_send_capacity_digest()
+                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
+                        transferred_rids, async_send=True
+                    )
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
@@ -391,12 +404,18 @@ class SchedulerPPMixin:
                     )
                 send_release_work, release_rids = (
                     self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
+                        tmbs,
+                        next_first_rank_mb_id,
+                        release_rids,
+                        transferred_rids,
+                        tag=P2PTag.DISAGG_RELEASE_PP_SYNC if fast_pp_bootstrap else 0,
                     )
                 )
 
                 if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
+                    next_release_rids = self._pp_recv_pyobj_from_prev_stage(
+                        tag=P2PTag.DISAGG_RELEASE_PP_SYNC if fast_pp_bootstrap else 0
+                    )
                 self._pp_commit_comm_work(send_release_work)
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
@@ -410,11 +429,12 @@ class SchedulerPPMixin:
                 if tmbs[next_mb_id] is not None:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
-                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
-                        transferred_rids, async_send=True
-                    )
+                    if not fast_pp_bootstrap:
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                        self._pp_send_capacity_digest()
+                        send_transfer_work = self._pp_send_pyobj_to_next_stage(
+                            transferred_rids, async_send=True
+                        )
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_release_requests()
@@ -835,19 +855,20 @@ class SchedulerPPMixin:
         next_first_rank_mb_id: int,
         release_rids: List[str],
         transferred_rids: List[str],
+        tag: int = 0,
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
             if tmbs[next_first_rank_mb_id] is not None:
                 release_rids = transferred_rids
                 send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
+                    release_rids, async_send=True, tag=tag
                 )
         # 4 (Release): send the release rids from non last rank to the next rank
         else:
             if release_rids is not None:
                 send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
+                    release_rids, async_send=True, tag=tag
                 )
         return send_release_work, release_rids
 
