@@ -943,6 +943,9 @@ class Envs:
     SGLANG_HUGEPAGE_MODE = EnvStr("")
     # >0: prefault host pools with a private THP mapping using this many threads; 0 disables.
     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
+    # Single-node CP shared Host-L2 backing store: CP0 allocates shared memfd
+    # pages & runs D2H backup, CP1..N-1 map the same pinned pages & skip redundant D2H.
+    SGLANG_HICACHE_CP_SHARED_HOST = EnvBool(False)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
 

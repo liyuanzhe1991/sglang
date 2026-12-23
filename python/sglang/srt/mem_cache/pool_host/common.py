@@ -70,7 +70,9 @@ def _track_cuda_host_registered_ranges(
         buf_ref = weakref.ref(buffer)
     except TypeError:
         buf_ref = None
-    is_hugepage = tensor_uses_hugepage(buffer)
+    is_hugepage = tensor_uses_hugepage(buffer) or getattr(
+        buffer, "_sglang_cp_shared_host", False
+    )
     with _CUDA_HOST_REGISTERED_LOCK:
         _CUDA_HOST_REGISTERED_ENTRIES.append((buf_ref, registered_ranges, is_hugepage))
         if not _CUDA_HOST_ATEXIT_REGISTERED:
@@ -409,7 +411,9 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
     if not remaining_ranges:
         _munlock_host_buffer(buffer)
-        if not tensor_uses_hugepage(buffer):
+        if not tensor_uses_hugepage(buffer) and not getattr(
+            buffer, "_sglang_cp_shared_host", False
+        ):
             _madvise_dontneed_ranges(ranges_to_unregister)
 
 

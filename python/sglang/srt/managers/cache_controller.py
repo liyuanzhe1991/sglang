@@ -1053,6 +1053,10 @@ class HiCacheController:
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
 
+        broker = getattr(self.mem_pool_host, "cp_shared_broker", None)
+        if broker is not None:
+            broker.reset_write_seq()
+
         self.write_queue.clear()
         self.load_queue.clear()
         self.ack_write_queue.clear()
@@ -1099,8 +1103,38 @@ class HiCacheController:
             return
 
         op = CacheOperation.merge_ops(self.write_queue)
-        host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
+
+        broker = getattr(self.mem_pool_host, "cp_shared_broker", None)
+        if broker is not None:
+            write_seq = broker.next_write_seq()
+            broker.record_or_verify_write_indices(
+                write_seq, op.host_indices, op.pool_transfers
+            )
+            if not broker.is_owner:
+                # Single-node CP shared Host-L2: CP0 writes the byte-identical full KV
+                # pages to the shared pinned memfd. Peer CP ranks skip the redundant
+                # D2H PCIe transfer and track CP0's completion sequence via shm.
+                from sglang.srt.mem_cache.pool_host.cp_shared import CPSharedWriteEvent
+
+                ev = CPSharedWriteEvent(broker, write_seq)
+                self.ack_write_queue.append(
+                    HiCacheAck(
+                        start_event=ev,
+                        finish_event=ev,
+                        node_ids=op.node_ids,
+                        num_tokens=len(op.device_indices),
+                        timing_enabled=False,
+                        num_tokens_by_pool=self._num_tokens_by_pool(op),
+                        num_bytes=0,
+                    )
+                )
+                return
+
+        if broker is not None:
+            broker.owner_wait_for_reused_slots_if_needed()
+
+        host_indices, device_indices, pool_transfers = self._move_write_operation(op)
 
         if self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
@@ -1113,6 +1147,9 @@ class HiCacheController:
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+
+        if broker is not None:
+            broker.owner_register_write_event(write_seq, completion.finish_event)
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
@@ -1241,6 +1278,16 @@ class HiCacheController:
         if len(self.load_queue) == 0:
             return -1
 
+        broker = getattr(self.mem_pool_host, "cp_shared_broker", None)
+        if broker is not None:
+            if not broker.is_owner:
+                # Guarantee write-before-read across processes: ensure every prior
+                # CP0 D2H backup into the shared host pages has completed before
+                # peer CP1..N-1 issues any H2D read from those pages.
+                broker.wait_write_seq_done(broker.current_submitted_write_seq())
+            else:
+                broker.owner_poll_and_publish()
+
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
         host_indices, device_indices, pool_transfers = self._move_op_indices(op)
@@ -1284,6 +1331,8 @@ class HiCacheController:
                 num_bytes=self._transfer_num_bytes(op),
             )
         )
+        if broker is not None:
+            broker.register_load_event(completion.finish_event)
         return producer_id
 
     def evict_host(self, host_indices: torch.Tensor, backup_only: bool = True) -> int:

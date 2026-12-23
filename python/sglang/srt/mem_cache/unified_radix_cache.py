@@ -4428,9 +4428,12 @@ class UnifiedRadixCache(BasePrefixCache):
             finish_count = finish_count_tensor.item()
 
         # Process completed acks
+        broker = getattr(cc.mem_pool_host, "cp_shared_broker", None)
         while finish_count > 0:
             ack = cc.ack_write_queue.pop(0)
             ack.finish_event.synchronize()
+            if broker is not None and broker.is_owner:
+                broker.owner_poll_and_publish()
             for ack_id in ack.node_ids:
                 self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
@@ -4477,6 +4480,9 @@ class UnifiedRadixCache(BasePrefixCache):
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
+            broker = getattr(cc.mem_pool_host, "cp_shared_broker", None)
+            if broker is not None:
+                broker.mark_load_done()
             for ack_id in ack.node_ids:
                 if (
                     self.buffer_pipeline is not None

@@ -234,6 +234,9 @@ class HostPoolGroup:
         return indices
 
     def free(self, indices: torch.Tensor, *, pool: HostPoolName | None = None) -> int:
+        broker = getattr(self, "cp_shared_broker", None)
+        if broker is not None and indices.numel() > 0:
+            broker.note_host_eviction()
         return self.get_entry(pool).host_pool.free(indices)
 
     def resolve_host_transfers(
@@ -368,6 +371,9 @@ class HostPoolGroup:
     def destroy(self) -> None:
         for entry in self.entries:
             entry.host_pool.destroy()
+        broker = getattr(self, "cp_shared_broker", None)
+        if broker is not None:
+            broker.close()
 
     def available_size(self, pool: HostPoolName | None = None):
         return self.get_entry(pool).host_pool.available_size()

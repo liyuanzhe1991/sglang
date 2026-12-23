@@ -254,6 +254,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         pin_memory: bool = True,
         allocator_type: str = "default",
         page_aligned_only: bool = False,
+        cp_shared_broker=None,
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -280,7 +281,17 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.dtype = torch.uint8
         self.device = device
         self.pin_memory = pin_memory
-        self.allocator = get_allocator_from_storage(allocator_type)
+        self.cp_shared_broker = cp_shared_broker
+        if cp_shared_broker is not None:
+            from sglang.srt.mem_cache.pool_host.cp_shared import (
+                CPSharedHostTensorAllocator,
+            )
+
+            self.allocator = CPSharedHostTensorAllocator(
+                cp_shared_broker, label=pool_name
+            )
+        else:
+            self.allocator = get_allocator_from_storage(allocator_type)
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
@@ -296,11 +307,16 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             mapping_lengths = [num_host_pages * self.item_bytes] * self.layer_num
         else:
             mapping_lengths = [num_host_pages * self.layer_num * self.item_bytes]
-        allocation_bytes, available_bytes = host_memory_preflight(
-            mapping_lengths,
-            allocator=self.allocator,
-            device=self.gpu_device,
-        )
+        if cp_shared_broker is not None and not cp_shared_broker.is_owner:
+            # Peer CP ranks map the exact same physical memfd pages allocated by CP0.
+            allocation_bytes = sum(mapping_lengths)
+            available_bytes = allocation_bytes
+        else:
+            allocation_bytes, available_bytes = host_memory_preflight(
+                mapping_lengths,
+                allocator=self.allocator,
+                device=self.gpu_device,
+            )
         if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory for V4 paged pool {pool_name}. "
@@ -817,6 +833,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         device: str = "cpu",
         pin_memory: bool = True,
         allocator_type: str = "default",
+        cp_shared_broker=None,
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -831,7 +848,17 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self.dtype = torch.uint8
         self.device = device
         self.pin_memory = pin_memory
-        self.allocator = get_allocator_from_storage(allocator_type)
+        self.cp_shared_broker = cp_shared_broker
+        if cp_shared_broker is not None:
+            from sglang.srt.mem_cache.pool_host.cp_shared import (
+                CPSharedHostTensorAllocator,
+            )
+
+            self.allocator = CPSharedHostTensorAllocator(
+                cp_shared_broker, label=pool_name
+            )
+        else:
+            self.allocator = get_allocator_from_storage(allocator_type)
         self.page_size = swa_page_size
         self.size = num_host_pages * swa_page_size
         self.layout = layout
@@ -850,11 +877,16 @@ class DeepSeekV4StateHostPool(HostKVCache):
             mapping_lengths = [num_host_pages * self.state_page_bytes] * self.layer_num
         else:
             mapping_lengths = [num_host_pages * self.layer_num * self.state_page_bytes]
-        allocation_bytes, available_bytes = host_memory_preflight(
-            mapping_lengths,
-            allocator=self.allocator,
-            device=self.gpu_device,
-        )
+        if cp_shared_broker is not None and not cp_shared_broker.is_owner:
+            # Peer CP ranks map the exact same physical memfd pages allocated by CP0.
+            allocation_bytes = sum(mapping_lengths)
+            available_bytes = allocation_bytes
+        else:
+            allocation_bytes, available_bytes = host_memory_preflight(
+                mapping_lengths,
+                allocator=self.allocator,
+                device=self.gpu_device,
+            )
         if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory for V4 state pool {pool_name}. "

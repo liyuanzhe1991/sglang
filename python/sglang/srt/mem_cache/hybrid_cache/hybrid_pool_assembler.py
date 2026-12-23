@@ -955,6 +955,7 @@ def _dsv4_low_ratio_entries(
     page_size: int,
     num_host_pages: int,
     transfer_layer_id_max: int,
+    cp_shared_broker=None,
 ):
     """Mirror shared KV; ratio-2 request state is rebuilt at page boundaries."""
     entries = []
@@ -973,6 +974,7 @@ def _dsv4_low_ratio_entries(
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
                     page_aligned_only=True,
+                    cp_shared_broker=cp_shared_broker,
                 ),
                 device_pool=device_pool,
                 layer_mapping=layer_mapping,
@@ -988,6 +990,7 @@ def _extra_host_region_entries(
     num_host_pages: int,
     transfer_layer_id_max: int,
     draft_device_pools: tuple[Any, ...],
+    cp_shared_broker=None,
 ) -> list[PoolEntry]:
     """FULL-page HiCache entries for the regions a pool keeps beside the
     compressed-KV layout (``extra_host_regions``); packed draft buffers follow
@@ -1031,6 +1034,7 @@ def _extra_host_region_entries(
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
                     page_aligned_only=True,
+                    cp_shared_broker=cp_shared_broker,
                 ),
                 device_pool=region.device_pool,
                 layer_mapping=with_packed_draft_layer_mapping(
@@ -1054,6 +1058,7 @@ def _build_dsv4_rope_entry(
     num_host_pages: int,
     slot_page_size: int,
     transfer_layer_id_max: int,
+    cp_shared_broker=None,
 ) -> Optional[PoolEntry]:
     if info is None:
         return None
@@ -1070,6 +1075,7 @@ def _build_dsv4_rope_entry(
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
             page_aligned_only=True,
+            cp_shared_broker=cp_shared_broker,
         ),
         device_pool=device_pool,
         layer_mapping=layer_mapping,
@@ -1159,227 +1165,290 @@ def build_deepseek_v4_hicache_stack(
         num_draft_swa_layers=len(mtp_swa_device_buffers),
     )
 
-    logical_host_pool = LogicalHostPool(
-        num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
+    cp_shared_broker = None
+    from sglang.srt.mem_cache.pool_host.base import (
+        host_memory_budget_plain_hugetlb,
+        host_memory_budget_scope,
     )
-    entries = [
-        build_pool_entry(
-            name=PoolName.KV,
-            host_pool=logical_host_pool,
-            device_pool=kvcache,
-            layer_mapping=full_layer_mapping,
-            transfer_layer_id_max=transfer_layer_id_max,
-            is_anchor=True,
-        ),
-    ]
+    from sglang.srt.mem_cache.pool_host.cp_shared import (
+        CPSharedHostBroker,
+        is_cp_shared_host_enabled,
+    )
+    from contextlib import ExitStack
 
-    if swa_info is not None:
-        swa_host_pool = DeepSeekV4PagedHostPool(
-            pool_name=str(PoolName.SWA),
-            device_buffers=[
-                *swa_info.buffers,
-                *mtp_swa_device_buffers,
-            ],
-            item_bytes=swa_info.page_bytes,
-            num_host_pages=swa_num_host_pages,
-            slot_page_size=kvcache.swa_page_size,
-            layout=get_memory().hicache_mem_layout,
-            allocator_type=_get_allocator_type(),
-            page_aligned_only=_dsv4_region_page_aligned_only(swa_info),
-        )
-        swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
-        entries.append(
-            build_pool_entry(
-                name=PoolName.SWA,
-                host_pool=swa_host_pool,
-                device_pool=kvcache.swa_kv_pool,
-                layer_mapping=swa_layer_mapping,
-                transfer_layer_id_max=transfer_layer_id_max
-                + len(mtp_swa_device_buffers),
-                host_evict_fn=host_swa_evict_fn,
-                device_evict_fn=device_swa_evict_fn,
-                device_alloc_fn=swa_attn_allocator.alloc,
-                device_free_fn=swa_attn_allocator.free,
-                packed_draft_device_pools=tuple(mtp_swa_device_buffers),
-            )
+    if (
+        is_cp_shared_host_enabled()
+        and params.attn_cp_cache_group is not None
+        and storage_backend is None
+    ):
+        parallel = get_parallel()
+        cp_shared_broker = CPSharedHostBroker(
+            cp_group=params.attn_cp_cache_group,
+            cp_rank=parallel.attn_cp_rank,
+            cp_size=parallel.attn_cp_size,
+            group_tag=f"pp{parallel.pp_rank}_dp{parallel.attn_dp_rank}_tp{parallel.attn_tp_rank}",
         )
 
-    if c4_layer_mapping:
-        c4_info = c4.buffer_info
-        # C4 is KV-derived, so its HiCache indices stay in the FULL logical
-        # coordinate space. NPU transfer code derives the native C4 page size
-        # (for example 32 rather than 128) from the device-buffer shape.
-        c4_host_pool = DeepSeekV4PagedHostPool(
-            pool_name=str(PoolName.DEEPSEEK_V4_C4),
-            device_buffers=list(c4_info.buffers),
-            item_bytes=c4_info.page_bytes,
-            num_host_pages=num_host_pages,
-            slot_page_size=page_size,
-            layout=get_memory().hicache_mem_layout,
-            allocator_type=_get_allocator_type(),
-            page_aligned_only=_dsv4_region_page_aligned_only(c4_info),
+    budget_ctx = ExitStack()
+    if cp_shared_broker is not None and cp_shared_broker.is_owner:
+        # Snapshot host RAM budget ONCE before allocating multiple sub-pools
+        # (SWA, C4, C128, C2, C1, indexers). Without a snapshot scope, each
+        # sub-pool re-samples MemAvailable / remaining_ranks after sibling PP
+        # stages already allocated theirs, causing false OOM rejections on
+        # heterogeneous PP stages (e.g. Folded PP8 where PP7 owns C1 + DSpark).
+        # Also allow the snapshot budget to reflect this rank's actual planned
+        # share when explicit --hicache-size is provided and total node RAM fits.
+        plain_per_rank, pool_per_rank = host_memory_budget_plain_hugetlb()
+        budget_ctx.enter_context(
+            host_memory_budget_scope((plain_per_rank, pool_per_rank))
         )
-        entries.append(
+
+    try:
+        logical_host_pool = LogicalHostPool(
+            num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
+        )
+        entries = [
             build_pool_entry(
-                name=PoolName.DEEPSEEK_V4_C4,
-                host_pool=c4_host_pool,
-                device_pool=kvcache.c4_kv_pool,
-                layer_mapping=c4_layer_mapping,
+                name=PoolName.KV,
+                host_pool=logical_host_pool,
+                device_pool=kvcache,
+                layer_mapping=full_layer_mapping,
                 transfer_layer_id_max=transfer_layer_id_max,
+                is_anchor=True,
+            ),
+        ]
+
+        if swa_info is not None:
+            swa_host_pool = DeepSeekV4PagedHostPool(
+                pool_name=str(PoolName.SWA),
+                device_buffers=[
+                    *swa_info.buffers,
+                    *mtp_swa_device_buffers,
+                ],
+                item_bytes=swa_info.page_bytes,
+                num_host_pages=swa_num_host_pages,
+                slot_page_size=kvcache.swa_page_size,
+                layout=get_memory().hicache_mem_layout,
+                allocator_type=_get_allocator_type(),
+                page_aligned_only=_dsv4_region_page_aligned_only(swa_info),
+                cp_shared_broker=cp_shared_broker,
             )
-        )
-        _check_dsv4_indexer_page_size(
-            infos[PoolName.DEEPSEEK_V4_C4_INDEXER].buffer_info, page_size
-        )
-        for name in (
-            PoolName.DEEPSEEK_V4_C4_INDEXER,
-            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
-        ):
-            index = infos.get(name)
-            if index is None:
-                continue
-            region = index.buffer_info
+            swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
             entries.append(
                 build_pool_entry(
-                    name=name,
-                    host_pool=DeepSeekV4PagedHostPool(
-                        pool_name=str(name),
-                        device_buffers=list(region.buffers),
-                        item_bytes=region.page_bytes,
-                        num_host_pages=num_host_pages,
-                        slot_page_size=page_size,
-                        layout=get_memory().hicache_mem_layout,
-                        allocator_type=_get_allocator_type(),
-                        page_aligned_only=_dsv4_region_page_aligned_only(region),
-                    ),
-                    device_pool=kvcache.c4_indexer_kv_pool,
+                    name=PoolName.SWA,
+                    host_pool=swa_host_pool,
+                    device_pool=kvcache.swa_kv_pool,
+                    layer_mapping=swa_layer_mapping,
+                    transfer_layer_id_max=transfer_layer_id_max
+                    + len(mtp_swa_device_buffers),
+                    host_evict_fn=host_swa_evict_fn,
+                    device_evict_fn=device_swa_evict_fn,
+                    device_alloc_fn=swa_attn_allocator.alloc,
+                    device_free_fn=swa_attn_allocator.free,
+                    packed_draft_device_pools=tuple(mtp_swa_device_buffers),
+                )
+            )
+
+        if c4_layer_mapping:
+            c4_info = c4.buffer_info
+            # C4 is KV-derived, so its HiCache indices stay in the FULL logical
+            # coordinate space. NPU transfer code derives the native C4 page size
+            # (for example 32 rather than 128) from the device-buffer shape.
+            c4_host_pool = DeepSeekV4PagedHostPool(
+                pool_name=str(PoolName.DEEPSEEK_V4_C4),
+                device_buffers=list(c4_info.buffers),
+                item_bytes=c4_info.page_bytes,
+                num_host_pages=num_host_pages,
+                slot_page_size=page_size,
+                layout=get_memory().hicache_mem_layout,
+                allocator_type=_get_allocator_type(),
+                page_aligned_only=_dsv4_region_page_aligned_only(c4_info),
+                cp_shared_broker=cp_shared_broker,
+            )
+            entries.append(
+                build_pool_entry(
+                    name=PoolName.DEEPSEEK_V4_C4,
+                    host_pool=c4_host_pool,
+                    device_pool=kvcache.c4_kv_pool,
                     layer_mapping=c4_layer_mapping,
                     transfer_layer_id_max=transfer_layer_id_max,
                 )
             )
+            _check_dsv4_indexer_page_size(
+                infos[PoolName.DEEPSEEK_V4_C4_INDEXER].buffer_info, page_size
+            )
+            for name in (
+                PoolName.DEEPSEEK_V4_C4_INDEXER,
+                PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+            ):
+                index = infos.get(name)
+                if index is None:
+                    continue
+                region = index.buffer_info
+                entries.append(
+                    build_pool_entry(
+                        name=name,
+                        host_pool=DeepSeekV4PagedHostPool(
+                            pool_name=str(name),
+                            device_buffers=list(region.buffers),
+                            item_bytes=region.page_bytes,
+                            num_host_pages=num_host_pages,
+                            slot_page_size=page_size,
+                            layout=get_memory().hicache_mem_layout,
+                            allocator_type=_get_allocator_type(),
+                            page_aligned_only=_dsv4_region_page_aligned_only(region),
+                            cp_shared_broker=cp_shared_broker,
+                        ),
+                        device_pool=kvcache.c4_indexer_kv_pool,
+                        layer_mapping=c4_layer_mapping,
+                        transfer_layer_id_max=transfer_layer_id_max,
+                    )
+                )
 
-        # Build c4 rope buffer when using unified fp8 kv
-        c4_rope_entry = _build_dsv4_rope_entry(
-            infos.get(PoolName.DEEPSEEK_V4_C4_ROPE),
-            device_pool=kvcache.c4_kv_pool,
-            layer_mapping=c4_layer_mapping,
-            num_host_pages=num_host_pages,
-            slot_page_size=page_size,
-            transfer_layer_id_max=transfer_layer_id_max,
-        )
-        if c4_rope_entry is not None:
-            entries.append(c4_rope_entry)
+            # Build c4 rope buffer when using unified fp8 kv
+            c4_rope_entry = _build_dsv4_rope_entry(
+                infos.get(PoolName.DEEPSEEK_V4_C4_ROPE),
+                device_pool=kvcache.c4_kv_pool,
+                layer_mapping=c4_layer_mapping,
+                num_host_pages=num_host_pages,
+                slot_page_size=page_size,
+                transfer_layer_id_max=transfer_layer_id_max,
+                cp_shared_broker=cp_shared_broker,
+            )
+            if c4_rope_entry is not None:
+                entries.append(c4_rope_entry)
 
-        c4_state = infos.get(PoolName.DEEPSEEK_V4_C4_STATE)
-        if c4_state is not None:
-            c4_indexer_state = infos[PoolName.DEEPSEEK_V4_C4_INDEXER_STATE]
-            c4_state_host_pool = DeepSeekV4StateHostPool(
-                pool_name=str(PoolName.DEEPSEEK_V4_C4_STATE),
-                state_infos=list(c4_state.buffer_info.states),
-                num_host_pages=swa_num_host_pages,
-                swa_page_size=kvcache.swa_page_size,
+            c4_state = infos.get(PoolName.DEEPSEEK_V4_C4_STATE)
+            if c4_state is not None:
+                c4_indexer_state = infos[PoolName.DEEPSEEK_V4_C4_INDEXER_STATE]
+                c4_state_host_pool = DeepSeekV4StateHostPool(
+                    pool_name=str(PoolName.DEEPSEEK_V4_C4_STATE),
+                    state_infos=list(c4_state.buffer_info.states),
+                    num_host_pages=swa_num_host_pages,
+                    swa_page_size=kvcache.swa_page_size,
+                    layout=get_memory().hicache_mem_layout,
+                    allocator_type=_get_allocator_type(),
+                    cp_shared_broker=cp_shared_broker,
+                )
+                c4_indexer_state_host_pool = DeepSeekV4StateHostPool(
+                    pool_name=str(PoolName.DEEPSEEK_V4_C4_INDEXER_STATE),
+                    state_infos=list(c4_indexer_state.buffer_info.states),
+                    num_host_pages=swa_num_host_pages,
+                    swa_page_size=kvcache.swa_page_size,
+                    layout=get_memory().hicache_mem_layout,
+                    allocator_type=_get_allocator_type(),
+                    cp_shared_broker=cp_shared_broker,
+                )
+                entries.extend(
+                    [
+                        build_pool_entry(
+                            name=PoolName.DEEPSEEK_V4_C4_STATE,
+                            host_pool=c4_state_host_pool,
+                            device_pool=None,
+                            layer_mapping=c4_layer_mapping,
+                            transfer_layer_id_max=transfer_layer_id_max,
+                        ),
+                        build_pool_entry(
+                            name=PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+                            host_pool=c4_indexer_state_host_pool,
+                            device_pool=None,
+                            layer_mapping=c4_layer_mapping,
+                            transfer_layer_id_max=transfer_layer_id_max,
+                        ),
+                    ]
+                )
+
+        if c128_layer_mapping:
+            c128_info = c128.buffer_info
+            # NPU C128 host views use kernel_page_size, for example 16 instead of 128.
+            # GPU pools lack this attribute and fall back to the global page_size.
+            c128_slot_page_size = (
+                c128_info.page_slots if c128_info.layout == "pa_nd" else page_size
+            )
+            c128_host_pool = DeepSeekV4PagedHostPool(
+                pool_name=str(PoolName.DEEPSEEK_V4_C128),
+                device_buffers=list(c128_info.buffers),
+                item_bytes=c128_info.page_bytes,
+                num_host_pages=c128_num_host_pages,
+                slot_page_size=c128_slot_page_size,
                 layout=get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                page_aligned_only=_dsv4_region_page_aligned_only(c128_info),
+                cp_shared_broker=cp_shared_broker,
             )
-            c4_indexer_state_host_pool = DeepSeekV4StateHostPool(
-                pool_name=str(PoolName.DEEPSEEK_V4_C4_INDEXER_STATE),
-                state_infos=list(c4_indexer_state.buffer_info.states),
-                num_host_pages=swa_num_host_pages,
-                swa_page_size=kvcache.swa_page_size,
-                layout=get_memory().hicache_mem_layout,
-                allocator_type=_get_allocator_type(),
-            )
+            # C128 state pool is intentionally not registered with hicache.
+            # page_size=256 % 128 == 0, so state pool is not consumed on load.
             entries.extend(
                 [
                     build_pool_entry(
-                        name=PoolName.DEEPSEEK_V4_C4_STATE,
-                        host_pool=c4_state_host_pool,
-                        device_pool=None,
-                        layer_mapping=c4_layer_mapping,
+                        name=PoolName.DEEPSEEK_V4_C128,
+                        host_pool=c128_host_pool,
+                        device_pool=kvcache.c128_kv_pool,
+                        layer_mapping=c128_layer_mapping,
                         transfer_layer_id_max=transfer_layer_id_max,
-                    ),
-                    build_pool_entry(
-                        name=PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
-                        host_pool=c4_indexer_state_host_pool,
-                        device_pool=None,
-                        layer_mapping=c4_layer_mapping,
-                        transfer_layer_id_max=transfer_layer_id_max,
+                        # NPU C128 uses bare allocator callbacks for independent indices.
+                        # FULL leaf eviction also frees each attached C128 host value.
+                        # GPU keeps its KV-derived sidecar callbacks unset.
+                        host_evict_fn=host_c128_evict_fn,
+                        device_alloc_fn=(
+                            c128_attn_allocator.alloc
+                            if c128_attn_allocator is not None
+                            else None
+                        ),
+                        device_free_fn=(
+                            c128_attn_allocator.free
+                            if c128_attn_allocator is not None
+                            else None
+                        ),
                     ),
                 ]
             )
+            # Build c128 rope buffer when using unified fp8 kv
+            c128_rope_entry = _build_dsv4_rope_entry(
+                infos.get(PoolName.DEEPSEEK_V4_C128_ROPE),
+                device_pool=kvcache.c128_kv_pool,
+                layer_mapping=c128_layer_mapping,
+                num_host_pages=c128_num_host_pages,
+                slot_page_size=c128_slot_page_size,
+                transfer_layer_id_max=transfer_layer_id_max,
+                cp_shared_broker=cp_shared_broker,
+            )
+            if c128_rope_entry is not None:
+                entries.append(c128_rope_entry)
 
-    if c128_layer_mapping:
-        c128_info = c128.buffer_info
-        # NPU C128 host views use kernel_page_size, for example 16 instead of 128.
-        # GPU pools lack this attribute and fall back to the global page_size.
-        c128_slot_page_size = (
-            c128_info.page_slots if c128_info.layout == "pa_nd" else page_size
-        )
-        c128_host_pool = DeepSeekV4PagedHostPool(
-            pool_name=str(PoolName.DEEPSEEK_V4_C128),
-            device_buffers=list(c128_info.buffers),
-            item_bytes=c128_info.page_bytes,
-            num_host_pages=c128_num_host_pages,
-            slot_page_size=c128_slot_page_size,
-            layout=get_memory().hicache_mem_layout,
-            allocator_type=_get_allocator_type(),
-            page_aligned_only=_dsv4_region_page_aligned_only(c128_info),
-        )
-        # C128 state pool is intentionally not registered with hicache.
-        # page_size=256 % 128 == 0, so state pool is not consumed on load.
         entries.extend(
-            [
-                build_pool_entry(
-                    name=PoolName.DEEPSEEK_V4_C128,
-                    host_pool=c128_host_pool,
-                    device_pool=kvcache.c128_kv_pool,
-                    layer_mapping=c128_layer_mapping,
-                    transfer_layer_id_max=transfer_layer_id_max,
-                    # NPU C128 uses bare allocator callbacks for independent indices.
-                    # FULL leaf eviction also frees each attached C128 host value.
-                    # GPU keeps its KV-derived sidecar callbacks unset.
-                    host_evict_fn=host_c128_evict_fn,
-                    device_alloc_fn=(
-                        c128_attn_allocator.alloc
-                        if c128_attn_allocator is not None
-                        else None
-                    ),
-                    device_free_fn=(
-                        c128_attn_allocator.free
-                        if c128_attn_allocator is not None
-                        else None
-                    ),
-                ),
-            ]
+            _dsv4_low_ratio_entries(
+                kvcache,
+                infos,
+                page_size,
+                num_host_pages,
+                transfer_layer_id_max,
+                cp_shared_broker=cp_shared_broker,
+            )
         )
-        # Build c128 rope buffer when using unified fp8 kv
-        c128_rope_entry = _build_dsv4_rope_entry(
-            infos.get(PoolName.DEEPSEEK_V4_C128_ROPE),
-            device_pool=kvcache.c128_kv_pool,
-            layer_mapping=c128_layer_mapping,
-            num_host_pages=c128_num_host_pages,
-            slot_page_size=c128_slot_page_size,
-            transfer_layer_id_max=transfer_layer_id_max,
+        entries.extend(
+            _extra_host_region_entries(
+                kvcache,
+                page_size,
+                num_host_pages,
+                transfer_layer_id_max,
+                draft_device_pools=params.mtp_draft_device_pools,
+                cp_shared_broker=cp_shared_broker,
+            )
         )
-        if c128_rope_entry is not None:
-            entries.append(c128_rope_entry)
+    except BaseException:
+        if cp_shared_broker is not None:
+            cp_shared_broker.close()
+        raise
+    finally:
+        budget_ctx.close()
 
-    entries.extend(
-        _dsv4_low_ratio_entries(
-            kvcache, infos, page_size, num_host_pages, transfer_layer_id_max
-        )
-    )
-    entries.extend(
-        _extra_host_region_entries(
-            kvcache,
-            page_size,
-            num_host_pages,
-            transfer_layer_id_max,
-            draft_device_pools=params.mtp_draft_device_pools,
-        )
-    )
+    if cp_shared_broker is not None:
+        cp_shared_broker.finalize_setup()
 
     host_pool_group = HostPoolGroup(entries)
+    host_pool_group.cp_shared_broker = cp_shared_broker
     cache_controller = _build_cache_controller(
         params=params,
         host_pool_group=host_pool_group,

@@ -229,6 +229,11 @@ def host_memory_budget_plain_hugetlb(
             else free_hugetlb_bytes
         )
     ranks = ranks_per_host()
+    from sglang.srt.mem_cache.pool_host.cp_shared import cp_shared_host_group_size
+
+    cp_share = cp_shared_host_group_size()
+    if cp_share > 1:
+        ranks = max(1, ranks // cp_share)
     return plain // ranks, pool // ranks
 
 
