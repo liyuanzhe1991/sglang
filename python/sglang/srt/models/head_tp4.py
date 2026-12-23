@@ -440,7 +440,10 @@ def _prepare_head_p2p_local_tp(lm_head_mod, w, cpu_group):
     ok_all = True
     for m in warm_ms:
         dummy = torch.zeros((m, k_full), device=w.device, dtype=torch.bfloat16)
-        if not warmup_intra_node_mxfp8_lm_head(dummy, lm_head_mod, cache):
+        if not warmup_intra_node_mxfp8_lm_head(dummy, lm_head_mod, cache, force_4g=False):
+            ok_all = False
+            break
+        if m <= 16 and not warmup_intra_node_mxfp8_lm_head(dummy, lm_head_mod, cache, force_4g=True):
             ok_all = False
             break
     votes = [None] * 16
@@ -587,18 +590,19 @@ def project(x, w, role):
     # Therefore:
     # - Full uniform graphs (`not dplocal.capturing`): all 8 local GPUs share
     #   identical `m = capture_rows`, so BOTH 8G (m<=16) and 4G (m>=18) plans
-    #   are 100% lockstep-safe.
-    # - Mixed-load graphs (`dplocal.capturing`): ONLY 4G intra-socket plans
-    #   (`m >= 18`: BS=3/4/5 target M=18/24/30 and BS=4/5 draft M=20/25) are
-    #   lockstep-safe because all 4 ranks of the NUMA socket share the same `m`
-    #   and never synchronize with the other NUMA socket!
-    p2p_safe_for_graph = (not dplocal.capturing) or (m >= 18)
-    if use_p2p_local_tp and p2p_safe_for_graph:
+    #   are 100% lockstep-safe (`force_4g=False`).
+    # - Mixed-load graphs (`dplocal.capturing`): ALWAYS force 4G intra-socket
+    #   plans (`force_4g=True`, covering every m in 5..30) so all 4 ranks of
+    #   each NUMA socket execute lockstep CE P2P and NEVER synchronize with the
+    #   other NUMA socket (which may be running a different `m` or `empty`!).
+    if use_p2p_local_tp:
         from sglang.kernels.ops.gemm.sm120_intra_node_lm_head import (
             maybe_intra_node_mxfp8_lm_head,
         )
         lm_mod, p2p_cache = _head_p2p_lm_head
-        p2p_out = maybe_intra_node_mxfp8_lm_head(x, lm_mod, p2p_cache)
+        p2p_out = maybe_intra_node_mxfp8_lm_head(
+            x, lm_mod, p2p_cache, force_4g=bool(dplocal.capturing)
+        )
         if p2p_out is not None:
             called.append(role)
             if m < capture_rows:

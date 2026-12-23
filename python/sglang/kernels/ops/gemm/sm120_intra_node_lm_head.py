@@ -948,8 +948,18 @@ def _get_or_build_shard_cache(
     return payload
 
 
-def _select_plan(m: int) -> Tuple[int, int, str]:
-    """Return ``(mode, group_size, chunk_key)`` tuned for RTX 6000D PCIe topology."""
+def _select_plan(m: int, force_4g: bool = False) -> Tuple[int, int, str]:
+    """Return ``(mode, group_size, chunk_key)`` tuned for RTX 6000D PCIe topology.
+
+    When ``force_4g=True`` (used by ``dplocal`` mixed-load CUDA Graphs where each
+    4-GPU NUMA socket can have its own independent ``head_rows``), always choose
+    an intra-socket 4G plan (``mode=1``, ``group_size=4``) so the two NUMA sockets
+    on an 8-GPU host never synchronize across differing ``m``.
+    """
+    if force_4g:
+        if m <= 24:
+            return 1, 4, "4g2c"
+        return 1, 4, "4g4c"
     if m <= 6:
         return 0, 8, "8g2c"
     if m <= _MAX_M_8G:
@@ -976,6 +986,8 @@ def warmup_intra_node_mxfp8_lm_head(
     hidden: torch.Tensor,
     lm_head: torch.nn.Module,
     cache: Tuple[torch.Tensor, torch.Tensor, str],
+    *,
+    force_4g: bool = False,
 ) -> bool:
     """Explicitly initialize IPC workspace and local mm_mxfp8 tactics outside capture."""
     if not is_sm120_intra_node_lm_head_enabled():
@@ -996,7 +1008,7 @@ def warmup_intra_node_mxfp8_lm_head(
 
     plan_cache = _get_or_build_shard_cache(lm_head, cache, comm.local_rank)
     backend = plan_cache["backend"]
-    mode, g_size, chunk_key = _select_plan(m)
+    mode, g_size, chunk_key = _select_plan(m, force_4g=force_4g)
     _, _, chunks = plan_cache[chunk_key]
 
     from flashinfer import mm_mxfp8
@@ -1019,6 +1031,8 @@ def maybe_intra_node_mxfp8_lm_head(
     hidden: torch.Tensor,
     lm_head: torch.nn.Module,
     cache: Tuple[torch.Tensor, torch.Tensor, str],
+    *,
+    force_4g: bool = False,
 ) -> Optional[torch.Tensor]:
     """Run hybrid 8G/4G intra-node CE P2P sharded MXFP8 lm_head during CUDA Graph capture.
 
@@ -1039,7 +1053,7 @@ def maybe_intra_node_mxfp8_lm_head(
 
     capturing = torch.cuda.is_current_stream_capturing()
     if not capturing:
-        warmup_intra_node_mxfp8_lm_head(hidden, lm_head, cache)
+        warmup_intra_node_mxfp8_lm_head(hidden, lm_head, cache, force_4g=force_4g)
         return None
 
     comm = _get_or_init_comm(k, n, hidden.device, allow_init=False)
@@ -1048,7 +1062,7 @@ def maybe_intra_node_mxfp8_lm_head(
 
     plan_cache = _get_or_build_shard_cache(lm_head, cache, comm.local_rank)
     backend = plan_cache["backend"]
-    mode, g_size, chunk_key = _select_plan(m)
+    mode, g_size, chunk_key = _select_plan(m, force_4g=force_4g)
     self_start, self_len, chunks = plan_cache[chunk_key]
 
     from flashinfer import mm_mxfp8
