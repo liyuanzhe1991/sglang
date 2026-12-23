@@ -20,12 +20,14 @@ This file uses multiple processes to handle requests and tokenization, reducing 
 """
 
 import asyncio
+from array import array
 import logging
 import multiprocessing as multiprocessing
 import os
 import pickle
 import signal
 import sys
+import tempfile
 import threading
 import traceback
 import zlib
@@ -162,7 +164,13 @@ def _extract_output_ids_by_indices(
     output: Union[BatchTokenIDOutput, BatchStrOutput], indices: List[int]
 ) -> Dict[str, Any]:
     """The flat output ids columns of the rows at indices, in that order."""
-    flat, offsets = flatten_output_ids(row_output_ids(output, i) for i in indices)
+    src_flat = output.output_ids_flat
+    src_offsets = output.output_ids_offsets
+    flat = array(src_flat.typecode)
+    offsets = [0]
+    for i in indices:
+        flat.extend(src_flat[src_offsets[i] : src_offsets[i + 1]])
+        offsets.append(len(flat))
     return {"output_ids_flat": flat, "output_ids_offsets": offsets}
 
 
@@ -323,6 +331,10 @@ def _split_batch_by_key(
     for index, key in enumerate(keys):
         indices_by_key.setdefault(key, []).append(index)
 
+    if len(indices_by_key) == 1:
+        only_key = next(iter(indices_by_key))
+        return [(only_key, output)]
+
     # Build every sub-batch before any send, so a fallback never duplicates one.
     try:
         grouped = [
@@ -371,8 +383,11 @@ class MultiHttpWorkerDetokenizerMixin:
         # Watchdog wiring mirrors DetokenizerManager.event_loop: the watchdog is
         # paused while waiting for input and fed once per processed message.
         while True:
-            with self.soft_watchdog.disable():
-                recv_obj = sock_recv(self.recv_from_scheduler)
+            if getattr(self, "coalesce_dp_detokenize", False):
+                recv_obj = self._recv_next_obj()
+            else:
+                with self.soft_watchdog.disable():
+                    recv_obj = sock_recv(self.recv_from_scheduler)
             output = self._request_dispatcher(recv_obj)
             if output is not None:
                 # Fan out the output back to the originating tokenizer worker(s).
@@ -422,6 +437,10 @@ class MultiTokenizerRouter:
         self.send_to_scheduler = get_zmq_socket(
             context, zmq.PUSH, port_args.scheduler_input_ipc_name, True
         )
+        if port_args.tokenizer_worker_ipc_name is None:
+            port_args.tokenizer_worker_ipc_name = (
+                f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+            )
         self.receive_from_worker = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )

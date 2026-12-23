@@ -23,6 +23,13 @@ _HEAD_MXFP8_MODE = os.environ.get("AX41_HEAD_TP4_MXFP8", "0").strip().lower()
 _head_mxfp8_shard = None  # tuple (w_q [N//P, H] fp8, w_sf uint8, backend str, tiles list)
 _HEAD_DRAFT_NVFP4_MODE = os.environ.get("AX41_HEAD_TP4_DRAFT_NVFP4", "0").strip().lower()
 _head_draft_nvfp4_shard = None  # tuple (Nvfp4Linear, mode: "resmx"|"w", backend: str)
+_HEAD_P2P_LOCAL_TP = os.environ.get("SGLANG_DP_LM_HEAD_LOCAL_TP", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_head_p2p_lm_head = None  # (lm_head_module, (w_q, w_sf, backend)) when SGLANG_DP_LM_HEAD_LOCAL_TP=1
 seen = set()
 P = 4
 N = 129280
@@ -96,8 +103,8 @@ def _trials(m, cpu_group):
             return (2, 3)
     if m == 20:
         return (1, 2, 4)
-    if m == 24:
-        return (1, 2, 3, 4)
+    if m in (24, 25, 30):
+        return (1, 2, 4) if m == 25 else (1, 2, 3, 4)
     return (1, 3) if m in (15, 18) else (1,)
 
 
@@ -106,7 +113,7 @@ def _mm(y, shard, m, parts):
         assert y.shape == (72, H) and shard.shape == (H, N // P)
         # The cut crosses rank 2. Restore all rows before the 4 x 18 exchange.
         return torch.cat([torch.mm(y[:48], shard), torch.mm(y[48:], shard)], dim=0)
-    assert parts == 1 or (parts == 3 and m in (15, 18, 24)) or (parts in (2, 4) and m in (20, 24))
+    assert parts == 1 or (parts == 3 and m in (15, 18, 24, 30)) or (parts in (2, 4) and m in (20, 24, 25, 30))
     assert y.shape == (P * m, H) and y.shape[0] % parts == 0
     if parts == 1:
         return torch.mm(y, shard)
@@ -130,17 +137,17 @@ def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) ->
     if role == "target":
         if not mixed and variant == _C1_NARROW and rows == 12 and _u375_grid:
             return _u375_grid, _early_shared_enabled
-        target_rows = (12, 18, 24) if dplocal.BS4_ENABLE else (12, 18)
+        target_rows = (12, 18, 24, 30) if dplocal.BS5_ENABLE else ((12, 18, 24) if dplocal.BS4_ENABLE else (12, 18))
         if _u375_grid_b3 and rows in target_rows:
             if mixed:
                 return _u375_grid_b3, _early_shared_enabled
             if variant != _SHADOW:
                 return _u375_grid_b3, _early_shared_enabled
-        if dplocal.BS4_ENABLE and rows == 24 and _u375_grid and variant != _SHADOW:
-            return _u375_grid, _early_shared_enabled
+        if ((dplocal.BS4_ENABLE and rows == 24) or (dplocal.BS5_ENABLE and rows == 30)) and _u375_grid and variant != _SHADOW:
+            return _u375_grid, (bool(_early_shared_enabled) and not str(variant).startswith("idle_"))
         return 0, False
     if role == "draft":
-        draft_rows = (10, 15, 20) if dplocal.BS4_ENABLE else (10, 15)
+        draft_rows = (10, 15, 20, 25) if dplocal.BS5_ENABLE else ((10, 15, 20) if dplocal.BS4_ENABLE else (10, 15))
         if _u375_grid_draft and rows in draft_rows:
             return _u375_grid_draft, _early_shared_enabled
         return 0, False
@@ -162,8 +169,8 @@ def _enter_u375_grid(role: str, rows: int, grid_val: int):
             grid_buf.ext.grid_size(2) != 312 or torch.cuda.get_device_properties(
                 torch.cuda.current_device()).multi_processor_count != 156):
         raise RuntimeError(f"U375 gridcap={grid_val} requires EP16 host_p2p native grid 312 ({role} M{rows})")
-    target_rows = (12, 18, 24) if dplocal.BS4_ENABLE else (12, 18)
-    draft_rows = (10, 15, 20) if dplocal.BS4_ENABLE else (10, 15)
+    target_rows = (12, 18, 24, 30) if dplocal.BS5_ENABLE else ((12, 18, 24) if dplocal.BS4_ENABLE else (12, 18))
+    draft_rows = (10, 15, 20, 25) if dplocal.BS5_ENABLE else ((10, 15, 20) if dplocal.BS4_ENABLE else (10, 15))
     if role == "target" and rows not in target_rows:
         raise RuntimeError(f"Unsupported target rows {rows} for U375 gridcap")
     if role == "draft" and rows not in draft_rows:
@@ -238,7 +245,7 @@ def init(model):
         gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
         cpu_group = p.tp_group.cpu_group
         assert dist.get_backend(cpu_group) == "gloo" and dist.get_world_size(cpu_group) == 16
-        rows_list = (10, 12, 15, 18, 20, 24, 5, 6) if (dplocal.ENABLED and dplocal.BS4_ENABLE) else ((10, 12, 15, 18, 5, 6) if dplocal.ENABLED else (10, 12, 15, 18))
+        rows_list = (10, 12, 15, 18, 20, 24, 25, 30, 5, 6) if (dplocal.ENABLED and dplocal.BS5_ENABLE) else ((10, 12, 15, 18, 20, 24, 5, 6) if (dplocal.ENABLED and dplocal.BS4_ENABLE) else ((10, 12, 15, 18, 5, 6) if dplocal.ENABLED else (10, 12, 15, 18)))
         for m in rows_list:
             x = torch.randn((m, H), device=w.device, dtype=w.dtype, generator=gen)
             for parts in _trials(m, cpu_group):
@@ -260,11 +267,18 @@ def init(model):
         _prepare_head_pipe(w.detach())
         _prepare_head_mxfp8(w.detach(), cpu_group)
         _prepare_head_draft_nvfp4(w.detach(), cpu_group)
+        _prepare_head_p2p_local_tp(model.lm_head, w.detach(), cpu_group)
         from sglang.srt.models import t21_proj
         if t21_proj.target_enabled():
             t21_proj.install_target(model, _emit)
         if t21_proj.shared_enabled():
             t21_proj.install_target_shared(model, _emit)
+        if os.environ.get("SGLANG_OPT_SM120_GROUPED_WO_A", "0") == "1":
+            from sglang.kernels.ops.gemm.dsv4_wo_a import ensure_sm120_woa_workspace
+            ensure_sm120_woa_workspace(w.device)
+        if os.environ.get("SGLANG_OPT_FUSED_MHC", "0") == "1":
+            from sglang.kernels.ops.layernorm.mhc import ensure_sm120_mhc_workspace
+            ensure_sm120_mhc_workspace(w.device)
 
 
 def _head_draft_nvfp4_active_for(role: str) -> bool:
@@ -298,7 +312,7 @@ def _prepare_head_draft_nvfp4(w, cpu_group):
         q = orig
     backend = "cute-dsl"
     # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, 60[, 80])
-    draft_warm_rows = (20, 40, 60, 80) if dplocal.BS4_ENABLE else (20, 40, 60)
+    draft_warm_rows = (20, 40, 60, 80, 100) if dplocal.BS5_ENABLE else ((20, 40, 60, 80) if dplocal.BS4_ENABLE else (20, 40, 60))
     for rows in draft_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         _ = _mm_draft_nvfp4_with(dummy, q, mode, backend)
@@ -372,7 +386,7 @@ def _prepare_head_mxfp8(w, cpu_group):
     ).contiguous()
     backend = "b12x"
     # Warm up FlashInfer b12x 1-shot kernels outside CUDA graph capture for all TP4 row counts
-    mxfp8_warm_rows = (20, 24, 40, 48, 60, 72, 80, 96) if dplocal.BS4_ENABLE else (20, 24, 40, 48, 60, 72)
+    mxfp8_warm_rows = (20, 24, 40, 48, 60, 72, 80, 96, 100, 120) if dplocal.BS5_ENABLE else ((20, 24, 40, 48, 60, 72, 80, 96) if dplocal.BS4_ENABLE else (20, 24, 40, 48, 60, 72))
     for rows in mxfp8_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         hq, hsf = mxfp8_quantize(dummy, is_sf_swizzled_layout=True, alignment=32)
@@ -396,6 +410,47 @@ def _mm_mxfp8(y):
     w_q, w_sf, backend, _ = _head_mxfp8_shard
     hq, hsf = mxfp8_quantize(y, is_sf_swizzled_layout=True, alignment=32)
     return mm_mxfp8(hq, w_q.t(), hsf, w_sf, out_dtype=torch.bfloat16, backend=backend)
+
+
+def _prepare_head_p2p_local_tp(lm_head_mod, w, cpu_group):
+    """Initialize T47 D2 intra-node CE P2P MXFP8 lm_head outside CUDA Graph capture."""
+    global _head_p2p_lm_head
+    flags = [None] * 16
+    dist.all_gather_object(flags, _HEAD_P2P_LOCAL_TP, group=cpu_group)
+    if len(set(flags)) != 1:
+        raise RuntimeError(f"Inconsistent SGLANG_DP_LM_HEAD_LOCAL_TP across ranks: {flags!r}")
+    if not _HEAD_P2P_LOCAL_TP:
+        _head_p2p_lm_head = None
+        return
+    from flashinfer import block_scale_interleave, mxfp8_quantize
+    from sglang.kernels.ops.gemm.sm120_intra_node_lm_head import (
+        warmup_intra_node_mxfp8_lm_head,
+    )
+
+    n_full, k_full = w.shape
+    w_q, w_sf_lin = mxfp8_quantize(w.contiguous(), is_sf_swizzled_layout=False)
+    w_sf = block_scale_interleave(
+        w_sf_lin.view(torch.uint8).reshape(n_full, k_full // 32).contiguous()
+    ).contiguous()
+    cache = (w_q, w_sf, "b12x")
+    lm_head_mod._mxfp8_weight_cache = cache
+    warm_ms = (5, 6, 10, 12, 15, 18, 20, 24, 25, 30) if dplocal.BS5_ENABLE else (
+        (5, 6, 10, 12, 15, 18, 20, 24) if dplocal.BS4_ENABLE else (5, 6, 10, 12, 15, 18)
+    )
+    ok_all = True
+    for m in warm_ms:
+        dummy = torch.zeros((m, k_full), device=w.device, dtype=torch.bfloat16)
+        if not warmup_intra_node_mxfp8_lm_head(dummy, lm_head_mod, cache):
+            ok_all = False
+            break
+    votes = [None] * 16
+    dist.all_gather_object(votes, ok_all, group=cpu_group)
+    if all(votes):
+        _head_p2p_lm_head = (lm_head_mod, cache)
+        _emit("head_p2p_local_tp", active=True, warm_ms=list(warm_ms), backend="b12x")
+    else:
+        _head_p2p_lm_head = None
+        _emit("head_p2p_local_tp", active=False, votes=votes)
 
 
 # Keep K intact. These four output tiles were checked for both B2 graph shapes.
@@ -499,9 +554,13 @@ def project(x, w, role):
         return None
     m = x.shape[0]
     allowed_m = (
-        ((5, 10, 15, 20) if role == "draft" else (6, 12, 18, 24))
-        if dplocal.BS4_ENABLE
-        else ((5, 10, 15) if role == "draft" else (6, 12, 18))
+        ((5, 10, 15, 20, 25) if role == "draft" else (6, 12, 18, 24, 30))
+        if dplocal.BS5_ENABLE
+        else (
+            ((5, 10, 15, 20) if role == "draft" else (6, 12, 18, 24))
+            if dplocal.BS4_ENABLE
+            else ((5, 10, 15) if role == "draft" else (6, 12, 18))
+        )
     )
     assert m == capture_rows and m in allowed_m
     assert x.shape == (m, H) and x.dtype == w.dtype == torch.bfloat16 and w.shape == (N, H)
@@ -514,11 +573,42 @@ def project(x, w, role):
             return full.new_zeros((capture_rows, N))
         x = full[:m]
     x = x.contiguous()
+    from sglang.srt.models import decodeproj as dp
+    variant = dp.swa_variant
+    use_p2p_local_tp = (
+        _head_p2p_lm_head is not None
+        and variant not in ("check_head", "check_swa256")
+        and torch.cuda.is_current_stream_capturing()
+    )
+    # Note: In mixed-load graphs (`dplocal.capturing`), all 4 ranks inside a
+    # TP4 NUMA group (`group`, size P=4) share the exact same `m` (by dplocal
+    # group contract), while the OTHER 4-GPU NUMA group on the same 8-GPU node
+    # can have a DIFFERENT `m`!
+    # Therefore:
+    # - Full uniform graphs (`not dplocal.capturing`): all 8 local GPUs share
+    #   identical `m = capture_rows`, so BOTH 8G (m<=16) and 4G (m>=18) plans
+    #   are 100% lockstep-safe.
+    # - Mixed-load graphs (`dplocal.capturing`): ONLY 4G intra-socket plans
+    #   (`m >= 18`: BS=3/4/5 target M=18/24/30 and BS=4/5 draft M=20/25) are
+    #   lockstep-safe because all 4 ranks of the NUMA socket share the same `m`
+    #   and never synchronize with the other NUMA socket!
+    p2p_safe_for_graph = (not dplocal.capturing) or (m >= 18)
+    if use_p2p_local_tp and p2p_safe_for_graph:
+        from sglang.kernels.ops.gemm.sm120_intra_node_lm_head import (
+            maybe_intra_node_mxfp8_lm_head,
+        )
+        lm_mod, p2p_cache = _head_p2p_lm_head
+        p2p_out = maybe_intra_node_mxfp8_lm_head(x, lm_mod, p2p_cache)
+        if p2p_out is not None:
+            called.append(role)
+            if m < capture_rows:
+                restored = full.new_zeros((capture_rows, N))
+                restored[:m].copy_(p2p_out)
+                return restored
+            return p2p_out
     y = x.new_empty((P * m, H))
     dist.all_gather_into_tensor(y, x, group=group)
     shard = w.chunk(P, 0)[subrank].T
-    from sglang.srt.models import decodeproj as dp
-    variant = dp.swa_variant
     use_draft_nvfp4 = _head_draft_nvfp4_active_for(role)
     use_mxfp8 = (not use_draft_nvfp4) and _head_mxfp8_active_for(role)
     if not use_mxfp8 and not use_draft_nvfp4 and _head_exchange is not None and not dplocal.capturing and (role, variant, m) in (
@@ -601,10 +691,10 @@ def extra(runner, key, run_once, hook, n):
     has_bs3 = 3 in runner.capture_bs
     if use_slots and _CAPTURE_C1_32K and runner.captured_req_width == 6:
         variants = (*variants, _C1_NARROW)
-        if key.size == (3 if has_bs3 else 2):
+        if key.size == (3 if has_bs3 else 2) and os.environ.get("AX41_SKIP_SHADOW", "0") != "1":
             variants = (*variants, _SHADOW)
     if role == "target" and runner.captured_req_width == 6 and (
-        (dplocal.MLA_CPB5 and key.size == 3) or (dplocal.BS4_CPB5 and key.size == 4)
+        (dplocal.MLA_CPB5 and key.size == 3) or (dplocal.BS4_CPB5 and key.size == 4) or (dplocal.BS5_CPB5 and key.size == 5)
     ):
         variants = (*variants, *b3att18.full_variants(key.attention_variant, _CAPTURE_C1_32K))
     for variant in variants:
@@ -619,8 +709,8 @@ def extra(runner, key, run_once, hook, n):
             scoring._C1_WIDTH32 = is_narrow
             scoring._C1_COMPACT = dplocal.COMPACT and use_slots and variant != _SHADOW
             scoring._C1_L20_PAGED = dplocal.L20_PAGED and use_slots and variant != _SHADOW
-            scoring._C1_WRITE18 = dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24)) and is_narrow
-            scoring._c1_write_trace = [] if (dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24)) and use_slots) else None
+            scoring._C1_WRITE18 = dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24) or (dplocal.BS5_ENABLE and n == 30)) and is_narrow
+            scoring._c1_write_trace = [] if (dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24) or (dplocal.BS5_ENABLE and n == 30)) and use_slots) else None
             scoring.c1shadow.enabled = variant == _SHADOW
             scoring.c1shadow.same_width = scoring._C1_WRITE18
             b3att18.capturing_cpb5 = is_cpb5
@@ -675,7 +765,7 @@ def extra(runner, key, run_once, hook, n):
                     raise RuntimeError(f"Unexpected C1 writes for {candidate}: {scoring._c1_write_trace}")
                 _emit("c1_write18", key=str(candidate), writes=scoring._c1_write_trace)
             if is_cpb5:
-                assert role == "target" and n in ((18, 24) if dplocal.BS4_CPB5 else (18,))
+                assert role == "target" and n in ((18, 24, 30) if dplocal.BS5_CPB5 else ((18, 24) if dplocal.BS4_CPB5 else (18,)))
                 assert (key.size, variant) not in b3att18.keys
                 b3att18.keys[(key.size, variant)] = candidate
             else:

@@ -37,6 +37,17 @@ from sglang.srt.layers.moe import (
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
+try:
+    from sglang.kernels.ops.communication.cp_lossless_rs import (
+        can_use_cp_lossless_2stage_rs,
+        cp_lossless_2stage_reduce_scatter,
+        is_cp_lossless_2stage_rs_enabled,
+    )
+except ImportError:
+    can_use_cp_lossless_2stage_rs = None
+    cp_lossless_2stage_reduce_scatter = None
+    is_cp_lossless_2stage_rs_enabled = None
+
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 CP_FP4_MOE_AG = get_bool_env_var("SGLANG_CP_FP4_MOE_AG")
@@ -287,7 +298,14 @@ class MoeRowTransport(ComputeTransport):
                     assert hidden_states.dtype == torch.bfloat16 and moe._shared_expert_tp1
                     _cp_size = get_parallel().attn_cp_size
                     _can_rs_overlap = (
-                        self.cp_overlap_rs
+                        (
+                            self.cp_overlap_rs
+                            or (
+                                is_cp_lossless_2stage_rs_enabled is not None
+                                and is_cp_lossless_2stage_rs_enabled()
+                                and _cp_size in (4, 8)
+                            )
+                        )
                         and _use_cp_fp4_ag
                         and cp2_ag.mode == "fp4"
                         and moe.shared_experts.is_replicated
@@ -295,7 +313,14 @@ class MoeRowTransport(ComputeTransport):
                         and (
                             (
                                 _cp_size >= 2
-                                and self.cp_overlap_rs_general
+                                and (
+                                    self.cp_overlap_rs_general
+                                    or (
+                                        is_cp_lossless_2stage_rs_enabled is not None
+                                        and is_cp_lossless_2stage_rs_enabled()
+                                        and _cp_size in (4, 8)
+                                    )
+                                )
                                 and not self._is_ax41_fold
                             )
                             or (_cp_size == 2 and 0 <= moe.layer_id < 20)
@@ -396,17 +421,45 @@ class MoeRowTransport(ComputeTransport):
                 ):
                     # CP and TP rank order coincide when CP spans the whole TP
                     # group. Return only this rank's reduced contiguous rows.
-                    local = hidden_states.new_empty(
-                        (rows // cp_size, *hidden_states.shape[1:])
-                    )
-                    if self._cp_deferred is None:
-                        parallel.tp_group.reduce_scatter_tensor(
-                            local, hidden_states.contiguous()
+                    local = None
+                    if (
+                        not self._is_ax41_fold
+                        and can_use_cp_lossless_2stage_rs is not None
+                        and cp_lossless_2stage_reduce_scatter is not None
+                        and can_use_cp_lossless_2stage_rs(hidden_states, cp_size)
+                    ):
+                        if self._cp_deferred is not None:
+                            _def_fn, _def_x = self._cp_deferred
+                            local = cp_lossless_2stage_reduce_scatter(
+                                parallel.tp_group,
+                                hidden_states,
+                                cp_size,
+                                shared_local=None,
+                                deferred_shared_fn=lambda: _def_fn(_def_x),
+                                deferred_shared_input=_def_x,
+                            )
+                        else:
+                            local = cp_lossless_2stage_reduce_scatter(
+                                parallel.tp_group,
+                                hidden_states,
+                                cp_size,
+                                shared_local=_shared_local,
+                            )
+                        if local is not None:
+                            _shared_local = None
+
+                    if local is None:
+                        local = hidden_states.new_empty(
+                            (rows // cp_size, *hidden_states.shape[1:])
                         )
-                    else:
-                        _shared_local = self._reduce_with_shared(
-                            parallel.tp_group, local, hidden_states
-                        )
+                        if self._cp_deferred is None:
+                            parallel.tp_group.reduce_scatter_tensor(
+                                local, hidden_states.contiguous()
+                            )
+                        else:
+                            _shared_local = self._reduce_with_shared(
+                                parallel.tp_group, local, hidden_states
+                            )
                     hidden_states = local
                 else:
                     if self._cp_deferred is not None:

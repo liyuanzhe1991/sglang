@@ -2524,6 +2524,139 @@ def _create_global_tcp_store(
         )
 
 
+_CP_ROCE_LOOPBACK_MIN_HCAS = 4
+_LOGGED_CP_ROCE_LOOPBACK = False
+
+
+def count_active_rdma_hcas(nccl_ib_hca: Optional[str]) -> int:
+    if not nccl_ib_hca:
+        return 0
+    spec = nccl_ib_hca.strip()
+    if not spec or spec.startswith("^"):
+        return 0
+    if spec.startswith("="):
+        spec = spec[1:]
+    hcas = set()
+    for raw_entry in spec.split(","):
+        entry = raw_entry.strip()
+        if not entry or entry.startswith("^"):
+            continue
+        if entry.startswith("="):
+            entry = entry[1:]
+        dev = entry.split(":", 1)[0].strip()
+        if dev:
+            hcas.add(dev)
+    return len(hcas)
+
+
+def maybe_configure_cp_roce_loopback(
+    *,
+    nnodes: Optional[int] = None,
+    tp_size: Optional[int] = None,
+    attn_cp_size: Optional[int] = None,
+    pp_size: Optional[int] = None,
+    world_size: Optional[int] = None,
+    rank: int = 0,
+    nccl_ib_hca: Optional[str] = None,
+    log_on_rank0: bool = True,
+) -> bool:
+    """Configure PXB intra-switch P2P + RoCEv2 GDR loopback for single-node CP>=4.
+
+    Gated by ``SGLANG_CP_ROCE_LOOPBACK=1`` (default OFF). Supports both:
+      - ``CP=4`` (e.g., ``PP=2, TP=4, EP=4, CP=4``: 4 GPUs across 2 PXB switches)
+      - ``CP=8`` (e.g., ``PP=1, TP=8, EP=8, CP=8``: 8 GPUs across 4 PXB switches)
+    """
+    if os.environ.get("SGLANG_CP_ROCE_LOOPBACK", "0").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+    if os.environ.get("NCCL_IB_DISABLE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+
+    if (
+        nnodes is None
+        or tp_size is None
+        or attn_cp_size is None
+        or pp_size is None
+    ):
+        try:
+            parallel = get_parallel()
+            if nnodes is None:
+                nnodes = int(parallel.nnodes)
+            if tp_size is None:
+                tp_size = int(parallel.tp_size)
+            if attn_cp_size is None:
+                attn_cp_size = int(parallel.attn_cp_size)
+            if pp_size is None:
+                pp_size = int(parallel.pp_size)
+        except Exception:
+            return False
+
+    if world_size is not None and world_size > 0 and world_size != 8:
+        return False
+
+    hca_spec = (
+        os.environ.get("NCCL_IB_HCA", "") if nccl_ib_hca is None else nccl_ib_hca
+    )
+    active_hcas = count_active_rdma_hcas(hca_spec)
+    min_hcas = max(_CP_ROCE_LOOPBACK_MIN_HCAS, int(attn_cp_size or 0))
+    eligible = (
+        nnodes == 1
+        and attn_cp_size is not None
+        and attn_cp_size >= 4
+        and tp_size == attn_cp_size
+        and pp_size is not None
+        and (pp_size * tp_size == 8)
+        and active_hcas >= min_hcas
+    )
+    if not eligible:
+        if log_on_rank0 and rank == 0:
+            logger.info(
+                "Skipped CP RoCEv2 GDR loopback "
+                "(nnodes=%s, pp_size=%s, tp_size=%s, attn_cp_size=%s, active_hcas=%d, min_hcas=%d)",
+                nnodes,
+                pp_size,
+                tp_size,
+                attn_cp_size,
+                active_hcas,
+                min_hcas,
+            )
+        return False
+
+    os.environ.pop("NCCL_P2P_DISABLE", None)
+    os.environ["NCCL_P2P_LEVEL"] = "PXB"
+    os.environ["NCCL_SHM_DISABLE"] = "1"
+    os.environ["NCCL_NET_GDR_LEVEL"] = "PXB"
+    os.environ.setdefault("NCCL_MIN_NCHANNELS", "16")
+    os.environ.setdefault("NCCL_BUFFSIZE", "8388608")
+    global _LOGGED_CP_ROCE_LOOPBACK
+    if log_on_rank0 and rank == 0 and not _LOGGED_CP_ROCE_LOOPBACK:
+        logger.info(
+            "Enabled CP%d RoCEv2 GDR loopback "
+            "(nnodes=%d, pp_size=%d, tp_size=%d, attn_cp_size=%d, active_hcas=%d, "
+            "NCCL_P2P_LEVEL=PXB, NCCL_SHM_DISABLE=1, NCCL_NET_GDR_LEVEL=PXB, "
+            "NCCL_MIN_NCHANNELS=%s, NCCL_BUFFSIZE=%s)",
+            attn_cp_size,
+            nnodes,
+            pp_size,
+            tp_size,
+            attn_cp_size,
+            active_hcas,
+            os.environ.get("NCCL_MIN_NCHANNELS", ""),
+            os.environ.get("NCCL_BUFFSIZE", ""),
+        )
+        _LOGGED_CP_ROCE_LOOPBACK = True
+    return True
+
+
 def init_distributed_environment(
     world_size: int = -1,
     rank: int = -1,
@@ -2543,6 +2676,11 @@ def init_distributed_environment(
         distributed_init_method,
         backend,
     )
+    if backend == "nccl":
+        maybe_configure_cp_roce_loopback(
+            world_size=world_size if world_size > 0 else None,
+            rank=rank if rank >= 0 else 0,
+        )
     if not torch.distributed.is_initialized():
         global _MODEL_PARALLEL_GROUP_TIMEOUT
         assert distributed_init_method is not None, (

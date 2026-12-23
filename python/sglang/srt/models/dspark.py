@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
@@ -69,6 +70,18 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
+def _select_mxfp8_lm_head_backend(k: int) -> str:
+    from flashinfer.gemm import mm_mxfp8 as raw_mm_mxfp8
+    from sglang.srt.utils import get_device_sm
+
+    sm = get_device_sm()
+    if k % 128 == 0 and raw_mm_mxfp8.is_backend_supported("b12x", sm):
+        return "b12x"
+    if raw_mm_mxfp8.is_backend_supported("cute-dsl", sm):
+        return "cute-dsl"
+    return "cutlass"
+
+
 def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
@@ -82,10 +95,24 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         w_sf = block_scale_interleave(
             w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
         ).contiguous()
-        cache = (w_q, w_sf)
+        backend = _select_mxfp8_lm_head_backend(k)
+        cache = (w_q, w_sf, backend)
         lm_head._mxfp8_weight_cache = cache
+    if os.environ.get("SGLANG_DP_LM_HEAD_LOCAL_TP", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        from sglang.kernels.ops.gemm.sm120_intra_node_lm_head import (
+            maybe_intra_node_mxfp8_lm_head,
+        )
+
+        sharded_logits = maybe_intra_node_mxfp8_lm_head(hidden, lm_head, cache)
+        if sharded_logits is not None:
+            return sharded_logits
     h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
-    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend=cache[2])
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
 
 

@@ -475,7 +475,7 @@ def install_target(model, emit_fn=None) -> dict:
         "wo_b": _parse_skip("AX41_D_WOB_SKIP", _DEFAULT_WOB_SKIP, len(model.model.layers)),
     }
     min_r = min_target_rows()
-    all_target_rows = (6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18)
+    all_target_rows = (6, 12, 18, 24, 30) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18))
     valid_rows = tuple(r for r in all_target_rows if r >= min_r)
     assert valid_rows, f"Invalid AX41_D_PROJ_MIN_ROWS={min_r}"
 
@@ -542,7 +542,7 @@ def install_draft(draft_model, emit_fn=None) -> dict:
         return {}
     _installed_draft = True
 
-    valid_rows = (5, 10, 15, 20) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (5, 10, 15)
+    valid_rows = (5, 10, 15, 20, 25) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((5, 10, 15, 20) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (5, 10, 15))
     # Conservative amax bounds for draft 3-layer activations (no saturation)
     default_amax = {"wq_b": 24.0, "wo_b": 4.0}
     summary = {"mode": mode, "valid_rows": list(valid_rows), "stages": len(draft_model.stages), "backends": {}}
@@ -651,7 +651,7 @@ def install_target_shared(model, emit_fn=None) -> dict:
 
     skip_set = _parse_skip("AX41_D_SHARED_SKIP", "none", len(model.model.layers))
     min_r = int(os.environ.get("AX41_D_SHARED_MIN_ROWS", "6"))
-    all_target_rows = (6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18)
+    all_target_rows = (6, 12, 18, 24, 30) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18))
     valid_rows = tuple(r for r in all_target_rows if r >= min_r)
     assert valid_rows, f"Invalid AX41_D_SHARED_MIN_ROWS={min_r}"
 

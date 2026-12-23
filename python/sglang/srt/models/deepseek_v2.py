@@ -299,7 +299,20 @@ except ImportError:
     nvfp4_block_scale_interleave_flashinfer = None
 
 
+try:
+    from sglang.kernels.ops.moe.moe_ag_pack import (
+        is_cp_fused_fp4_ag_enabled,
+        quant_and_pack_moe_ag_payload,
+        unpack_moe_ag_and_swizzle_sf,
+    )
+except ImportError:
+    is_cp_fused_fp4_ag_enabled = None
+    quant_and_pack_moe_ag_payload = None
+    unpack_moe_ag_and_swizzle_sf = None
+
+
 _cp_fp4_moe_ag_logged = False
+_cp_fp4_moe_ag_is_sm120: Optional[bool] = None
 
 logger = logging.getLogger(__name__)
 
@@ -1458,7 +1471,7 @@ class DeepseekV2MoE(nn.Module):
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
-        global _cp_fp4_moe_ag_logged
+        global _cp_fp4_moe_ag_logged, _cp_fp4_moe_ag_is_sm120
         parallel = get_parallel()
         cp_size = parallel.attn_cp_size
         seq_len, x_col = hidden_states.shape
@@ -1491,34 +1504,81 @@ class DeepseekV2MoE(nn.Module):
         b_tw = topk_weights.shape[1] * topk_weights.element_size()
         b_ti = topk_ids.shape[1] * topk_ids.element_size()
 
-        with use_symmetric_memory(
-            parallel.tp_group, disabled=not is_allocation_symmetric()
-        ):
-            x, x_sf = fp4_quantize_flashinfer(
-                hidden_states.contiguous(), global_scale, is_sf_swizzled_layout=False
+        if _cp_fp4_moe_ag_is_sm120 is None and hidden_states.is_cuda:
+            _cp_fp4_moe_ag_is_sm120 = (
+                torch.cuda.get_device_capability(hidden_states.device)[0] == 12
             )
-            x = x.view(torch.uint8).reshape(seq_len, b_x)
-            x_sf = x_sf.view(torch.uint8).reshape(seq_len, b_sf)
-            packed = torch.cat(
-                [
-                    x,
-                    x_sf,
-                    topk_weights.contiguous().view(torch.uint8),
-                    topk_ids.contiguous().view(torch.uint8),
-                ],
-                dim=-1,
-            ).contiguous()
-            gathered = packed.new_empty((seq_len * cp_size, b_x + b_sf + b_tw + b_ti))
-        parallel.tp_group.all_gather_into_tensor(gathered, packed)
 
-        o1 = b_x
-        o2 = o1 + b_sf
-        o3 = o2 + b_tw
-        x_gathered = gathered[:, :o1].contiguous()
-        x_sf_gathered = gathered[:, o1:o2].contiguous()
-        topk_weights_gathered = gathered[:, o2:o3].contiguous().view(tw_dtype)
-        topk_ids_gathered = gathered[:, o3:].contiguous().view(ti_dtype)
-        x_sf_gathered = nvfp4_block_scale_interleave_flashinfer(x_sf_gathered)
+        if (
+            _cp_fp4_moe_ag_is_sm120
+            and is_cp_fused_fp4_ag_enabled is not None
+            and is_cp_fused_fp4_ag_enabled()
+            and quant_and_pack_moe_ag_payload is not None
+            and unpack_moe_ag_and_swizzle_sf is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and global_scale.is_cuda
+            and global_scale.dtype == torch.float32
+            and (x_col % 32) == 0
+        ):
+            hs_in = hidden_states
+            if (
+                hs_in.stride(1) != 1
+                or (hs_in.stride(0) % 8) != 0
+                or (hs_in.data_ptr() % 16) != 0
+            ):
+                hs_in = hs_in.contiguous()
+            with use_symmetric_memory(
+                parallel.tp_group, disabled=not is_allocation_symmetric()
+            ):
+                packed = quant_and_pack_moe_ag_payload(
+                    hs_in, global_scale, topk_weights, topk_ids
+                )
+                gathered = packed.new_empty(
+                    (seq_len * cp_size, b_x + b_sf + b_tw + b_ti)
+                )
+            parallel.tp_group.all_gather_into_tensor(gathered, packed)
+            (
+                x_gathered,
+                x_sf_gathered,
+                topk_weights_gathered,
+                topk_ids_gathered,
+            ) = unpack_moe_ag_and_swizzle_sf(
+                gathered, b_x, b_sf, b_tw, b_ti, tw_dtype, ti_dtype
+            )
+        else:
+            with use_symmetric_memory(
+                parallel.tp_group, disabled=not is_allocation_symmetric()
+            ):
+                x, x_sf = fp4_quantize_flashinfer(
+                    hidden_states.contiguous(),
+                    global_scale,
+                    is_sf_swizzled_layout=False,
+                )
+                x = x.view(torch.uint8).reshape(seq_len, b_x)
+                x_sf = x_sf.view(torch.uint8).reshape(seq_len, b_sf)
+                packed = torch.cat(
+                    [
+                        x,
+                        x_sf,
+                        topk_weights.contiguous().view(torch.uint8),
+                        topk_ids.contiguous().view(torch.uint8),
+                    ],
+                    dim=-1,
+                ).contiguous()
+                gathered = packed.new_empty(
+                    (seq_len * cp_size, b_x + b_sf + b_tw + b_ti)
+                )
+            parallel.tp_group.all_gather_into_tensor(gathered, packed)
+
+            o1 = b_x
+            o2 = o1 + b_sf
+            o3 = o2 + b_tw
+            x_gathered = gathered[:, :o1].contiguous()
+            x_sf_gathered = gathered[:, o1:o2].contiguous()
+            topk_weights_gathered = gathered[:, o2:o3].contiguous().view(tw_dtype)
+            topk_ids_gathered = gathered[:, o3:].contiguous().view(ti_dtype)
+            x_sf_gathered = nvfp4_block_scale_interleave_flashinfer(x_sf_gathered)
 
         dispatch_output = StandardDispatchOutput(
             hidden_states=x_gathered,

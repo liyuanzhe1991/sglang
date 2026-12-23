@@ -817,6 +817,42 @@ def handle_tokenizer_batching(server_args: Any):
             "and min_new_tokens are unavailable."
         )
 
+    raw_decode_http_workers = os.environ.get("SGLANG_DECODE_HTTP_WORKERS", "").strip()
+    if raw_decode_http_workers:
+        try:
+            decode_http_workers = int(raw_decode_http_workers)
+        except ValueError:
+            logger.warning(
+                "Invalid SGLANG_DECODE_HTTP_WORKERS=%r; ignoring.",
+                raw_decode_http_workers,
+            )
+            decode_http_workers = 1
+        if (
+            decode_http_workers > 1
+            and cfg.attn_dp_size >= 8
+            and cfg.tokenizer_worker_num == 1
+            and cfg.grpc_port is None
+            and not getattr(cfg, "enable_elastic_ep", False)
+            and not envs.SGLANG_RUST_SERVER.get()
+        ):
+            resolved_http: dict[str, Any] = {
+                "tokenizer_worker_num": decode_http_workers
+            }
+            if not cfg.enable_http2:
+                resolved_http["enable_http_worker_reuseport"] = True
+            declare_resolution(
+                server_args,
+                "_handle_tokenizer_batching",
+                **resolved_http,
+            )
+            logger.info(
+                "Configured multi-worker decode HTTP fanout "
+                "(tokenizer_worker_num=%d, attn_dp_size=%d, reuseport=%s)",
+                decode_http_workers,
+                cfg.attn_dp_size,
+                bool(resolved_http.get("enable_http_worker_reuseport", False)),
+            )
+
 
 def handle_multimodal_feature_transport(server_args: Any):
     """Resolve multimodal feature transport before tokenizer workers start.

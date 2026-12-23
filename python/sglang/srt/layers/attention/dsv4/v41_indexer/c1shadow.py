@@ -31,7 +31,7 @@ def score(i, q, w, table, req_to_token, lens, narrow):
     layer = i.layer_id
     assert layer in LAYERS and pending is None
     rows = narrow.shape[0]
-    assert rows in (12, 18, 24)
+    assert rows in (12, 18, 24, 30)
     if layer == 20:
         data.clear()
         copies.clear()

@@ -14,9 +14,12 @@ MIXED_CPB5 = MLA_CPB5 and os.getenv("AX41_B3_MIXED_CPB5", "0") == "1"
 # Static serving (real PD / non-simulated decode) uses the existing bounded 32K
 # full graphs on full BS2/BS3(/BS4) steps even without a prior EXTEND step.
 STATIC_C1 = os.getenv("AX41_B3_STATIC_C1", "1" if (ENABLED and NARROW) else "0") == "1"
-BS4_ENABLE = os.getenv("AX41_BS4_ENABLE", "0") == "1"
+BS5_ENABLE = os.getenv("AX41_BS5_ENABLE", "0") == "1"
+BS4_ENABLE = os.getenv("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLE
 BS4_CPB5 = MLA_CPB5 and BS4_ENABLE and os.getenv("AX41_BS4_MLA_CPB5", "1") == "1"
 BS4_MIXED_CPB5 = MIXED_CPB5 and BS4_CPB5
+BS5_CPB5 = MLA_CPB5 and BS5_ENABLE and os.getenv("AX41_BS5_MLA_CPB5", "1") == "1"
+BS5_MIXED_CPB5 = MIXED_CPB5 and BS5_CPB5
 
 FLAGS = (
     ENABLED,
@@ -31,6 +34,8 @@ FLAGS = (
     STATIC_C1,
     BS4_ENABLE,
     BS4_CPB5,
+    BS5_ENABLE,
+    BS5_CPB5,
     os.getenv("AX41_HEAD_TP4") == "1",
     os.getenv("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1",
     os.getenv("SGLANG_RAGGED_VERIFY_MODE"),
@@ -55,10 +60,15 @@ FLAGS = (
     os.getenv("AX41_WAVE4_MHC_RESMX", "0"),
     os.getenv("AX41_WAVE4_MHC_BF16", "0"),
     os.getenv("AX41_WAVE4_ROUTER", "0"),
+    os.getenv("AX41_BS5_MLA_CPB", "8"),
+    os.getenv("SGLANG_OPT_FUSED_MHC", "0"),
+    os.getenv("AX41_WOA_V5", "0"),
+    os.getenv("SGLANG_SM120_WOA_R_PER_CTA", ""),
+    os.getenv("SGLANG_DP_LM_HEAD_LOCAL_TP", "0"),
 )
 
-SIZES = (1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3)
-FULL_SIZES = (2, 3, 4) if BS4_ENABLE else (2, 3)
+SIZES = (1, 2, 3, 4, 5) if BS5_ENABLE else ((1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3))
+FULL_SIZES = (2, 3, 4, 5) if BS5_ENABLE else ((2, 3, 4) if BS4_ENABLE else (2, 3))
 WIDTH = {"draft": 5, "target": 6}
 ATTENTION = {"draft": (None,), "target": ("candidate_filtered", "candidate_unfiltered")}
 runners, keys, parent = {}, {}, set()
@@ -70,6 +80,8 @@ def _active_sizes():
     """Return captured batch sizes supported by both runners (1,2; +3; +4 when AX41_BS4_ENABLE=1)."""
     if len(runners) != 2:
         return ()
+    if BS5_ENABLE and all({1, 2, 3, 4, 5}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
+        return (1, 2, 3, 4, 5)
     if BS4_ENABLE and all({1, 2, 3, 4}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
         return (1, 2, 3, 4)
     if all(3 in runners[r].capture_bs for r in ("draft", "target")):
@@ -192,8 +204,9 @@ def ready():
     if NARROW:
         for size in full_sizes:
             expected.add((size, "target", "single_swa256_32k", "candidate_filtered"))
-        shadow_size = 3 if 3 in full_sizes else 2
-        expected.add((shadow_size, "target", "shadow_32k", "candidate_filtered"))
+        if os.environ.get("AX41_SKIP_SHADOW", "0") != "1":
+            shadow_size = 3 if 3 in full_sizes else 2
+            expected.add((shadow_size, "target", "shadow_32k", "candidate_filtered"))
     return {(k.size, role, k.variant_label, k.attention_variant) for role, k in parent if k.size in full_sizes} == expected and all(
         runners[role].backend.can_run(None, key) for role, key in parent
     )
@@ -212,7 +225,7 @@ def vote(batch, n, eligible):
         return int(n == 0)
     if not batch.forward_mode.is_decode() or n not in sizes:
         return 0
-    if (MLA_CPB5 and n == 3) or (BS4_CPB5 and n == 4):
+    if (MLA_CPB5 and n == 3) or (BS4_CPB5 and n == 4) or (BS5_CPB5 and n == 5):
         from sglang.kernels.ops.attention import b3att18
         return 2 | b3att18.vote_bit(batch, n, runners.get("target"))
     return 2
@@ -269,7 +282,7 @@ def head_rows(name, rows, role):
     name = name.removeprefix("idle_").removeprefix("direct_")
     if name == "empty":
         return 0
-    if name in ("bs1", "bs2", "bs3"):
+    if name in ("bs1", "bs2", "bs3", "bs4"):
         count = int(name[-1]) * WIDTH[role]
         assert 0 < count < rows
         return count
@@ -316,7 +329,7 @@ def extra(head, runner, key, run_once, hook, n):
     if existing is not runner:
         raise RuntimeError(f"Mismatched runner for role {role}")
     capture_items = [(name, name, False) for name in labels(role, key.size, attn)]
-    if role == "target" and ((MIXED_CPB5 and key.size == 3) or (BS4_MIXED_CPB5 and key.size == 4)):
+    if role == "target" and ((MIXED_CPB5 and key.size == 3) or (BS4_MIXED_CPB5 and key.size == 4) or (BS5_MIXED_CPB5 and key.size == 5)):
         for base_name in labels(role, key.size, attn):
             cpb_name = b3att18.mixed_variant_for(base_name, attn)
             if cpb_name is not None:

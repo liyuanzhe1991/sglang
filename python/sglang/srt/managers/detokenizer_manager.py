@@ -14,11 +14,14 @@
 """DetokenizerManager is a process that detokenizes the token ids."""
 
 import logging
+import os
 import signal
 import traceback
-from collections import defaultdict
-from typing import Dict, List, Optional, Tuple, Union
+from array import array
+from collections import defaultdict, deque
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import psutil
 import pybase64
 import setproctitle
@@ -63,7 +66,12 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils import configure_logger, freeze_gc, kill_itself_when_parent_died
+from sglang.srt.utils import (
+    configure_logger,
+    freeze_gc,
+    get_bool_env_var,
+    kill_itself_when_parent_died,
+)
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
@@ -71,9 +79,111 @@ from sglang.srt.utils.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
 
+_BATCH_TOKEN_ID_SPECIAL_FIELDS = frozenset(
+    {
+        "rids",
+        "output_ids_flat",
+        "output_ids_offsets",
+        "customized_info",
+    }
+)
+_BATCH_TOKEN_ID_LIST_FIELDS = tuple(
+    f.name
+    for f in msgspec.structs.fields(BatchTokenIDOutput)
+    if f.name not in _BATCH_TOKEN_ID_SPECIAL_FIELDS
+)
+_ZERO_PAD_FIELDS = frozenset(
+    {
+        "spec_verify_ct",
+        "spec_num_correct_drafts",
+        "spec_num_block_accept_tokens",
+        "spec_num_cap_tokens",
+        "prompt_tokens",
+        "cached_tokens",
+        "image_tokens",
+        "audio_tokens",
+        "video_tokens",
+    }
+)
+_EMPTY_LIST_PAD_FIELDS = frozenset(
+    {
+        "spec_correct_drafts_histogram",
+        "spec_cap_lens_histogram",
+    }
+)
+
+
+def _merge_batch_token_id_outputs(
+    batches: List[BatchTokenIDOutput],
+) -> Optional[BatchTokenIDOutput]:
+    """Merge disjoint non-empty BatchTokenIDOutput messages into one batch."""
+    if len(batches) == 1:
+        return batches[0]
+
+    row_counts = [len(b.rids) for b in batches]
+    merged_rids: List[str] = []
+    for b in batches:
+        merged_rids.extend(b.rids)
+
+    first_flat = batches[0].output_ids_flat
+    merged_flat = array(first_flat.typecode)
+    merged_offsets: List[int] = [0]
+    for b, n_rows in zip(batches, row_counts):
+        b_flat = b.output_ids_flat
+        b_off = b.output_ids_offsets
+        if b_flat.typecode != first_flat.typecode or len(b_off) != n_rows + 1:
+            return None
+        base = len(merged_flat)
+        if b_off[0] == 0 and b_off[-1] == len(b_flat):
+            merged_flat.extend(b_flat)
+            merged_offsets.extend(base + o for o in b_off[1:])
+        else:
+            for i in range(n_rows):
+                merged_flat.extend(b_flat[b_off[i] : b_off[i + 1]])
+                merged_offsets.append(len(merged_flat))
+
+    get_attr = object.__getattribute__
+    merged_fields: Dict[str, Any] = {
+        "rids": merged_rids,
+        "output_ids_flat": merged_flat,
+        "output_ids_offsets": merged_offsets,
+        "customized_info": None,
+    }
+
+    for fname in _BATCH_TOKEN_ID_LIST_FIELDS:
+        vals = [get_attr(b, fname) for b in batches]
+        if all(v is None for v in vals):
+            merged_fields[fname] = None
+            continue
+        if all(v is None or (isinstance(v, list) and len(v) == 0) for v in vals):
+            merged_fields[fname] = [] if any(v is not None for v in vals) else None
+            continue
+
+        merged_list: List[Any] = []
+        is_zero_pad = fname in _ZERO_PAD_FIELDS
+        is_empty_list_pad = fname in _EMPTY_LIST_PAD_FIELDS
+        for v, n_rows in zip(vals, row_counts):
+            if v is None or (isinstance(v, list) and len(v) == 0):
+                if is_zero_pad:
+                    merged_list.extend([0] * n_rows)
+                elif is_empty_list_pad:
+                    merged_list.extend([] for _ in range(n_rows))
+                else:
+                    merged_list.extend([None] * n_rows)
+            elif isinstance(v, list) and len(v) == n_rows:
+                merged_list.extend(v)
+            else:
+                return None
+        merged_fields[fname] = merged_list
+
+    return BatchTokenIDOutput(**merged_fields)
+
 
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     """DetokenizerManager is a process that detokenizes the token ids."""
+
+    coalesce_dp_detokenize: bool = False
+    coalesce_dp_detokenize_max: int = 16
 
     def __init__(
         self,
@@ -141,6 +251,21 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             test_stuck_time=envs.SGLANG_TEST_STUCK_DETOKENIZER.get(),
         )
 
+        self.coalesce_dp_detokenize = get_bool_env_var(
+            "SGLANG_COALESCE_DP_DETOKENIZE", "false"
+        )
+        raw_max_coalesce = os.environ.get("SGLANG_COALESCE_DP_DETOKENIZE_MAX", "16")
+        try:
+            self.coalesce_dp_detokenize_max = max(1, int(raw_max_coalesce))
+        except ValueError:
+            self.coalesce_dp_detokenize_max = 16
+        self._pending_recvs: deque = deque()
+        if self.coalesce_dp_detokenize:
+            logger.info(
+                "Enabled cross-DP detokenizer batch coalescing (max_batches=%d)",
+                self.coalesce_dp_detokenize_max,
+            )
+
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
 
@@ -155,11 +280,72 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             ]
         )
 
+    def _recv_next_obj(self):
+        pending = getattr(self, "_pending_recvs", None)
+        if pending:
+            recv_obj = pending.popleft()
+        else:
+            with self.soft_watchdog.disable():
+                recv_obj = sock_recv(self.recv_from_scheduler)
+
+        if (
+            not self.coalesce_dp_detokenize
+            or self.coalesce_dp_detokenize_max <= 1
+            or not isinstance(recv_obj, BatchTokenIDOutput)
+            or not recv_obj.rids
+            or recv_obj.customized_info is not None
+        ):
+            return recv_obj
+
+        if pending is None:
+            pending = self._pending_recvs = deque()
+
+        batches = [recv_obj]
+        seen_rids = set(recv_obj.rids)
+        while len(batches) < self.coalesce_dp_detokenize_max:
+            if pending:
+                nxt = pending[0]
+                if (
+                    isinstance(nxt, BatchTokenIDOutput)
+                    and nxt.rids
+                    and nxt.customized_info is None
+                    and not any(rid in seen_rids for rid in nxt.rids)
+                ):
+                    pending.popleft()
+                    batches.append(nxt)
+                    seen_rids.update(nxt.rids)
+                    continue
+                break
+
+            try:
+                nxt = sock_recv(self.recv_from_scheduler, flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            if (
+                not isinstance(nxt, BatchTokenIDOutput)
+                or not nxt.rids
+                or nxt.customized_info is not None
+                or any(rid in seen_rids for rid in nxt.rids)
+            ):
+                pending.append(nxt)
+                break
+            batches.append(nxt)
+            seen_rids.update(nxt.rids)
+
+        if len(batches) == 1:
+            return recv_obj
+
+        merged = _merge_batch_token_id_outputs(batches)
+        if merged is None:
+            for extra in reversed(batches[1:]):
+                pending.appendleft(extra)
+            return recv_obj
+        return merged
+
     def event_loop(self):
         """The event loop that handles requests"""
         while True:
-            with self.soft_watchdog.disable():
-                recv_obj = sock_recv(self.recv_from_scheduler)
+            recv_obj = self._recv_next_obj()
             output = self._request_dispatcher(recv_obj)
             if output is not None:
                 sock_send(self.send_to_tokenizer, output)

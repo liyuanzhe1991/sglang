@@ -182,6 +182,13 @@ class SchedulerLoadPublisher:
             # No scheduler shutdown hook to close() from; LINGER=0 keeps a
             # hard exit safe. (The KV-event publisher cleans up the same way.)
             atexit.register(self.close)
+            logger.info(
+                "Enabled SchedulerLoadPublisher (endpoint=%s, topic=%s, rank=%d, interval=%d)",
+                endpoint,
+                LOAD_TOPIC,
+                self._rank,
+                self._publish_interval,
+            )
         except Exception:
             # Best-effort: a bind failure must not take down startup.
             logger.warning(

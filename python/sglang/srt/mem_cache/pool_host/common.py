@@ -13,6 +13,7 @@ import threading
 import time
 import weakref
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Union
 
@@ -65,6 +66,8 @@ def _madvise_dontneed_ranges(ranges: list[tuple[int, int]]) -> None:
 def _track_cuda_host_registered_ranges(
     buffer: torch.Tensor, registered_ranges: list[tuple[int, int]]
 ) -> None:
+    if not isinstance(buffer, torch.Tensor):
+        return
     global _CUDA_HOST_ATEXIT_REGISTERED
     try:
         buf_ref = weakref.ref(buffer)
@@ -101,7 +104,7 @@ def _unregister_all_cuda_host_ranges_atexit() -> None:
     for ranges, is_hugepage in pending:
         try:
             remaining = _cuda_host_unregister_ranges(
-                cudart, ranges, operation="atexit cleanup"
+                cudart, ranges, operation="atexit cleanup", parallel=is_hugepage
             )
             if not remaining and not is_hugepage:
                 _madvise_dontneed_ranges(ranges)
@@ -289,6 +292,45 @@ def get_allocator_class_from_storage(
         return HostTensorAllocator
 
 
+def compute_host_register_chunk_bytes(
+    total_bytes: int,
+    registration_granularity_bytes: int | None,
+    *,
+    alignment_floor_bytes: int = 1,
+    chunk_limit_bytes: int,
+    fallback_alignment_floors: tuple[int, ...] = (),
+    allow_single_chunk_fallback: bool = False,
+) -> int:
+    if registration_granularity_bytes is None:
+        return total_bytes
+    if registration_granularity_bytes <= 0:
+        raise ValueError(
+            "registration_granularity_bytes must be positive, got "
+            f"{registration_granularity_bytes}"
+        )
+    if chunk_limit_bytes <= 0:
+        raise ValueError(
+            f"chunk_limit_bytes must be positive, got {chunk_limit_bytes}"
+        )
+    for floor in (alignment_floor_bytes, *fallback_alignment_floors):
+        if floor <= 0:
+            raise ValueError(
+                f"alignment_floor_bytes must be positive, got {floor}"
+            )
+        alignment_bytes = math.lcm(registration_granularity_bytes, floor)
+        if alignment_bytes <= chunk_limit_bytes:
+            return (chunk_limit_bytes // alignment_bytes) * alignment_bytes
+    if allow_single_chunk_fallback:
+        return total_bytes
+    alignment_bytes = math.lcm(registration_granularity_bytes, alignment_floor_bytes)
+    raise ValueError(
+        "Host registration alignment exceeds the configured chunk limit: "
+        f"granularity={registration_granularity_bytes}, "
+        f"hugepage={alignment_floor_bytes}, alignment={alignment_bytes}, "
+        f"chunk_limit={chunk_limit_bytes}"
+    )
+
+
 def _cuda_host_register(
     buffer: torch.Tensor, registration_granularity_bytes: int | None = None
 ) -> None:
@@ -296,35 +338,42 @@ def _cuda_host_register(
     cudart = torch.cuda.cudart()
     base = buffer.data_ptr()
     total = buffer.numel() * buffer.element_size()
+    is_cp_shared = getattr(buffer, "_sglang_cp_shared_host", False)
     # cudaHostRegister requires hugetlb-backed ranges whose base or size are
     # hugepage-aligned, so round the size up to the hugepage size.
     hugepage_size = hugepage_size_requested() if tensor_uses_hugepage(buffer) else 0
     if hugepage_size:
         total = -(-total // hugepage_size) * hugepage_size
-    chunk_limit_bytes = (
-        max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3
-    )
+    if is_cp_shared:
+        # 64 GiB chunk cap on CP shared memfd pools enables 4-thread parallel
+        # cudaHostUnregister for <=18s SIGTERM teardown.
+        chunk_limit_bytes = min(
+            max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3,
+            64 * 1024**3,
+        )
+        alignment_floor = 2 * 1024 * 1024
+        fallback_floors: tuple[int, ...] = (_PAGE_SIZE,)
+        allow_fallback = True
+    else:
+        chunk_limit_bytes = (
+            max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3
+        )
+        alignment_floor = hugepage_size or 1
+        fallback_floors = ()
+        allow_fallback = False
     # Preserve the legacy single-call behavior unless the caller provides a
     # copy granularity. Splitting an unknown page-first layout at an arbitrary
     # byte offset can make one cudaMemcpyBatchAsync span two registrations.
-    chunk_bytes = total
-    if registration_granularity_bytes is not None:
-        if registration_granularity_bytes <= 0:
-            raise ValueError(
-                "registration_granularity_bytes must be positive, got "
-                f"{registration_granularity_bytes}"
-            )
-        # Every internal boundary must align to both a complete copy unit and
-        # a hugepage. Rounding to either grid separately can break the other.
-        alignment_bytes = math.lcm(registration_granularity_bytes, hugepage_size or 1)
-        if alignment_bytes > chunk_limit_bytes:
-            raise ValueError(
-                "Host registration alignment exceeds the configured chunk limit: "
-                f"granularity={registration_granularity_bytes}, "
-                f"hugepage={hugepage_size}, alignment={alignment_bytes}, "
-                f"chunk_limit={chunk_limit_bytes}"
-            )
-        chunk_bytes = (chunk_limit_bytes // alignment_bytes) * alignment_bytes
+    # Every internal boundary must align to both a complete copy unit and
+    # a hugepage. Rounding to either grid separately can break the other.
+    chunk_bytes = compute_host_register_chunk_bytes(
+        total,
+        registration_granularity_bytes,
+        alignment_floor_bytes=alignment_floor,
+        chunk_limit_bytes=chunk_limit_bytes,
+        fallback_alignment_floors=fallback_floors,
+        allow_single_chunk_fallback=allow_fallback,
+    )
     registered_ranges: list[tuple[int, int]] = []
     try:
         offset = 0
@@ -359,9 +408,48 @@ def _cuda_host_register(
 
 
 def _cuda_host_unregister_ranges(
-    cudart, registered_ranges: list[tuple[int, int]], *, operation: str
+    cudart,
+    registered_ranges: list[tuple[int, int]],
+    *,
+    operation: str,
+    parallel: bool = False,
 ) -> list[tuple[int, int]]:
     failed_ranges = []
+    if parallel and len(registered_ranges) > 1:
+        device_index: int | None = None
+        try:
+            if torch.cuda.is_available():
+                device_index = torch.cuda.current_device()
+        except Exception:
+            device_index = None
+        failed_lock = threading.Lock()
+
+        def _unreg_one(item: tuple[int, int]) -> None:
+            ptr, size = item
+            if device_index is not None:
+                try:
+                    torch.cuda.set_device(device_index)
+                except Exception:
+                    pass
+            err = cudart.cudaHostUnregister(ptr)
+            rc = int(err)
+            if rc != 0:
+                with failed_lock:
+                    failed_ranges.append((ptr, size))
+                logger.warning(
+                    "cudaHostUnregister failed during %s (rc=%d, %s) for ptr=%#x size=%d",
+                    operation,
+                    rc,
+                    cudart.cudaGetErrorString(err),
+                    ptr,
+                    size,
+                )
+
+        with ThreadPoolExecutor(max_workers=min(4, len(registered_ranges))) as ex:
+            for _ in ex.map(_unreg_one, list(reversed(registered_ranges))):
+                pass
+        return failed_ranges
+
     for ptr, size in reversed(registered_ranges):
         err = cudart.cudaHostUnregister(ptr)
         rc = int(err)
@@ -397,8 +485,12 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     if not ranges_to_unregister:
         return
 
+    is_cp_shared = getattr(buffer, "_sglang_cp_shared_host", False)
     remaining_ranges = _cuda_host_unregister_ranges(
-        cudart, ranges_to_unregister, operation="host-pool destroy"
+        cudart,
+        ranges_to_unregister,
+        operation="host-pool destroy",
+        parallel=is_cp_shared,
     )
     with _CUDA_HOST_REGISTERED_LOCK:
         registered_ranges.extend(remaining_ranges)
@@ -411,8 +503,10 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
     if not remaining_ranges:
         _munlock_host_buffer(buffer)
-        if not tensor_uses_hugepage(buffer) and not getattr(
-            buffer, "_sglang_cp_shared_host", False
+        if (
+            isinstance(buffer, torch.Tensor)
+            and not tensor_uses_hugepage(buffer)
+            and not is_cp_shared
         ):
             _madvise_dontneed_ranges(ranges_to_unregister)
 

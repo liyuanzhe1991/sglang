@@ -628,10 +628,10 @@ def _flash_mla_flashinfer(*args):
     native = mode in ("swa256", "single_swa256", "dp4_swa256", "check_swa256")
     q, cache, idx, _, _, _, _, extra, ids, _ = args
     if native:
-        assert q.shape[0] in (6, 12, 18, 24) and q.shape[-2:] == (64, 512)
+        assert q.shape[0] in (6, 12, 18, 24, 30) and q.shape[-2:] == (64, 512)
         assert cache.shape[1:] == (256,1,584) and idx.shape[-1] == 128
         assert extra is None or ids.shape[-1] == 512
-    if torch.cuda.is_current_stream_capturing() and q.shape[0] in (6, 12, 18, 24):
+    if torch.cuda.is_current_stream_capturing() and q.shape[0] in (6, 12, 18, 24, 30):
         dp.swa_calls.append((q.shape[0],cache.shape[1],0 if extra is None else extra.shape[1],
                              64 if not native else cache.shape[1]))
     out = _decode_pages(*args, native_swa=native, force_split=(mode == "check_swa256"))
@@ -734,7 +734,7 @@ def _decode_pages(
         mid_out = None
         mid_lse = None
 
-    if native_swa and B in (18, 24) and extra_kv_64 is not None:
+    if native_swa and B in (18, 24, 30) and extra_kv_64 is not None:
         from . import b3att18
         if b3att18.ENABLED and b3att18.capturing_cpb5 and B in b3att18.ALLOWED_ROWS:
             _sparse_mla_sm120_paged_attention = b3att18.dispatch

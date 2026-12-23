@@ -1,5 +1,7 @@
+import os
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
@@ -334,6 +336,210 @@ class TestShortestPrefillFirst(CustomTestCase):
                         schedule_low_priority_values_first=False,
                         shortest_prefill_aging_factor=factor,
                     )
+
+    def test_spf_deadline_default_off(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SGLANG_SPF_DEADLINE_SECONDS", None)
+            policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+                shortest_prefill_aging_factor=0.25,
+            )
+        self.assertEqual(policy.spf_deadline_seconds, 0.0)
+
+    def test_spf_deadline_promotes_urgent_fifo_and_preserves_steady_state(self):
+        with patch.dict(os.environ, {"SGLANG_SPF_DEADLINE_SECONDS": "180"}):
+            with self.assertLogs(
+                "sglang.srt.managers.schedule_policy", level="INFO"
+            ) as cm:
+                policy = SchedulePolicy(
+                    policy="shortest-prefill-first",
+                    tree_cache=RadixCache.create_simulated(),
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=False,
+                    schedule_low_priority_values_first=False,
+                    shortest_prefill_aging_factor=1.5,
+                )
+        self.assertTrue(
+            any(
+                "Enabled SPF wall-clock deadline anti-starvation guard" in m
+                for m in cm.output
+            )
+        )
+
+        # Steady state: waited << 140s and waited + work/50000 << 180s -> normal SPF.
+        now = 1000.0
+        long_req = self.make_req("long", 880_000, arrived=now - 5.0)
+        short_req = self.make_req("short", 64_000, arrived=now - 1.0)
+        queue = [long_req, short_req]
+        with patch(
+            "sglang.srt.managers.schedule_policy.time.perf_counter", return_value=now
+        ):
+            policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
+        self.assertEqual(queue, [short_req, long_req])
+
+        # Hard wait >= 140s promotes urgent requests strictly FIFO ahead of normal SPF
+        # (including ahead of temporary_deprioritized).
+        urgent_older = self.make_req("urgent_older", 880_000, arrived=now - 145.0)
+        urgent_newer = self.make_req("urgent_newer", 520_000, arrived=now - 141.0)
+        normal_short = self.make_req("normal_short", 4_096, arrived=now - 2.0)
+        queue = [normal_short, urgent_newer, urgent_older]
+        with patch(
+            "sglang.srt.managers.schedule_policy.time.perf_counter", return_value=now
+        ):
+            policy._sort_by_shortest_prefill(
+                queue, {urgent_older.rid}, processed_tokens=0
+            )
+        self.assertEqual(queue, [urgent_older, urgent_newer, normal_short])
+
+    def test_spf_deadline_remaining_work_term_and_zero_disable(self):
+        # With deadline=60s, a 520k prompt needs 520000/50000 = 10.4s -> urgent at waited=50s.
+        with patch.dict(os.environ, {"SGLANG_SPF_DEADLINE_SECONDS": "60"}):
+            policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+                shortest_prefill_aging_factor=1.5,
+            )
+        now = 2000.0
+        long_urgent = self.make_req("long_urgent", 520_000, arrived=now - 50.0)
+        short_fresh = self.make_req("short_fresh", 48_000, arrived=now - 5.0)
+        queue = [short_fresh, long_urgent]
+        with patch(
+            "sglang.srt.managers.schedule_policy.time.perf_counter", return_value=now
+        ):
+            policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
+        self.assertEqual(queue, [long_urgent, short_fresh])
+
+        # With SGLANG_SPF_DEADLINE_SECONDS=0, guard is disabled -> normal SPF holds.
+        with patch.dict(os.environ, {"SGLANG_SPF_DEADLINE_SECONDS": "0"}):
+            disabled_policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+                shortest_prefill_aging_factor=1.5,
+            )
+        queue = [long_urgent, short_fresh]
+        with patch(
+            "sglang.srt.managers.schedule_policy.time.perf_counter", return_value=now
+        ):
+            disabled_policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
+        self.assertEqual(queue, [short_fresh, long_urgent])
+
+    def test_spf_deadline_urgent_chunked_req_bypasses_chunk_preemption_and_yield(self):
+        now = 3000.0
+        short_waiting = self.make_req("short", 1024, arrived=now - 1.0)
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_SPF_DEADLINE_SECONDS": "60",
+                "AX41_SPF_ALLOW_ZERO_CHUNK": "1",
+            },
+        ):
+            policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+                shortest_prefill_aging_factor=1.5,
+            )
+            fresh_chunked = self.make_req("fresh_chunk", 32_768, arrived=now - 2.0)
+            urgent_chunked = self.make_req("urgent_chunk", 520_000, arrived=now - 50.0)
+            with patch(
+                "sglang.srt.managers.schedule_policy.time.perf_counter",
+                return_value=now,
+            ):
+                self.assertEqual(
+                    policy.shortest_prefill_chunk_limit(
+                        fresh_chunked,
+                        [short_waiting],
+                        16_384,
+                        256,
+                        processed_tokens=0,
+                    ),
+                    15_360,
+                )
+                self.assertTrue(
+                    policy.shortest_prefill_should_yield_chunked(
+                        fresh_chunked,
+                        [short_waiting],
+                        16_384,
+                        256,
+                        processed_tokens=0,
+                    )
+                )
+                self.assertIsNone(
+                    policy.shortest_prefill_chunk_limit(
+                        urgent_chunked,
+                        [short_waiting],
+                        16_384,
+                        256,
+                        processed_tokens=0,
+                    )
+                )
+                self.assertFalse(
+                    policy.shortest_prefill_should_yield_chunked(
+                        urgent_chunked,
+                        [short_waiting],
+                        16_384,
+                        256,
+                        processed_tokens=0,
+                    )
+                )
+
+    def test_spf_deadline_rank0_broadcast_sync_across_cp_and_pp(self):
+        with patch.dict(os.environ, {"SGLANG_SPF_DEADLINE_SECONDS": "60"}):
+            policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+                shortest_prefill_aging_factor=0.25,
+            )
+        now = 4000.0
+        long_req = self.make_req("long_urgent", 520_000, arrived=now - 50.0)
+        short_req = self.make_req("short_fresh", 48_000, arrived=now - 2.0)
+
+        # Simulate non-rank-0 peer (e.g. pp_rank=1, attn_cp_rank=2) receiving rank-0 decision.
+        fake_parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=4,
+            attn_cp_rank=2,
+            attn_dp_rank=0,
+            tp_size=4,
+            pp_size=2,
+            pp_rank=1,
+            attn_tp_group=SimpleNamespace(cpu_group="tp_cpu"),
+            attn_cp_group=SimpleNamespace(cpu_group="cp_cpu"),
+            world_group=SimpleNamespace(cpu_group="world_cpu"),
+        )
+        queue = [short_req, long_req]
+        with (
+            patch.object(
+                SchedulePolicy, "_should_sync_spf_ranks", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policy.get_parallel",
+                return_value=fake_parallel,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policy.attn_cp_tp_broadcast_pyobj",
+                return_value=[long_req.rid],
+            ) as bcast,
+        ):
+            policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
+        bcast.assert_called_once_with([])
+        self.assertEqual(queue, [long_req, short_req])
 
 
 if __name__ == "__main__":

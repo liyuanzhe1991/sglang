@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Set, 
 
 import torch
 
+from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.schedule_batch import (
     Req,
@@ -58,6 +60,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.utils import point_to_point_pyobj
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
@@ -167,6 +170,25 @@ def estimate_prefill_extend_tile_metrics(
 # Bound matching work and cross-batch overtaking without a new server argument.
 BOUNDED_LPM_WINDOW_SIZE = 64
 
+_SPF_DEADLINE_HARD_WAIT_SECONDS = 140.0
+_SPF_DEADLINE_TOKEN_RATE = 50000.0
+_SPF_DEADLINE_PP_TAG = int.from_bytes(b"SpDl", byteorder="big")
+
+
+def _parse_spf_deadline_seconds() -> float:
+    raw = os.environ.get("SGLANG_SPF_DEADLINE_SECONDS")
+    if raw is None or raw.strip() == "":
+        return 0.0
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid SGLANG_SPF_DEADLINE_SECONDS=%r; disabling SPF deadline guard.",
+            raw,
+        )
+        return 0.0
+    return val if math.isfinite(val) and val > 0.0 else 0.0
+
 
 class CacheAwarePolicy(Enum):
     """Scheduling policies that are aware of the tree cache."""
@@ -198,6 +220,7 @@ class SchedulePolicy:
         schedule_low_priority_values_first: bool,
         shortest_prefill_aging_factor: float = 0.0,
         bounded_lpm_enabled: bool = True,
+        spf_deadline_seconds: Optional[float] = None,
     ):
         self._lpm_gate_calls = 0
         self._on_bounded_state_change = None
@@ -227,7 +250,39 @@ class SchedulePolicy:
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
+        if spf_deadline_seconds is None:
+            self.spf_deadline_seconds = _parse_spf_deadline_seconds()
+        else:
+            self.spf_deadline_seconds = (
+                float(spf_deadline_seconds)
+                if math.isfinite(spf_deadline_seconds) and spf_deadline_seconds > 0.0
+                else 0.0
+            )
+        if (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and self.spf_deadline_seconds > 0.0
+        ):
+            is_rank0 = True
+            if get_context().is_config_namespace_published("parallel"):
+                try:
+                    parallel = get_parallel()
+                    is_rank0 = (
+                        parallel.attn_tp_rank == 0
+                        and parallel.attn_cp_rank == 0
+                        and parallel.pp_rank == 0
+                    )
+                except RuntimeError:
+                    is_rank0 = True
+            if is_rank0:
+                logger.info(
+                    "Enabled SPF wall-clock deadline anti-starvation guard "
+                    "(deadline_s=%.1f, hard_wait_s=%.1f, rate_tok_s=%.1f)",
+                    self.spf_deadline_seconds,
+                    _SPF_DEADLINE_HARD_WAIT_SECONDS,
+                    _SPF_DEADLINE_TOKEN_RATE,
+                )
         self._shortest_prefill_calls = 0
+        self._spf_pp_send_work: List[object] = []
         # SGLANG_X_SPF_MATCH_INTERVAL: see _compute_prefix_matches.
         self._spf_match_interval = max(1, int(os.environ.get("SGLANG_X_SPF_MATCH_INTERVAL", "1") or 1))
         self._spf_match_calls = 0
@@ -641,6 +696,167 @@ class SchedulePolicy:
             - self.shortest_prefill_aging_factor * waited_tokens
         )
 
+    def _is_spf_urgent(self, r: Req, remaining_work: int, now: float) -> bool:
+        deadline_s = getattr(self, "spf_deadline_seconds", 0.0)
+        if deadline_s <= 0.0:
+            return False
+        time_stats = getattr(r, "time_stats", None)
+        entry_time = getattr(time_stats, "wait_queue_entry_time", 0.0)
+        if entry_time <= 0.0:
+            return False
+        waited_s = now - entry_time
+        return (
+            waited_s >= _SPF_DEADLINE_HARD_WAIT_SECONDS
+            or waited_s + remaining_work / _SPF_DEADLINE_TOKEN_RATE >= deadline_s
+        )
+
+    @staticmethod
+    def _should_sync_spf_ranks() -> bool:
+        if not torch.distributed.is_initialized():
+            return False
+        if not get_context().is_config_namespace_published("parallel"):
+            return False
+        try:
+            parallel = get_parallel()
+            if (
+                parallel.attn_tp_size <= 1
+                and parallel.attn_cp_size <= 1
+                and parallel.pp_size <= 1
+            ):
+                return False
+            attn_tp_group = parallel.attn_tp_group
+            attn_cp_group = parallel.attn_cp_group
+            world_group = parallel.world_group
+        except RuntimeError:
+            return False
+        if parallel.attn_tp_size > 1 and (
+            attn_tp_group is None or getattr(attn_tp_group, "cpu_group", None) is None
+        ):
+            return False
+        if parallel.attn_cp_size > 1 and (
+            attn_cp_group is None or getattr(attn_cp_group, "cpu_group", None) is None
+        ):
+            return False
+        if parallel.pp_size > 1 and (
+            world_group is None or getattr(world_group, "cpu_group", None) is None
+        ):
+            return False
+        return True
+
+    def _sync_spf_pyobj(self, payload: List[object]) -> List[object]:
+        """Propagate rank-0 SPF decision across PP stages (pipelined P2P) and TP/CP ranks.
+
+        - Within each PP stage, (attn_tp_rank=0, attn_cp_rank=0) fans out to all
+          local TP/CP peers via `attn_cp_tp_broadcast_pyobj`.
+        - Across PP stages (`pp_size > 1`), stage 0's (attn_tp=0, attn_cp=0) relays
+          the decision asynchronously to stage 1 -> ... -> stage P-1 over
+          `world_group.cpu_group` with dedicated `_SPF_DEADLINE_PP_TAG` so
+          staggered PP micro-batches stay in strict lockstep without deadlocking.
+        """
+        parallel = get_parallel()
+        if parallel.pp_size > 1:
+            is_stage_leader = (
+                parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+            )
+            if is_stage_leader:
+                dp_offset = (
+                    parallel.attn_dp_rank
+                    * parallel.attn_cp_size
+                    * parallel.attn_tp_size
+                )
+                my_rank = parallel.pp_rank * parallel.tp_size + dp_offset
+                cpu_group = parallel.world_group.cpu_group
+                if parallel.pp_rank > 0:
+                    prev_rank = (parallel.pp_rank - 1) * parallel.tp_size + dp_offset
+                    payload = point_to_point_pyobj(
+                        [],
+                        my_rank,
+                        cpu_group,
+                        src=prev_rank,
+                        dst=my_rank,
+                        tag=_SPF_DEADLINE_PP_TAG,
+                    )
+                if parallel.pp_rank + 1 < parallel.pp_size:
+                    # Drain already-completed async relays without blocking on
+                    # in-flight ones: under PP>1, stage 0 can invoke calc_priority
+                    # and shortest_prefill_chunk_limit/yield multiple times in the
+                    # same micro-batch before stage 1 consumes the first relay!
+                    still_pending = []
+                    for pw in self._spf_pp_send_work:
+                        inner = getattr(pw, "work", pw)
+                        is_done = getattr(inner, "is_completed", None)
+                        if inner is not None and callable(is_done) and is_done():
+                            continue
+                        still_pending.append(pw)
+                    self._spf_pp_send_work = still_pending
+                    next_rank = (parallel.pp_rank + 1) * parallel.tp_size + dp_offset
+                    works = point_to_point_pyobj(
+                        payload,
+                        my_rank,
+                        cpu_group,
+                        src=my_rank,
+                        dst=next_rank,
+                        async_send=True,
+                        tag=_SPF_DEADLINE_PP_TAG,
+                    )
+                    if works:
+                        self._spf_pp_send_work.extend(works)
+        if parallel.attn_tp_size > 1 or parallel.attn_cp_size > 1:
+            payload = attn_cp_tp_broadcast_pyobj(payload)
+        return payload
+
+    def _sync_spf_urgent_rids(self, waiting_queue: List[Req]) -> List[object]:
+        deadline_s = getattr(self, "spf_deadline_seconds", 0.0)
+        if deadline_s <= 0.0 or len(waiting_queue) <= 1:
+            return []
+        sync = self._should_sync_spf_ranks()
+        if not sync:
+            now = time.perf_counter()
+            urgent = [
+                r
+                for r in waiting_queue
+                if self._is_spf_urgent(r, self._shortest_prefill_work(r), now)
+            ]
+            urgent.sort(key=lambda r: (r.time_stats.wait_queue_entry_time, r.rid))
+            return [r.rid for r in urgent]
+
+        parallel = get_parallel()
+        if (
+            parallel.attn_tp_rank == 0
+            and parallel.attn_cp_rank == 0
+            and parallel.pp_rank == 0
+        ):
+            now = time.perf_counter()
+            urgent = [
+                r
+                for r in waiting_queue
+                if self._is_spf_urgent(r, self._shortest_prefill_work(r), now)
+            ]
+            urgent.sort(key=lambda r: (r.time_stats.wait_queue_entry_time, r.rid))
+            urgent_rids: List[object] = [r.rid for r in urgent]
+        else:
+            urgent_rids = []
+        return self._sync_spf_pyobj(urgent_rids)
+
+    def _sync_spf_chunked_urgent(self, chunked_req: Req, remaining: int) -> bool:
+        deadline_s = getattr(self, "spf_deadline_seconds", 0.0)
+        if deadline_s <= 0.0:
+            return False
+        if not self._should_sync_spf_ranks():
+            return self._is_spf_urgent(chunked_req, remaining, time.perf_counter())
+        parallel = get_parallel()
+        if (
+            parallel.attn_tp_rank == 0
+            and parallel.attn_cp_rank == 0
+            and parallel.pp_rank == 0
+        ):
+            payload: List[object] = [
+                self._is_spf_urgent(chunked_req, remaining, time.perf_counter())
+            ]
+        else:
+            payload = [False]
+        return bool(self._sync_spf_pyobj(payload)[0])
+
     def _sort_by_shortest_prefill(
         self,
         waiting_queue: List[Req],
@@ -648,12 +864,29 @@ class SchedulePolicy:
         *,
         processed_tokens: int,
     ) -> None:
-        # Prioritize short uncached prefills while deferring duplicate prefixes.
+        # Prioritize short uncached prefills while deferring duplicate prefixes,
+        # promoting deadline-urgent requests to a strict FIFO tier ahead of SPF.
+        urgent_rids = self._sync_spf_urgent_rids(waiting_queue)
+        if not urgent_rids:
+            waiting_queue.sort(
+                key=lambda r: (
+                    r.rid in temporary_deprioritized,
+                    self._shortest_prefill_rank(r, processed_tokens),
+                    r.time_stats.wait_queue_entry_time,
+                )
+            )
+            return
+        urgent_order = {rid: idx for idx, rid in enumerate(urgent_rids)}
         waiting_queue.sort(
             key=lambda r: (
-                r.rid in temporary_deprioritized,
-                self._shortest_prefill_rank(r, processed_tokens),
-                r.time_stats.wait_queue_entry_time,
+                (0, urgent_order[r.rid], 0.0, 0.0)
+                if r.rid in urgent_order
+                else (
+                    1,
+                    int(r.rid in temporary_deprioritized),
+                    self._shortest_prefill_rank(r, processed_tokens),
+                    r.time_stats.wait_queue_entry_time,
+                )
             )
         )
 
@@ -673,6 +906,8 @@ class SchedulePolicy:
         ):
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        if self._sync_spf_chunked_urgent(chunked_req, remaining):
+            return None
         chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
         chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
         reserved = 0
@@ -712,6 +947,8 @@ class SchedulePolicy:
         ):
             return False
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        if self._sync_spf_chunked_urgent(chunked_req, remaining):
+            return False
         chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
         chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
         # Yield only if the top waiting request strictly outranks chunked_req

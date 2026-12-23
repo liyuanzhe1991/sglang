@@ -15,10 +15,10 @@ def eligible(module, x, batch, cuda, bf16, *, use_mega, external, breakable):
             and module.shared_experts is not None and cuda.is_current_stream_capturing()):
         return False
     if module.is_nextn:
-        if not (allow_draft.get() and x.shape in ((10, 5120), (15, 5120), (20, 5120))):
+        if not (allow_draft.get() and x.shape in ((10, 5120), (15, 5120), (20, 5120), (25, 5120))):
             return False
     else:
-        if x.shape not in ((12, 5120), (18, 5120), (24, 5120)):
+        if x.shape not in ((12, 5120), (18, 5120), (24, 5120), (30, 5120)):
             return False
         if x.shape[0] == 12 and module.gate.tiny_router_gemm_max_tokens < 12:
             return False

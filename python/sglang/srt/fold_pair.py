@@ -32,8 +32,13 @@ class Pair:
             group = dist.new_group([a, a + 1], backend="gloo", timeout=timedelta(seconds=70))
             if a == self.ranks[0]:
                 self.group = group
-        _pair_mb = int(os.environ.get("AX41_FOLD_PAIR_MB", "128"))
-        self.limit = (2 if small else max(128, _pair_mb)) * 1024**2
+        default_pair_mb = (
+            256
+            if os.environ.get("SGLANG_FOLD_IPC_LARGE_CHUNK", "0").lower() in ("1", "true")
+            else 128
+        )
+        _pair_mb = int(os.environ.get("AX41_FOLD_PAIR_MB", str(default_pair_mb)))
+        self.limit = (2 if small else max(default_pair_mb, _pair_mb)) * 1024**2
         self.slot_bytes = self.limit // 2
         self.read_stream = None
         self.failed = False

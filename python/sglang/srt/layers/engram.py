@@ -824,32 +824,36 @@ class _HostTable:
             # Every rank holds the fd before node leaders proceed; the /proc path
             # only resolves while each node leader keeps its descriptor.
             group.barrier()
+            self._map_addr, self._buf = _mmap_aligned_2m(
+                self.fd, self._map_bytes, mmap.MAP_SHARED
+            )
+            _libc().madvise(
+                ctypes.c_void_p(self._map_addr),
+                ctypes.c_size_t(self._map_bytes),
+                mmap.MADV_HUGEPAGE,
+            )
+            # Pre-fault and collapse into 2 MiB huge pages across local ranks so
+            # each rank faults its own 2-MiB-aligned slice on its bound NUMA
+            # socket before any rank pins pages with cudaHostRegister.
             if self.local_rank == 0:
-                self._map_addr, self._buf = _mmap_aligned_2m(
-                    self.fd, self._map_bytes, mmap.MAP_SHARED
-                )
-                _libc().madvise(
-                    ctypes.c_void_p(self._map_addr),
-                    ctypes.c_size_t(self._map_bytes),
-                    mmap.MADV_HUGEPAGE,
-                )
-                # Pre-fault and collapse into 2 MiB huge pages on the node leader
-                # before any rank pins pages with cudaHostRegister.
                 _drop_page_cache_once("before pre-faulting the shared host table")
-                np.frombuffer(self._buf, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            group.barrier()
+            total_hp = self._map_bytes // _HUGEPAGE_SIZE
+            start_hp = (total_hp * self.local_rank) // self.local_world_size
+            end_hp = (total_hp * (self.local_rank + 1)) // self.local_world_size
+            slice_start = start_hp * _HUGEPAGE_SIZE
+            slice_end = end_hp * _HUGEPAGE_SIZE
+            if slice_end > slice_start:
+                np.frombuffer(self._buf, dtype=np.uint8)[
+                    slice_start:slice_end : mmap.PAGESIZE
+                ] = 0
                 mapped_kb, huge_kb = _huge_pages_backing(self._map_addr)
                 if mapped_kb and huge_kb < mapped_kb * 0.98:
-                    self._collapse()
+                    self._collapse(
+                        addr=self._map_addr + slice_start,
+                        length=slice_end - slice_start,
+                    )
             group.barrier()
-            if self.local_rank != 0:
-                self._map_addr, self._buf = _mmap_aligned_2m(
-                    self.fd, self._map_bytes, mmap.MAP_SHARED
-                )
-                _libc().madvise(
-                    ctypes.c_void_p(self._map_addr),
-                    ctypes.c_size_t(self._map_bytes),
-                    mmap.MADV_HUGEPAGE,
-                )
         else:
             self.local_rank = 0
             self.local_world_size = 1
@@ -894,14 +898,21 @@ class _HostTable:
                 "memfd through /proc; local TP ranks must share a PID namespace"
             ) from e
 
-    def _collapse(self, tries: int = 3) -> None:
+    def _collapse(
+        self,
+        tries: int = 3,
+        addr: Optional[int] = None,
+        length: Optional[int] = None,
+    ) -> None:
         """Synchronously fold whatever is still on base pages into huge pages."""
         MADV_COLLAPSE = 25  # Linux >= 6.1; not in Python's mmap module
         libc = _libc()
+        target_addr = self._map_addr if addr is None else addr
+        target_len = self._map_bytes if length is None else length
         for attempt in range(tries):
             rc = libc.madvise(
-                ctypes.c_void_p(self._map_addr),
-                ctypes.c_size_t(self._map_bytes),
+                ctypes.c_void_p(target_addr),
+                ctypes.c_size_t(target_len),
                 MADV_COLLAPSE,
             )
             if rc == 0:

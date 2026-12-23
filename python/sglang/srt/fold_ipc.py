@@ -36,11 +36,23 @@ class Runtime:
         if n:self.call("cudaMemcpyAsync",dst,src,n,3,stream.cuda_stream)
 
 def aligned(n):return ((n+255)//256)*256
+def fold_ipc_large_chunk_enabled():
+    return os.environ.get("SGLANG_FOLD_IPC_LARGE_CHUNK", "0").lower() in ("1", "true")
+
 def boundary_bytes(r,small):
     r=r//2
     if r==0:return 0
     _scale = max(1, int(os.environ.get("AX41_FOLD_IPC_SCALE", "1")))
-    return (2 if small else (96 if r<=4 else 24) * _scale)*2**20
+    if small:
+        return 2 * 2**20
+    if fold_ipc_large_chunk_enabled():
+        # Unlock chunk=8192 on Folded PP=8 CP=2: at 4096 local tokens/rank, mHC 4-stream
+        # hidden_states alone is 160 MiB plus KV/index/sparse_raw (~20-32 MiB), so raise
+        # PP0..3 inbox 96 -> 192 MiB (and PP4..7 tail inbox 24 -> 48 MiB).
+        base_mb = 192 if r <= 4 else 48
+    else:
+        base_mb = 96 if r <= 4 else 24
+    return base_mb * _scale * 2**20
 
 class Inbox:
     def __init__(self,small):

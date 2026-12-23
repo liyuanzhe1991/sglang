@@ -26,6 +26,7 @@ ENABLED = os.getenv("AX41_M18_MOVE6") == "1"
 MIX_ENABLED = os.getenv("AX41_M18_MOVE6_MIX", "1") == "1"
 M12_ENABLED = os.getenv("AX41_M18_MOVE6_M12", "1") == "1"
 M24_ENABLED = os.getenv("AX41_M18_MOVE6_M24", "0") == "1"
+M30_ENABLED = os.getenv("AX41_M18_MOVE6_M30", "0") == "1"
 COOP = int(os.getenv("AX41_M18_MOVE6_COOP", "1"))
 GRID = int(os.getenv("AX41_M18_MOVE6_GRID", "312"))
 EARLY_SHARED = os.getenv("AX41_M18_MOVE6_EARLY_SHARED", "0") == "1"
@@ -37,6 +38,8 @@ MIX_ARM = int(os.getenv("AX41_M18_MOVE6_MIX_ARM", "1"))
 M12_ARM = int(os.getenv("AX41_M18_MOVE6_M12_ARM", "3"))
 M24_FULL_ARM = int(os.getenv("AX41_M18_MOVE6_M24_FULL_ARM", "3"))
 M24_MIX_ARM = int(os.getenv("AX41_M18_MOVE6_M24_MIX_ARM", "1"))
+M30_FULL_ARM = int(os.getenv("AX41_M18_MOVE6_M30_FULL_ARM", "3"))
+M30_MIX_ARM = int(os.getenv("AX41_M18_MOVE6_M30_MIX_ARM", "1"))
 
 PER_SLOT_BYTES = 4777574400 // 6  # 40 * (3 * 5120 * 2304 * 9 // 16) = 796262400 bytes per slot across 40 layers
 SHAPES = [(4608, 2560), (4608, 320), (5120, 1152), (5120, 144)]
@@ -53,14 +56,17 @@ FULL_VARIANTS = frozenset((
 ))
 MIX_VARIANTS = frozenset((
     "direct_group",
+    "direct_bs4",
     "direct_bs3",
     "direct_bs2",
     "direct_bs1",
     "group",
+    "bs4",
     "bs3",
     "bs2",
     "bs1",
     "idle_group",
+    "idle_bs4",
     "idle_bs3",
     "idle_bs2",
     "idle_bs1",
@@ -447,6 +453,12 @@ def verify_startup(primary_buf, rank: int):
             mix48_rows = int(mix48_layout[rank]) * 6
             s_m24_mix = _run_bitwise_suite(primary_buf, rank, "mix48_pad_arm1", 24, mix48_rows, M24_MIX_ARM)
             suites.extend([s_m24_full, s_m24_mix])
+        if M30_ENABLED:
+            s_m30_full = _run_bitwise_suite(primary_buf, rank, "full_m30_arm3", 30, 30, M30_FULL_ARM)
+            mix64_layout = "3544545344444443"
+            mix64_rows = int(mix64_layout[rank]) * 6
+            s_m30_mix = _run_bitwise_suite(primary_buf, rank, "mix64_pad_arm1", 30, mix64_rows, M30_MIX_ARM)
+            suites.extend([s_m30_full, s_m30_mix])
         bitwise_summary = dict(
             skipped=False,
             replica_cross_rank_verified=True,
@@ -512,6 +524,15 @@ def begin_capture(role: str, variant: str, n: int) -> bool:
             _capturing = True
             _capture_arm = M24_MIX_ARM if ARM >= 0 else -1
             _capture_rows = 24
+    elif role == "target" and n == 30 and M30_ENABLED:
+        if variant in FULL_VARIANTS:
+            _capturing = True
+            _capture_arm = M30_FULL_ARM if ARM >= 0 else -1
+            _capture_rows = 30
+        elif MIX_ENABLED and variant in MIX_VARIANTS:
+            _capturing = True
+            _capture_arm = M30_MIX_ARM if ARM >= 0 else -1
+            _capture_rows = 30
     return _capturing
 
 

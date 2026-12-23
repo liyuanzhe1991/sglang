@@ -369,9 +369,11 @@ class HostPoolGroup:
             entry.host_pool.clear()
 
     def destroy(self) -> None:
+        broker = getattr(self, "cp_shared_broker", None)
+        if broker is not None:
+            broker.close_threads_and_ipc()
         for entry in self.entries:
             entry.host_pool.destroy()
-        broker = getattr(self, "cp_shared_broker", None)
         if broker is not None:
             broker.close()
 

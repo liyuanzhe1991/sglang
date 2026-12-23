@@ -11,10 +11,12 @@ import torch
 
 ENABLED = os.environ.get("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_ENABLED = ENABLED and os.environ.get("AX41_B3_MIXED_CPB5", "0") == "1"
-BS4_ENABLED = ENABLED and os.environ.get("AX41_BS4_ENABLE", "0") == "1" and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
+BS5_ENABLED = ENABLED and os.environ.get("AX41_BS5_ENABLE", "0") == "1" and os.environ.get("AX41_BS5_MLA_CPB5", "1") == "1"
+BS4_ENABLED = ENABLED and (os.environ.get("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLED) and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
 BS4_CPB = int(os.environ.get("AX41_BS4_MLA_CPB", "7"))
-ALLOWED_SIZES = (3, 4) if BS4_ENABLED else (3,)
-ALLOWED_ROWS = (18, 24) if BS4_ENABLED else (18,)
+BS5_CPB = int(os.environ.get("AX41_BS5_MLA_CPB", "8"))
+ALLOWED_SIZES = (3, 4, 5) if BS5_ENABLED else ((3, 4) if BS4_ENABLED else (3,))
+ALLOWED_ROWS = (18, 24, 30) if BS5_ENABLED else ((18, 24) if BS4_ENABLED else (18,))
 
 # Active only during capture of M18 CPB5 target graph variants.
 capturing_cpb5 = False
@@ -350,7 +352,7 @@ def dispatch(
         )
     ):
         return original()
-    cpb = BS4_CPB if q.shape[0] == 24 else 5
+    cpb = BS5_CPB if q.shape[0] == 30 else (BS4_CPB if q.shape[0] == 24 else 5)
     fi.sparse_mla_sm120_decode_dsv4(
         q,
         cache,
