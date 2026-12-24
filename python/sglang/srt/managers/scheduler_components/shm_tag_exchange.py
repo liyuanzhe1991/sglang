@@ -196,7 +196,13 @@ class HierTagExchange:
     """ShmTagExchange.allgather for a group that spans hosts: ranks exchange through
     shared memory on their host, and only the host leaders run one gloo all_gather."""
 
-    def __init__(self, group: dist.ProcessGroup, kind: str, width: int = 8):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        kind: str,
+        width: int = 8,
+        leader_tcp: Optional[bool] = None,
+    ):
         ranks = dist.get_process_group_ranks(group)
         me = dist.get_rank(group)
         hostnames: List[Optional[str]] = [None] * len(ranks)
@@ -225,11 +231,12 @@ class HierTagExchange:
         )
         # Two hosts: the leaders swap rows over one TCP connection instead of a gloo all_gather.
         self.link = None
-        if (
-            self.is_leader
-            and len(self.members) == 2
-            and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
-        ):
+        use_tcp = (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
+            if leader_tcp is None
+            else bool(leader_tcp)
+        )
+        if self.is_leader and len(self.members) == 2 and use_tcp:
             self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
 
     def allgather(self, values: Sequence[int]) -> List[List[int]]:
@@ -262,7 +269,14 @@ _EXCHANGES: Dict[tuple, object] = {}
 
 
 def get_shm_exchange(
-    group: Optional[dist.ProcessGroup], kind: str, multihost: bool = False
+    group: Optional[dist.ProcessGroup],
+    kind: str,
+    multihost: bool = False,
+    *,
+    width: int = 8,
+    enabled_override: Optional[bool] = None,
+    multihost_override: Optional[bool] = None,
+    leader_tcp: Optional[bool] = None,
 ):
     """Collective on first call per (group, kind): every rank of the group must call it
     at the same point. Returns None (stock path) when disabled, under --sleep-on-idle,
@@ -271,8 +285,18 @@ def get_shm_exchange(
         return None
     key = (id(group), kind)
     if key not in _EXCHANGES:
+        enabled = (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get()
+            if enabled_override is None
+            else bool(enabled_override)
+        )
+        allow_multihost = (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get()
+            if multihost_override is None
+            else bool(multihost_override)
+        )
         if (
-            not envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get()
+            not enabled
             # an idle rank 0 sleeps in its poller; the waiting ranks would spin meanwhile
             or get_device().sleep_on_idle
             or dist.get_world_size(group) <= 1
@@ -283,25 +307,30 @@ def get_shm_exchange(
 
             same = in_the_same_node_as(group, source_rank=0)
             if all(same):
-                _EXCHANGES[key] = ShmTagExchange(group, kind)
+                _EXCHANGES[key] = ShmTagExchange(group, kind, width=width)
                 logger.info(
-                    "Shared-memory exchange '%s' enabled for a %d-rank group",
+                    "Shared-memory exchange '%s' enabled for a %d-rank group (width=%d)",
                     kind,
                     dist.get_world_size(group),
+                    width,
                 )
             elif (
                 multihost
-                and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get()
+                and allow_multihost
                 and dist.get_world_size() == dist.get_world_size(group)
             ):
                 # Only when this group is the whole default group, so the subgroup
                 # creation inside is collective over exactly these ranks.
-                _EXCHANGES[key] = HierTagExchange(group, kind)
+                _EXCHANGES[key] = HierTagExchange(
+                    group, kind, width=width, leader_tcp=leader_tcp
+                )
                 logger.info(
-                    "Hierarchical shared-memory exchange '%s' enabled for a %d-rank group on %d hosts",
+                    "Hierarchical shared-memory exchange '%s' enabled for a %d-rank group on %d hosts (width=%d, tcp=%s)",
                     kind,
                     dist.get_world_size(group),
                     len(_EXCHANGES[key].members),
+                    width,
+                    _EXCHANGES[key].link is not None,
                 )
             else:
                 _EXCHANGES[key] = None
@@ -312,3 +341,25 @@ def fold_u64(x: int) -> List[int]:
     """Split an arbitrary int into two 32-bit halves of its low 64 bits."""
     x &= (1 << 64) - 1
     return [x & 0xFFFFFFFF, x >> 32]
+
+
+def encode_i64_row(values: Sequence[int]) -> List[int]:
+    """Losslessly encode arbitrary signed 64-bit ints into 32-bit unsigned chunks
+    for ShmTagExchange / HierTagExchange (each chunk in [0, 2**32) < 2**40)."""
+    out: List[int] = []
+    for v in values:
+        u = int(v) & 0xFFFFFFFFFFFFFFFF
+        out.append(u & 0xFFFFFFFF)
+        out.append((u >> 32) & 0xFFFFFFFF)
+    return out
+
+
+def decode_i64_row(chunks: Sequence[int]) -> List[int]:
+    """Invert ``encode_i64_row`` back to exact signed 64-bit Python ints."""
+    out: List[int] = []
+    for i in range(0, len(chunks), 2):
+        u = (int(chunks[i]) & 0xFFFFFFFF) | ((int(chunks[i + 1]) & 0xFFFFFFFF) << 32)
+        if u >= (1 << 63):
+            u -= 1 << 64
+        out.append(u)
+    return out

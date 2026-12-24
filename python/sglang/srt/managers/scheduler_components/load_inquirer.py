@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
@@ -17,6 +18,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.pool_stats_observer import (
@@ -30,6 +32,88 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _prefill_load_exclude_evictable_enabled() -> bool:
+    """Opt-in (default OFF): report only non-evictable active running KV tokens
+    for PD prefill workers and include HiCache Host-L2 capacity in LoadStat so
+    sgl-router hard KV admission never evicts warm multi-turn sessions off
+    their prefix owner."""
+    return get_bool_env_var("SGLANG_PREFILL_LOAD_EXCLUDE_EVICTABLE", "false")
+
+
+def _compute_prefill_non_evictable_active_tokens(
+    pool_stats: Any,
+    num_used_tokens: int,
+    sending_reqs: Iterable[Any],
+) -> int:
+    """Compute truly pinned/non-evictable active KV tokens on a PD prefill node.
+
+    1. Ensures evictable radix pages (`full_evictable_size` / window
+       `evictable_size`) are excluded even if a pool-stats provider counted them
+       in `num_used_tokens`.
+    2. Excludes transient `PD_SENDING` inflight requests whose prefill compute
+       is already finished and whose GPU KV slots are released as soon as the
+       asynchronous RDMA transfer completes.
+    """
+    non_evictable = max(0, int(num_used_tokens))
+    full_cap = getattr(pool_stats, "full_capacity", None)
+    full_avail = getattr(pool_stats, "full_available_size", None)
+    full_evict = getattr(pool_stats, "full_evictable_size", None)
+    if (
+        isinstance(full_cap, int)
+        and isinstance(full_avail, int)
+        and isinstance(full_evict, int)
+        and full_cap > 0
+    ):
+        candidates = [max(0, full_cap - (full_avail + full_evict))]
+        for w in getattr(pool_stats, "windows", ()) or ():
+            w_cap = getattr(w, "capacity", None)
+            w_avail = getattr(w, "available_size", None)
+            w_evict = getattr(w, "evictable_size", None)
+            if (
+                isinstance(w_cap, int)
+                and isinstance(w_avail, int)
+                and isinstance(w_evict, int)
+                and w_cap > 0
+            ):
+                candidates.append(max(0, w_cap - (w_avail + w_evict)))
+        non_evictable = min(non_evictable, max(candidates))
+    elif isinstance(full_evict, int) and full_evict > 0:
+        non_evictable = max(0, non_evictable - full_evict)
+
+    sending_tokens = 0
+    for req in sending_reqs:
+        seqlen = getattr(req, "seqlen", 0)
+        if isinstance(seqlen, int) and seqlen > 0:
+            sending_tokens += seqlen
+    return max(0, non_evictable - sending_tokens)
+
+
+def _get_hicache_host_total_tokens(pool_stats_observer: Any) -> int:
+    """Return HiCache Host-L2 logical Full-KV token capacity if enabled, else 0."""
+    tree_cache = getattr(pool_stats_observer, "tree_cache", None)
+    if tree_cache is None:
+        return 0
+    host_pool = getattr(tree_cache, "token_to_kv_pool_host", None) or getattr(
+        tree_cache, "full_kv_pool_host", None
+    )
+    if host_pool is None:
+        host_pool_group = getattr(tree_cache, "host_pool_group", None)
+        entry_map = getattr(host_pool_group, "entry_map", None)
+        if isinstance(entry_map, dict):
+            for key, entry in entry_map.items():
+                if str(key).lower() in ("kv", "poolname.kv") or getattr(
+                    key, "value", None
+                ) == "kv":
+                    host_pool = getattr(entry, "host_pool", None)
+                    break
+    if host_pool is None:
+        return 0
+    logical_size = getattr(host_pool, "logical_size", 0)
+    if isinstance(logical_size, int) and logical_size > 0:
+        return logical_size
+    return 0
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -138,13 +222,36 @@ class SchedulerLoadInquirer:
             )
 
         num_waiting_reqs = sum(len(queue) for queue in waiting_queues)
-        num_used_tokens, kv_token_usage = (
-            self.pool_stats_observer.get_pool_stats().get_kv_token_stats()
-        )
+        pool_stats = self.pool_stats_observer.get_pool_stats()
+        num_used_tokens, kv_token_usage = pool_stats.get_kv_token_stats()
         num_total_tokens = num_used_tokens + sum(
             req.seqlen for queue in pending_token_queues for req in queue
         )
+        effective_max_total_num_tokens = self.max_total_num_tokens
         if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and _prefill_load_exclude_evictable_enabled()
+        ):
+            # Opt-in: report only non-evictable active running KV tokens
+            # (excluding evictable radix pages, transient PD_SENDING inflight
+            # transfers, and queued requests holding no KV) and include HiCache
+            # Host-L2 capacity so sgl-router hard KV admission never rejects a
+            # warm multi-turn prefix owner while keeping waiting-uncached queue
+            # metrics 100% intact for cold-burst balancing.
+            sending_reqs = lists.get(ListKind.PD_SENDING, ()) if isinstance(lists, dict) else ()
+            active_non_evictable = _compute_prefill_non_evictable_active_tokens(
+                pool_stats, num_used_tokens, sending_reqs
+            )
+            host_total_tokens = _get_hicache_host_total_tokens(self.pool_stats_observer)
+            effective_max_total_num_tokens = self.max_total_num_tokens + host_total_tokens
+            num_used_tokens = active_non_evictable
+            num_total_tokens = active_non_evictable
+            kv_token_usage = (
+                active_non_evictable / effective_max_total_num_tokens
+                if effective_max_total_num_tokens > 0
+                else 0.0
+            )
+        elif (
             self.disaggregation_mode == DisaggregationMode.PREFILL
             and envs.SGLANG_PREFILL_LOAD_USED_TOKENS_ONLY.get()
         ):
@@ -241,7 +348,7 @@ class SchedulerLoadInquirer:
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
-            max_total_num_tokens=self.max_total_num_tokens,
+            max_total_num_tokens=effective_max_total_num_tokens,
             max_running_requests=self.max_running_requests,
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),

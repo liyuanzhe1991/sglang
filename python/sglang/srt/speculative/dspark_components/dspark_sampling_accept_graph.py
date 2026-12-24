@@ -141,14 +141,22 @@ class DsparkSamplingAcceptGraph:
         block_verification: bool,
         device,
         rejection_noise: Optional[RejectionNoise] = None,
+        standalone_dp: bool = False,
     ) -> None:
         self._epilogue = epilogue
         self._resolve_draft_sampler = resolve_draft_sampler
         self._tp_sync = tp_sync
         self._block_verification = block_verification
         self._rejection_noise = rejection_noise
+        # Under attention DP (attn_tp=1), there is no accept-site TP broadcast, so
+        # capture runs strictly rank-locally without entering global graph_capture().
+        self._standalone_dp = bool(standalone_dp)
+        self._capture_stream: Optional[torch.cuda.Stream] = None
+        # Dedicated stream for replaying the captured sampling-accept graph? No, replay runs on current stream.
         # The region always commits; padded rows are gated by verify_lens.
         self._gate = torch.ones((1,), dtype=torch.int32, device=device)
+        # Startup-only gate=0 used during prewarm_all warmup/capture so dummy inputs
+        # never corrupt KV/engram while still letting live serving read verify_lens_buf!
         self._graphs: dict[Hashable, torch.cuda.CUDAGraph] = {}
         self._warmed_up: set[Hashable] = set()
         self._pool = None
@@ -157,7 +165,121 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[AcceptOuts]:
+    def prewarm_all(self, *, batch_sizes: list[int]) -> None:
+        """Startup-only prewarm + capture of every static verify batch size so live
+        serving never runs lazy CUDA graph capture (which can stall peers or trigger
+        illegal memory access during mixed-load steps)."""
+        if self.disabled or not self._standalone_dp:
+            return
+        draft_sampler = self._resolve_draft_sampler()
+        if draft_sampler is None or (
+            not draft_sampler.greedy_draft and draft_sampler.step_logits is None
+        ):
+            return
+        epilogue = self._epilogue
+        # Ensure temperatures are positive during warmup/capture and save/restore state.
+        saved_temps = draft_sampler.params.temperatures.clone()
+        saved_vlen = epilogue.verify_lens_buf.clone()
+        saved_sim_temps = epilogue.sim_temperatures_buf.clone()
+        saved_sim_seed = epilogue.sim_seed_buf.clone()
+        saved_sim_clen = (
+            epilogue.simulated_correct_len.clone()
+            if epilogue.simulated_correct_len is not None
+            else None
+        )
+        saved_noise_step = (
+            self._rejection_noise.step.clone()
+            if self._rejection_noise is not None
+            and hasattr(self._rejection_noise, "step")
+            else None
+        )
+        try:
+            draft_sampler.params.temperatures.fill_(1.0)
+            epilogue.sim_temperatures_buf.fill_(1.0)
+            epilogue.sim_seed_buf.zero_()
+            if epilogue.simulated_correct_len is not None:
+                epilogue.simulated_correct_len.zero_()
+            # Disarm writes during startup warmup/capture (gate=0 -> commit=0)
+            # so dummy startup buffers never corrupt KV or engram history, while
+            # keeping verify_lens_buf non-zero during warmup/capture if needed.
+            self._gate.zero_()
+            epilogue.verify_lens_buf.fill_(epilogue.stride)
+            # Ensure engram_history / kv pool / future_relay are initialized before capture.
+            for bs in sorted(set(batch_sizes)):
+                io = epilogue.static_io.get(bs)
+                if io is None:
+                    continue
+                # Make sure dummy seq_lens / req_pool_indices / out_cache_loc / positions
+                # are safe in-bounds zeros/ones during startup warmup & capture.
+                saved_seq = io.seq_lens.clone()
+                saved_req = io.req_pool_indices.clone()
+                saved_loc = io.out_cache_loc.clone()
+                saved_pos = io.positions.clone()
+                saved_cand = io.candidates.clone()
+                try:
+                    io.seq_lens.fill_(1)
+                    io.req_pool_indices.zero_()
+                    io.out_cache_loc.zero_()
+                    io.positions.zero_()
+                    io.candidates.zero_()
+                    key = (
+                        bs,
+                        io.logits.data_ptr(),
+                        draft_sampler.params.temperatures.data_ptr(),
+                        0
+                        if draft_sampler.step_logits is None
+                        else draft_sampler.step_logits.data_ptr(),
+                    )
+                    if key in self._graphs:
+                        continue
+                    region = partial(
+                        epilogue.run_static,
+                        io,
+                        accept=partial(
+                            sampling_accept_commit_lens,
+                            draft_sampler=draft_sampler,
+                            epilogue=epilogue,
+                            tp_sync=self._tp_sync,
+                            block_verification=self._block_verification,
+                            rejection_noise=self._rejection_noise,
+                        ),
+                        gate=self._gate,
+                        kv_projected=False,
+                    )
+                    # Two eager warmups to compile/allocate all Triton/FlashInfer kernels.
+                    region()
+                    region()
+                    torch.cuda.synchronize()
+                    self._warmed_up.add(key)
+                    self._capture(key, region)
+                    torch.cuda.synchronize()
+                finally:
+                    io.seq_lens.copy_(saved_seq)
+                    io.req_pool_indices.copy_(saved_req)
+                    io.out_cache_loc.copy_(saved_loc)
+                    io.positions.copy_(saved_pos)
+                    io.candidates.copy_(saved_cand)
+        finally:
+            self._gate.fill_(1)
+            draft_sampler.params.temperatures.copy_(saved_temps)
+            epilogue.verify_lens_buf.copy_(saved_vlen)
+            epilogue._static_step_state = None
+            epilogue.sim_temperatures_buf.copy_(saved_sim_temps)
+            epilogue.sim_seed_buf.copy_(saved_sim_seed)
+            if saved_sim_clen is not None:
+                epilogue.simulated_correct_len.copy_(saved_sim_clen)
+            if saved_noise_step is not None:
+                self._rejection_noise.step.copy_(saved_noise_step)
+            torch.cuda.synchronize()
+
+    def run(
+        self,
+        *,
+        bs: int,
+        target_logits: torch.Tensor,
+        target_hidden: Optional[torch.Tensor] = None,
+        graph_bs_override: Optional[int] = None,
+    ) -> Optional[AcceptOuts]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
@@ -168,12 +290,43 @@ class DsparkSamplingAcceptGraph:
         ):
             return None
         epilogue = self._epilogue
-        graph_bs = min((b for b in epilogue.static_io if b >= bs), default=None)
+        if graph_bs_override is not None:
+            graph_bs = (
+                graph_bs_override
+                if graph_bs_override in epilogue.static_io and graph_bs_override >= bs
+                else min(
+                    (b for b in epilogue.static_io if b >= max(bs, graph_bs_override)),
+                    default=None,
+                )
+            )
+        else:
+            graph_bs = min((b for b in epilogue.static_io if b >= bs), default=None)
         if graph_bs is None:
             return None
         io = epilogue.static_io[graph_bs]
-        # The replayed verify graph must be the one whose buffers were recorded.
+        # Under DP mixed-load (bs < graph_bs), slicing io to exact local `bs` keeps
+        # softmax/rejection/KV-commit strictly over the local active rows (0 padded compute!).
+        if self._standalone_dp and bs < graph_bs and bs in epilogue.static_io:
+            local_io = epilogue.static_io[bs]
+            if (
+                target_logits.data_ptr() == local_io.logits.data_ptr()
+                and io.candidates.data_ptr() == local_io.candidates.data_ptr()
+                and io.hidden.data_ptr() == local_io.hidden.data_ptr()
+                and io.seq_lens.data_ptr() == local_io.seq_lens.data_ptr()
+                and io.req_pool_indices.data_ptr()
+                == local_io.req_pool_indices.data_ptr()
+                and io.out_cache_loc.data_ptr() == local_io.out_cache_loc.data_ptr()
+                and io.positions.data_ptr() == local_io.positions.data_ptr()
+            ):
+                io = local_io
+                graph_bs = bs
+        # The replayed verify graph must be the one whose buffers were recorded
+        # (verify BOTH logits and hidden_states data_ptr so per-variant hidden
+        # allocations without shared aux_hidden_states_buffer never inject stale
+        # hidden states into the draft KV cache).
         if target_logits.data_ptr() != io.logits.data_ptr():
+            return None
+        if target_hidden is not None and target_hidden.data_ptr() != io.hidden.data_ptr():
             return None
         key = (
             graph_bs,
@@ -195,7 +348,7 @@ class DsparkSamplingAcceptGraph:
                 rejection_noise=self._rejection_noise,
             ),
             gate=self._gate,
-            kv_projected=True,
+            kv_projected=not self._standalone_dp,
         )
         self.committed_engram = epilogue.engram_history() is not None
         self._run(key, region)
@@ -221,6 +374,40 @@ class DsparkSamplingAcceptGraph:
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
+        # Under standalone_dp, capture is rank-local and uses the current stream's
+        # preceding verify replay outputs. Synchronize only the capture stream to
+        # the current stream (never global torch.cuda.synchronize()) so we never
+        # stall peers or race with in-flight cross-GPU MegaMoE/P2P work!
+        if self._standalone_dp:
+            if self._capture_stream is None:
+                self._capture_stream = torch.cuda.Stream()
+            curr_stream = torch.cuda.current_stream()
+            self._capture_stream.wait_stream(curr_stream)
+            # Ensure warmup allocations / kernels on current stream are finished
+            # before capturing on _capture_stream; capture records into graph without
+            # calling global torch.cuda.synchronize().
+            try:
+                with torch.cuda.stream(self._capture_stream):
+                    graph.capture_begin(
+                        pool=self._pool, capture_error_mode="thread_local"
+                    )
+                    try:
+                        region()
+                    finally:
+                        graph.capture_end()
+            except Exception:
+                logger.warning(
+                    "DSpark sampling-accept graph capture failed for %s; sampling steps "
+                    "take the eager accept from now on.",
+                    key,
+                    exc_info=True,
+                )
+                self.disabled = True
+                region()
+                return None
+            logger.info("Captured the DSpark sampling-accept region for %s.", key)
+            self._graphs[key] = graph
+            return graph
         try:
             # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
             with (

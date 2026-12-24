@@ -71,10 +71,74 @@ def pair_rng(rng):
     state["sim_start"] = hashlib.sha256(bytes(rng.get_state().tolist())).hexdigest()
 
 
+_prof_active = None
+_prof_remaining = 0
+_prof_done = False
+
+
+def _maybe_step_profiler():
+    """Opt-in rank-0 CUDA kernel profiler triggered by $LOG_DIR/prof_trigger.txt (default OFF)."""
+    global _prof_active, _prof_remaining, _prof_done
+    if rank != 0 or os.environ.get("AX41_T54_PROFILE_ENABLE", "0") != "1":
+        return
+    log_dir = os.environ.get("LOG_DIR")
+    if not log_dir:
+        return
+    trig = Path(log_dir) / "prof_trigger.txt"
+    if _prof_active is None:
+        if not trig.is_file():
+            return
+        try:
+            parts = trig.read_text().strip().split()
+            tag = parts[0] if parts else "prof"
+            steps = int(parts[1]) if len(parts) > 1 else 6
+            trig.unlink(missing_ok=True)
+        except Exception:
+            return
+        _prof_remaining = steps
+        prof = torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA],
+            record_shapes=False,
+            with_stack=False,
+        )
+        prof.__enter__()
+        _prof_active = (prof, tag, steps)
+    else:
+        _prof_remaining -= 1
+        if _prof_remaining <= 0:
+            prof, tag, steps = _prof_active
+            _prof_active = None
+            torch.cuda.synchronize()
+            prof.__exit__(None, None, None)
+            events = prof.key_averages()
+            rows = []
+            for e in events:
+                us = float(getattr(e, "device_time_total", 0.0) or getattr(e, "self_device_time_total", 0.0) or 0.0)
+                if us <= 0:
+                    continue
+                rows.append({
+                    "name": e.key,
+                    "count": int(e.count),
+                    "total_us": round(us, 2),
+                    "per_step_us": round(us / max(steps, 1), 2),
+                    "avg_us": round(us / max(e.count, 1), 2),
+                })
+            rows.sort(key=lambda r: r["total_us"], reverse=True)
+            out_p = Path(log_dir) / f"kernel_profile_{tag}.json"
+            out_p.write_text(json.dumps({
+                "tag": tag,
+                "steps": steps,
+                "total_cuda_ms_per_step": round(sum(r["per_step_us"] for r in rows) / 1000.0, 4),
+                "kernels": rows[:80],
+            }, indent=2))
+
+
 def finish():
     global stream
     if not enabled or state is None:
         return
+    if state.get("mode") == "DECODE" and not state.get("extend"):
+        _maybe_step_profiler()
     log_dir = os.environ.get("LOG_DIR")
     if not log_dir:
         return

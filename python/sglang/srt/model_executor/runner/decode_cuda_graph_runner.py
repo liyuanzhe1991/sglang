@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -683,6 +684,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
 
+    def _dp_mega_runtime_allowed(self) -> bool:
+        if not get_parallel().attn_dp_enabled:
+            return True
+        return (
+            os.environ.get("SGLANG_OPT_DSV41_DP_MEGA_RUNTIME", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+        )
+
     def _forks_draft_metadata_prep(self) -> bool:
         from sglang.srt.layers.attention.deepseek_v4_backend import (
             DeepseekV4AttnBackend,
@@ -703,7 +714,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self.device_module is torch.cuda
             and not get_exec().graph.debug_cuda_graph
             and not self.enable_torch_compile
-            and not get_parallel().attn_dp_enabled
+            and self._dp_mega_runtime_allowed()
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
         )
@@ -1930,6 +1941,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
         are shared."""
+        dp_allowed = self._dp_mega_runtime_allowed()
         return (
             envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
@@ -1937,8 +1949,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self.model_runner.spec_algorithm.is_dspark()
             and not self.ragged_verify_mode
             and torch.device(self.model_runner.device).type == "cuda"
-            and not get_parallel().attn_dp_enabled
-            and not self.require_gathered_buffer
+            and dp_allowed
+            and (not self.require_gathered_buffer or get_parallel().attn_dp_enabled)
             and not self.enable_two_batch_overlap
         )
 

@@ -442,6 +442,36 @@ void fused_shared_resmx_swiglu_pack_2304_kernel(
 
     resmx_pack_elem_w4<2304>(__bfloat162float(act_b), *mul, row, col_elem, rows, payload, scales);
 }
+__global__ __launch_bounds__(256, 4)
+void fused_shared_resmx_swiglu_clamp_pack_2304_kernel(
+    const __nv_bfloat16* __restrict__ y_2m,
+    const float* __restrict__ mul,
+    uint8_t* __restrict__ payload,
+    uint8_t* __restrict__ scales,
+    int rows,
+    float limit
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= rows * 2304) return;
+    const int row = i / 2304;
+    const int col_elem = i % 2304;
+    const int64_t mn4608 = static_cast<int64_t>(rows) * 4608;
+    const int64_t g_off = static_cast<int64_t>(row) * 4608 + col_elem;
+    const int64_t u_off = g_off + 2304;
+
+    __nv_bfloat16 gb = __float2bfloat16_rn(__bfloat162float(y_2m[g_off]) + __bfloat162float(y_2m[g_off + mn4608]));
+    __nv_bfloat16 ub = __float2bfloat16_rn(__bfloat162float(y_2m[u_off]) + __bfloat162float(y_2m[u_off + mn4608]));
+    const __nv_bfloat16 lim_hi = __float2bfloat16_rn(limit);
+    const __nv_bfloat16 lim_lo = __float2bfloat16_rn(-limit);
+    gb = __hmin(gb, lim_hi);
+    ub = __hmin(__hmax(ub, lim_lo), lim_hi);
+    float g = __bfloat162float(gb);
+    float u = __bfloat162float(ub);
+    float sig = 1.0f / (1.0f + __expf(-g));
+    __nv_bfloat16 act_b = __float2bfloat16_rn((g * sig) * u);
+
+    resmx_pack_elem_w4<2304>(__bfloat162float(act_b), *mul, row, col_elem, rows, payload, scales);
+}
 }  // namespace
 
 template<int k>
@@ -523,5 +553,17 @@ extern "C" int proj_fused_shared_resmx_swiglu_pack_2304(
     if (rows <= 0 || rows > 128) return cudaErrorInvalidValue;
     const int blocks = (rows * 2304) / 256;
     fused_shared_resmx_swiglu_pack_2304_kernel<<<blocks, 256, 0, stream>>>(y_2m, mul, payload, scales, rows);
+    return cudaGetLastError();
+}
+
+extern "C" int proj_fused_shared_resmx_swiglu_clamp_pack_2304(
+    const __nv_bfloat16* y_2m, const float* mul, uint8_t* payload, uint8_t* scales,
+    int rows, float limit, cudaStream_t stream
+) {
+    if (rows <= 0 || rows > 128) return cudaErrorInvalidValue;
+    const int blocks = (rows * 2304) / 256;
+    fused_shared_resmx_swiglu_clamp_pack_2304_kernel<<<blocks, 256, 0, stream>>>(
+        y_2m, mul, payload, scales, rows, limit
+    );
     return cudaGetLastError();
 }

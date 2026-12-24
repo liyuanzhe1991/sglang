@@ -1,4 +1,6 @@
 import logging
+import os
+import time
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -149,6 +151,24 @@ def _configure_target_hidden_projection(
             draft_model.project_target_hidden,
             num_context_features=int(draft_model.num_context_features),
         )
+    )
+
+
+def _dp_mega_runtime_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_DSV41_DP_MEGA_RUNTIME", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _t53_step_profile_enabled() -> bool:
+    return os.environ.get("SGLANG_T53_STEP_PROFILE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
@@ -412,13 +432,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        dp_mega_runtime = _dp_mega_runtime_enabled()
+        allow_dp_mega = (not get_parallel().attn_dp_enabled) or (
+            dp_mega_runtime
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+        )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
             torch.cuda.Event()
             if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
+            and allow_dp_mega
             and torch.device(self.device).type == "cuda"
             else None
         )
@@ -426,8 +452,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             target_is_dsv41
             and self._verify_planner.mode_value == "static"
             and self._draft_is_moe
-            and not get_parallel().attn_dp_enabled
+            and allow_dp_mega
             and get_parallel().pp_size == 1
+        )
+        # Under attention DP (DEP16), DSpark sampling-accept graph can run cleanly as a
+        # standalone post-verify CUDA graph without recording an unused greedy epilogue
+        # inside every dplocal / head_tp4 target-verify graph variant!
+        dp_standalone_epilogue = (
+            static_epilogue_supported and get_parallel().attn_dp_enabled
         )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
@@ -461,6 +493,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     static_epilogue_supported
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                 ),
+                record_io_only=dp_standalone_epilogue,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -495,6 +528,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                     block_verification=get_spec().speculative_use_block_verification,
                     device=self.device,
                     rejection_noise=self._rejection_noise,
+                    standalone_dp=dp_standalone_epilogue,
+                )
+            if dp_standalone_epilogue and get_parallel().tp_rank == 0:
+                logger.info(
+                    "SGLANG_OPT_DSV41_DP_MEGA_RUNTIME enabled for DEP%d: "
+                    "record_io_only=True, sampling_accept_graph=%s, post_fold=%s, early_verify_meta=%s",
+                    get_parallel().attn_dp_size,
+                    self._sampling_accept_graph is not None,
+                    self._verify_epilogue._post_fold,
+                    self._verify_inputs_ready is not None,
                 )
 
         self._simulate_acc_greedy = (
@@ -687,6 +730,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        # Pre-capture all standalone DP sampling-accept CUDA graphs at startup so
+        # live serving never stalls peers or hits lazy capture races!
+        if (
+            self._sampling_accept_graph is not None
+            and self._sampling_accept_graph._standalone_dp
+            and capture_decode_cuda_graph
+        ):
+            self._sampling_accept_graph.prewarm_all(
+                batch_sizes=list(get_exec().graph.cuda_graph_config.decode.bs)
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -1004,6 +1057,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        _prof = _t53_step_profile_enabled() and self._target_tp_rank == 0
+        _t_alloc0 = time.perf_counter_ns() if _prof else 0
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1027,6 +1082,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
         )
+        _t_alloc1 = time.perf_counter_ns() if _prof else 0
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -1055,6 +1111,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
             )
+        _t_draft0 = time.perf_counter_ns() if _prof else 0
+        if _prof:
+            _ev_d0 = torch.cuda.Event(enable_timing=True)
+            _ev_d1 = torch.cuda.Event(enable_timing=True)
+            _ev_v0 = torch.cuda.Event(enable_timing=True)
+            _ev_v1 = torch.cuda.Event(enable_timing=True)
+            _ev_p1 = torch.cuda.Event(enable_timing=True)
+            _ev_d0.record()
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1066,12 +1130,26 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        if _prof:
+            _ev_d1.record()
+        _t_draft1 = time.perf_counter_ns() if _prof else 0
         if self._verify_inputs_ready is not None:
-            self._stage_target_verify_metadata(
-                batch=batch,
-                verify_window=verify_window,
-                seq_lens_cpu=window_seq_lens_cpu,
+            # Under attention DP, early verify metadata staging is only valid for
+            # unpadded steps (every rank at the exact same bs == max(global_num_tokens)),
+            # because `stage_verify_metadata_early` writes unpadded `bs` into the target
+            # runner's slots whereas mixed-load steps replay the padded `max(global_num_tokens)`
+            # graph bucket.
+            _can_stage_early = (
+                not get_parallel().attn_dp_enabled
+                or batch.global_num_tokens is None
+                or (bs == max(batch.global_num_tokens))
             )
+            if _can_stage_early:
+                self._stage_target_verify_metadata(
+                    batch=batch,
+                    verify_window=verify_window,
+                    seq_lens_cpu=window_seq_lens_cpu,
+                )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
@@ -1117,6 +1195,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # the cuda graph off its own buffers, where the mask below never lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
+            and not self._verify_executor.verify_epilogue.record_io_only
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
@@ -1142,6 +1221,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        _t_verify0 = time.perf_counter_ns() if _prof else 0
+        if _prof:
+            _ev_v0.record()
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1169,6 +1251,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                 )
                 hidden_strided = None
+        if _prof:
+            _ev_v1.record()
+        _t_verify1 = time.perf_counter_ns() if _prof else 0
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         if batch.has_grammar:
@@ -1214,7 +1299,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs, simulate_bonus_sampling_info.temperatures[:bs]
                 )
             region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=target_logits
+                bs=bs,
+                target_logits=target_logits,
+                target_hidden=logits_output.hidden_states,
+                graph_bs_override=(
+                    max(batch.global_num_tokens)
+                    if get_parallel().attn_dp_enabled
+                    and batch.global_num_tokens is not None
+                    else None
+                ),
             )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
@@ -1349,6 +1442,41 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
+        if _prof:
+            _ev_p1.record()
+            _t_end = time.perf_counter_ns()
+            # Keep pending event tuple to read back asynchronously on next step (zero extra sync!)
+            prev_evs = getattr(self, "_t53_prev_gpu_evs", None)
+            gpu_fields = {}
+            if prev_evs is not None and prev_evs[4].query():
+                gpu_fields = {
+                    "prev_bs": prev_evs[5],
+                    "prev_draft_gpu_ms": round(prev_evs[0].elapsed_time(prev_evs[1]), 3),
+                    "prev_mid_gpu_ms": round(prev_evs[1].elapsed_time(prev_evs[2]), 3),
+                    "prev_verify_gpu_ms": round(prev_evs[2].elapsed_time(prev_evs[3]), 3),
+                    "prev_post_gpu_ms": round(prev_evs[3].elapsed_time(prev_evs[4]), 3),
+                }
+            self._t53_prev_gpu_evs = (_ev_d0, _ev_d1, _ev_v0, _ev_v1, _ev_p1, bs)
+            from sglang.srt.managers.scheduler_components.dp_attn import (
+                _t53_profile_emit,
+            )
+
+            _t53_profile_emit(
+                "dspark_decode_step",
+                bs=bs,
+                alloc_us=round((_t_alloc1 - _t_alloc0) / 1e3, 2),
+                pre_draft_us=round((_t_draft0 - _t_alloc1) / 1e3, 2),
+                draft_host_us=round((_t_draft1 - _t_draft0) / 1e3, 2),
+                mid_us=round((_t_verify0 - _t_draft1) / 1e3, 2),
+                verify_host_us=round((_t_verify1 - _t_verify0) / 1e3, 2),
+                post_verify_host_us=round((_t_end - _t_verify1) / 1e3, 2),
+                total_dspark_host_us=round((_t_end - _t_alloc0) / 1e3, 2),
+                graph_accept=bool(graph_accept),
+                engram_in_graph=bool(engram_in_graph),
+                folded_commit=bool(folded_commit),
+                relay_in_graph=relay is not None,
+                **gpu_fields,
+            )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.out_tokens.reshape(-1),

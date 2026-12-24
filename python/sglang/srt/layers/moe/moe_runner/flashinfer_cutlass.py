@@ -519,6 +519,44 @@ def _run_flashinfer_cutlass(
 
                 if flashinfer.__version__ == "0.7.4":
                     profile = [14, 31]
+        if (
+            profile is None
+            and runner_config.moe_ep_size == 4
+            and runner_config.moe_tp_size == 1
+            and runner_config.is_gated
+            and not enable_alltoall
+            and quant_info.w13_weight.shape == (96, 4608, 2560)
+            and quant_info.w2_weight.shape == (96, 5120, 1152)
+            and get_disagg().disaggregation_mode == "prefill"
+            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+            and is_sm120()
+            and not _flashinfer_autotune_active()
+            and os.getenv("SGLANG_PREFILL_SM120_EP4_CUTLASS_TACTIC", "0").lower()
+            in ("1", "true")
+        ):
+            import flashinfer
+
+            if flashinfer.__version__ == "0.7.4":
+                # Empirically swept bit-exact (max_diff=0.0) FlashInfer 0.7.4
+                # SM120 CUTLASS NVFP4 MoE tactics for DSv4.1f EP=4 (96 exp):
+                #   M <= 1024 (tail L20..39 / hot): [12, 29] (-6.6% vs default)
+                #   1024 < M <= 20480 (c8K / c16K): [14, 30] (-9.7%..-11.1%)
+                #   M > 20480 (c24K / c32K):        [14, 31] (-4.3%..-6.5%)
+                spec = os.getenv("SGLANG_PREFILL_SM120_EP4_CUTLASS_TACTIC_SPEC", "")
+                if spec:
+                    buckets = [
+                        [int(v) for v in part.split(",")]
+                        for part in spec.split(":")
+                    ]
+                else:
+                    buckets = [[12, 29], [14, 30], [14, 31]]
+                m_rows = x.shape[0]
+                if m_rows <= 1024:
+                    profile = buckets[0]
+                elif m_rows <= 20480:
+                    profile = buckets[min(1, len(buckets) - 1)]
+                else:
+                    profile = buckets[min(2, len(buckets) - 1)]
     output = flashinfer_cutlass_fused_moe(
         **({"profile_ids": profile} if profile is not None else {}),
         output=output,

@@ -37,6 +37,7 @@ _ALLOWED_MODES = ("", "0", "off", "false", "resmx", "w", "wa")
 _lib = None
 _lib_has_fast_add = False
 _lib_has_wave4 = False
+_lib_has_shared_clamp = False
 _SCRATCH_CACHE: Dict[Tuple[int, int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 _target_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
 _draft_active_layers: Dict[str, Set[int]] = {"wq_b": set(), "wo_b": set()}
@@ -48,6 +49,10 @@ _installed_shared = False
 
 def wave4_fused_enabled() -> bool:
     return os.environ.get("AX41_WAVE4_FUSE", "0") == "1"
+
+
+def shared_f3_clamp_enabled() -> bool:
+    return os.environ.get("AX41_SHARED_F3_CLAMP", "0") == "1"
 
 
 def wave4_mhc_resmx_enabled() -> bool:
@@ -177,7 +182,7 @@ def is_draft_layer_nvfp4(layer_id: int, proj: str) -> bool:
 
 
 def _load_lib():
-    global _lib, _lib_has_fast_add, _lib_has_wave4
+    global _lib, _lib_has_fast_add, _lib_has_wave4, _lib_has_shared_clamp
     if _lib is not None:
         return _lib
     so_path = os.environ.get("AX41_PROJ_FLEX_SO", "")
@@ -206,6 +211,9 @@ def _load_lib():
         lib.proj_fused_resmx_q_norm_rope.argtypes = [C.c_void_p] * 4 + [C.c_int] * 5 + [C.c_float, C.c_void_p]
         lib.proj_fused_qnorm_resmx_pack_1280.argtypes = [C.c_void_p] * 6 + [C.c_int, C.c_int, C.c_float, C.c_int, C.c_void_p]
         lib.proj_fused_shared_resmx_swiglu_pack_2304.argtypes = [C.c_void_p] * 4 + [C.c_int, C.c_void_p]
+    _lib_has_shared_clamp = hasattr(lib, "proj_fused_shared_resmx_swiglu_clamp_pack_2304")
+    if _lib_has_shared_clamp:
+        lib.proj_fused_shared_resmx_swiglu_clamp_pack_2304.argtypes = [C.c_void_p] * 4 + [C.c_int, C.c_float, C.c_void_p]
     _lib = lib
     return lib
 
@@ -278,23 +286,37 @@ def fused_shared_resmx_forward(
     q_dn,
     backend: str,
     defer_down_add: bool = False,
+    swiglu_limit: float | None = None,
 ):
-    """Wave 4 F3: gate_up(resmx 2M) -> fused(resmx_add + silu_and_mul + resmx_pack 2304) -> down_proj(resmx 2M)."""
+    """Wave 4 F3 (+ T54 clamp): gate_up(resmx 2M) -> fused(resmx_add + silu_and_mul[_clamp] + resmx_pack 2304) -> down_proj(resmx 2M)."""
     lib = _load_lib()
     m = x.shape[0]
     a_gu, s_gu = _pack_flex(x.contiguous(), q_gu.a_mul, 2)
     y_gu_2m = q_gu._gemm(a_gu, s_gu, q_gu.weight, q_gu.scales, backend=backend)
     a_dn, s_dn = _get_resmx_scratch(x.device, m, 2304)
-    rc = lib.proj_fused_shared_resmx_swiglu_pack_2304(
-        y_gu_2m.data_ptr(),
-        q_dn.a_mul.data_ptr(),
-        a_dn.data_ptr(),
-        s_dn.data_ptr(),
-        m,
-        torch.cuda.current_stream().cuda_stream,
-    )
-    if rc:
-        raise RuntimeError(f"proj_fused_shared_resmx_swiglu_pack_2304 failed with CUDA error {rc}")
+    if swiglu_limit is not None:
+        rc = lib.proj_fused_shared_resmx_swiglu_clamp_pack_2304(
+            y_gu_2m.data_ptr(),
+            q_dn.a_mul.data_ptr(),
+            a_dn.data_ptr(),
+            s_dn.data_ptr(),
+            m,
+            float(swiglu_limit),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if rc:
+            raise RuntimeError(f"proj_fused_shared_resmx_swiglu_clamp_pack_2304 failed with CUDA error {rc}")
+    else:
+        rc = lib.proj_fused_shared_resmx_swiglu_pack_2304(
+            y_gu_2m.data_ptr(),
+            q_dn.a_mul.data_ptr(),
+            a_dn.data_ptr(),
+            s_dn.data_ptr(),
+            m,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if rc:
+            raise RuntimeError(f"proj_fused_shared_resmx_swiglu_pack_2304 failed with CUDA error {rc}")
     y_dn_2m = q_dn._gemm(a_dn, s_dn, q_dn.weight, q_dn.scales, backend=backend)
     if defer_down_add:
         return Resmx2MOutput(y_dn_2m, m)
@@ -437,11 +459,13 @@ def _wrap_shared_mlp(mlp_mod, q_gu, q_dn, method: str, backend: str, valid_rows:
     orig_mlp_fwd = mlp_mod.forward
 
     def forward(x, forward_batch=None, gemm_output_zero_allocator=None, gateup_pre_quant=None):
+        lim = getattr(mlp_mod, "swiglu_limit", None)
+        lim_ok = (lim is None) or (shared_f3_clamp_enabled() and _load_lib() is not None and _lib_has_shared_clamp)
         if (
             wave4_fused_enabled()
             and method == "resmx"
             and gateup_pre_quant is None
-            and getattr(mlp_mod, "swiglu_limit", None) is None
+            and lim_ok
             and torch.is_tensor(x)
             and x.ndim == 2
             and x.dtype == torch.bfloat16
@@ -449,7 +473,12 @@ def _wrap_shared_mlp(mlp_mod, q_gu, q_dn, method: str, backend: str, valid_rows:
             and _proj_flex_fast_enabled()
         ):
             return fused_shared_resmx_forward(
-                x, q_gu, q_dn, backend, defer_down_add=wave4_mhc_resmx_enabled()
+                x,
+                q_gu,
+                q_dn,
+                backend,
+                defer_down_add=wave4_mhc_resmx_enabled(),
+                swiglu_limit=float(lim) if lim is not None else None,
             )
         return orig_mlp_fwd(
             x,

@@ -1662,6 +1662,13 @@ class Engram(nn.Module):
     cp_early_lookup = os.getenv("SGLANG_EXPERIMENT_CP2_ENGRAM_ASYNC") == "1"
     _lookup_stream = None
 
+    @staticmethod
+    def cp_engram_async_enabled() -> bool:
+        return os.getenv("SGLANG_PREFILL_CP_ENGRAM_ASYNC", "0").lower() in (
+            "1",
+            "true",
+        )
+
     def prefetch_rows(
         self, hash_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> Optional[tuple[torch.Tensor, torch.cuda.Event]]:
@@ -1682,7 +1689,12 @@ class Engram(nn.Module):
             props = torch.cuda.get_device_properties(hash_ids.device)
             if (props.major, props.minor) != (12, 0):
                 return None
-            self._lookup_ctas = max(1, props.multi_processor_count // 8)
+            cta_override = int(os.getenv("SGLANG_PREFILL_CP_ENGRAM_CTAS", "0") or "0")
+            self._lookup_ctas = (
+                max(1, cta_override)
+                if cta_override > 0
+                else max(1, props.multi_processor_count // 8)
+            )
             self._lookup_stream = torch.cuda.Stream(device=hash_ids.device)
         stream = self._lookup_stream
         stream.wait_stream(torch.cuda.current_stream(hash_ids.device))

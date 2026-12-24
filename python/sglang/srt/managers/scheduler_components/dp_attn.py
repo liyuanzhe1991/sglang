@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
@@ -11,6 +12,11 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+    decode_i64_row,
+    encode_i64_row,
+    get_shm_exchange,
+)
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
@@ -67,6 +73,49 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 DRAIN_STATE_NO_LISTENER = 8
 
 
+def _dp_attn_shm_sync_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_DP_ATTN_SHM_SYNC", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _t53_step_profile_enabled() -> bool:
+    return os.environ.get("SGLANG_T53_STEP_PROFILE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+_T53_PROFILE_FILE = None
+
+
+def _t53_profile_emit(event: str, **fields) -> None:
+    global _T53_PROFILE_FILE
+    if not _t53_step_profile_enabled():
+        return
+    try:
+        if get_parallel().tp_rank != 0:
+            return
+    except Exception:
+        return
+    log_dir = os.environ.get("LOG_DIR")
+    if not log_dir:
+        return
+    if _T53_PROFILE_FILE is None:
+        _T53_PROFILE_FILE = open(
+            os.path.join(log_dir, "t53_step_profile_r0.jsonl"), "a", buffering=1
+        )
+    import json
+
+    rec = {"ev": event, "ts_ns": time.perf_counter_ns(), **fields}
+    _T53_PROFILE_FILE.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
 def exchange_sync_rows(
     global_flat: torch.Tensor,
     local_row: torch.Tensor,
@@ -75,11 +124,45 @@ def exchange_sync_rows(
     """Fill ``global_flat`` with every rank's ``local_row`` in group-rank order,
     like ``all_gather_single``. On gloo the all-gather is a ring of world_size - 1
     serial hops; gather + broadcast is one hop plus a log-depth tree. At two
-    ranks the ring is the single hop, so it stays."""
+    ranks the ring is the single hop, so it stays.
+
+    When ``SGLANG_OPT_DP_ATTN_SHM_SYNC=1``, CPU int64 rows use
+    ``ShmTagExchange`` / ``HierTagExchange`` (intra-node POSIX /dev/shm +
+    single TCP swap between the two host leaders) with exact lossless signed
+    64-bit encoding.
+    """
     world_size = torch.distributed.get_world_size(group)
     if local_row.device.type != "cpu" or world_size <= 2:
         all_gather_single(global_flat, local_row, group=group)
         return
+    if _dp_attn_shm_sync_enabled() and local_row.dtype == torch.int64:
+        row_width = int(local_row.numel())
+        encoded_width = row_width * 2
+        exchange = get_shm_exchange(
+            group=group,
+            kind=f"dpmlp{row_width}",
+            multihost=True,
+            width=encoded_width,
+            enabled_override=True,
+            multihost_override=True,
+            leader_tcp=True,
+        )
+        if exchange is not None:
+            t0 = time.perf_counter_ns() if _t53_step_profile_enabled() else 0
+            encoded_local = encode_i64_row(local_row.tolist())
+            gathered = exchange.allgather(encoded_local)
+            decoded_rows = [decode_i64_row(row) for row in gathered]
+            global_flat.view(world_size, row_width).copy_(
+                torch.tensor(decoded_rows, dtype=torch.int64)
+            )
+            if t0:
+                _t53_profile_emit(
+                    "exchange_sync_rows",
+                    backend="shm",
+                    dur_us=round((time.perf_counter_ns() - t0) / 1e3, 2),
+                )
+            return
+    t0 = time.perf_counter_ns() if _t53_step_profile_enabled() else 0
     root = torch.distributed.get_global_rank(group, 0)
     rows = global_flat.view(world_size, local_row.numel())
     if torch.distributed.get_rank(group) == 0:
@@ -89,6 +172,12 @@ def exchange_sync_rows(
     else:
         torch.distributed.gather(local_row, dst=root, group=group)
     torch.distributed.broadcast(global_flat, src=root, group=group)
+    if t0:
+        _t53_profile_emit(
+            "exchange_sync_rows",
+            backend="gloo",
+            dur_us=round((time.perf_counter_ns() - t0) / 1e3, 2),
+        )
 
 
 def _spec_input_cuda_graph_compatible(

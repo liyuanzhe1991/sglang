@@ -606,11 +606,16 @@ class DsparkVerifyEpilogue:
         accept_tail_max_bs: int = 0,
         deferred_draft_kv: Optional[DeferredDraftKVStore] = None,
         post_fold: bool = False,
+        record_io_only: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
+        # Standalone DP mode: capture_hook records StaticVerifyIO addresses and
+        # initializes FutureRelayBuffers at warmup without embedding the greedy
+        # epilogue inside every dplocal/head_tp4 target-verify CUDA graph variant.
+        self.record_io_only = bool(record_io_only)
         self.future_relay: Optional[FutureRelayBuffers] = None
         # SGLANG_DSPARK_DEFER_CONTEXT_KV: static graphs join its forked projection and
         # stage its stores; the next draft forward runs them.
@@ -736,6 +741,19 @@ class DsparkVerifyEpilogue:
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
+        # Under DP mixed-load (dplocal), head_tp4.extra captures idle_* / empty
+        # target-verify variants AFTER the active ones! Recording io only for
+        # non-idle captures guarantees static_io[bs] always points to the active
+        # target graph's exact static output buffers (next_token_logits_buffer
+        # and aux_hidden_states_buffer).
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing and self.record_io_only:
+            from sglang.srt.models import dplocal
+
+            if dplocal.capturing and str(dplocal.capturing).startswith("idle_"):
+                return
         io = StaticVerifyIO(
             candidates=forward_batch.input_ids.view(bs, self.stride),
             logits=out.next_token_logits,
@@ -745,11 +763,12 @@ class DsparkVerifyEpilogue:
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
         )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
         if capturing:
             self.static_io[bs] = io
+        if self.record_io_only:
+            if not capturing and self._post_fold and self.future_relay is None:
+                self._ensure_future_relay(io.req_pool_indices.device)
+            return
         committed_engram = self.run_static(
             io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
         )
@@ -929,20 +948,25 @@ class DsparkVerifyEpilogue:
         )
         return True
 
+    def _ensure_future_relay(self, device) -> None:
+        if self.commit_ctx is None or self.future_relay is not None:
+            return
+        assert not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ), "the future relay is built at a warmup, before capture"
+        self.future_relay = FutureRelayBuffers(
+            req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+            device=device,
+        )
+        offer_future_relay_buffers(self.future_relay)
+
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
         the host afterwards. Padded rows index slot 0, every pool's dummy row."""
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
-            self.future_relay = FutureRelayBuffers(
-                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
-                device=req_pool_indices.device,
-            )
-            offer_future_relay_buffers(self.future_relay)
+            self._ensure_future_relay(req_pool_indices.device)
         rows = req_pool_indices[:bs].to(torch.int64)
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]

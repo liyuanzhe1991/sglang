@@ -228,6 +228,11 @@ class SchedulerRequestReceiver:
                 get_parallel().enable_dp_attention_local_control_broadcast
                 or get_exec().moe.is_ep_scale_joiner
             )
+            _prof_ctrl = (
+                get_parallel().tp_rank == 0
+                and __import__("os").environ.get("SGLANG_T53_STEP_PROFILE", "0") == "1"
+            )
+            _t_ctrl = time.perf_counter_ns() if _prof_ctrl else 0
             if _local_ctrl:
                 control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs)
             elif get_parallel().tp_size != 1:
@@ -237,6 +242,16 @@ class SchedulerRequestReceiver:
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
+                )
+            if _t_ctrl:
+                from sglang.srt.managers.scheduler_components.dp_attn import (
+                    _t53_profile_emit,
+                )
+
+                _t53_profile_emit(
+                    "ctrl_bcast",
+                    local=_local_ctrl,
+                    dur_us=round((time.perf_counter_ns() - _t_ctrl) / 1e3, 2),
                 )
             recv_reqs = work_reqs + control_reqs
         else:

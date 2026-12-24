@@ -45,6 +45,7 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_w8a16_small_batch,
 )
 from sglang.kernels.ops.gemm.dsv4_wo_a_prefill_mxfp8 import (
+    can_run_prefill_mxfp8_wo_a_fused_invrope,
     pack_prefill_mxfp8_wo_a,
     prefill_sm120_wo_a_mxfp8_enabled,
     run_prefill_mxfp8_wo_a,
@@ -223,6 +224,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_mm,
@@ -572,6 +574,8 @@ def _apply_wo_a_bf16_matmul(
     emit_fp8: bool = False,
     wo_a_fp8_pack: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     wo_a_prefill_mxfp8_pack: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    wo_a_prefill_freqs_cis: Optional[torch.Tensor] = None,
+    wo_a_prefill_positions: Optional[torch.Tensor] = None,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -585,7 +589,12 @@ def _apply_wo_a_bf16_matmul(
         and _is_cuda
         and get_platform().is_sm120
     ):
-        y_mx = run_prefill_mxfp8_wo_a(o, wo_a_prefill_mxfp8_pack)
+        y_mx = run_prefill_mxfp8_wo_a(
+            o,
+            wo_a_prefill_mxfp8_pack,
+            freqs_cis=wo_a_prefill_freqs_cis,
+            positions=wo_a_prefill_positions,
+        )
         if y_mx is not None:
             return y_mx
     use_w8_fused = fuse_mxfp8_quant and _sm120_wo_a_fuse_mxfp8_enabled()
@@ -3266,6 +3275,30 @@ class MQALayer(MqaAttentionBase):
                 and o.dtype == torch.bfloat16
             )
 
+            wo_a_prefill_pack = getattr(self, "_wo_a_prefill_mxfp8_pack", None)
+            fuse_prefill_mxfp8_invrope = (
+                _is_cuda
+                and get_platform().is_sm120
+                and self.is_dsv41
+                and inv_rope is None
+                and not fuse_rope_wo_a
+                and not fuse_rope_quant
+                and not self.use_npu_arch35_mxfp8_wo_a
+                and not self.wo_a_fp8
+                and getattr(self.wo_a, "weight", None) is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not forward_batch.forward_mode.is_decode()
+                and not forward_batch.forward_mode.is_target_verify()
+                and can_run_prefill_mxfp8_wo_a_fused_invrope(
+                    o,
+                    self.n_local_groups,
+                    wo_a_prefill_pack,
+                    self.qk_rope_head_dim,
+                    self.freqs_cis,
+                    positions,
+                )
+            )
+
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -3277,7 +3310,12 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
+            elif (
+                inv_rope is None
+                and not fuse_rope_wo_a
+                and not fuse_rope_quant
+                and not fuse_prefill_mxfp8_invrope
+            ):
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
@@ -3386,8 +3424,12 @@ class MQALayer(MqaAttentionBase):
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                             wo_a_fp8_pack=getattr(self, "_wo_a_fp8_pack", None),
-                            wo_a_prefill_mxfp8_pack=getattr(
-                                self, "_wo_a_prefill_mxfp8_pack", None
+                            wo_a_prefill_mxfp8_pack=wo_a_prefill_pack,
+                            wo_a_prefill_freqs_cis=(
+                                self.freqs_cis if fuse_prefill_mxfp8_invrope else None
+                            ),
+                            wo_a_prefill_positions=(
+                                positions if fuse_prefill_mxfp8_invrope else None
                             ),
                         )
                 else:
@@ -4190,10 +4232,20 @@ class DeepseekV4Model(nn.Module):
                 if quant_config is not None and quant_config.get_name() == "expert_pack"
                 else None
             )
+            replicate_cp_embed = (
+                os.getenv("SGLANG_PREFILL_CP_REPLICATE_EMBED", "0").lower()
+                in ("1", "true")
+                and get_disagg().disaggregation_mode == "prefill"
+                and get_parallel().attn_cp_size > 1
+            )
+            if replicate_cp_embed and get_parallel().tp_rank == 0:
+                logger.info(
+                    "Enabled Prefill CP replicated embed_tokens (SGLANG_PREFILL_CP_REPLICATE_EMBED=1, skipping TP AllReduce)"
+                )
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
-                enable_tp=not is_dp_attention_enabled(),
+                enable_tp=(not is_dp_attention_enabled()) and (not replicate_cp_embed),
                 quant_config=embedding_quant_config,
                 prefix=add_prefix("embed_tokens", prefix),
             )
@@ -4283,11 +4335,13 @@ class DeepseekV4Model(nn.Module):
             ) = make_hc_head_params(hc_mult, config.hidden_size)
         self.engram_hasher = None
         self._cp_early_layer = None
+        self._cp_engram_layers: List[int] = []
         if self.engram_layout is not None:
             local = [
                 i for i in self.engram_layout.layer_ids
                 if self.start_layer <= i < self.end_layer
             ]
+            self._cp_engram_layers = local
             if len(local) == 1:
                 self._cp_early_layer = local[0]
             self.engram_hasher = EngramHasher.from_config(
@@ -4466,7 +4520,23 @@ class DeepseekV4Model(nn.Module):
                     hash_ids = torch.cat(
                         [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
                     )
-                if (
+                cp_engram_async_v6 = (
+                    _is_cuda
+                    and Engram.cp_engram_async_enabled()
+                    and bool(self._cp_engram_layers)
+                    and parallel.attn_cp_size >= 2
+                    and parallel.attn_tp_size == parallel.attn_dp_size == 1
+                )
+                if cp_engram_async_v6:
+                    l0 = self._cp_engram_layers[0]
+                    if l0 > self.start_layer and (
+                        self.late_layer_start is None or l0 < self.late_layer_start
+                    ):
+                        early = self.layers[l0].engram
+                        prefetched = early.prefetch_rows(
+                            hash_ids[:, early.layer_hash_index], forward_batch
+                        )
+                elif (
                     _is_cuda
                     and Engram.cp_early_lookup
                     and self._cp_early_layer is not None
@@ -4708,6 +4778,22 @@ class DeepseekV4Model(nn.Module):
                     prefetched=prefetched,
                 )
                 prefetched = None
+                if (
+                    _is_cuda
+                    and cp_extend
+                    and Engram.cp_engram_async_enabled()
+                    and len(self._cp_engram_layers) > 1
+                ):
+                    for l_next in self._cp_engram_layers:
+                        if l_next > i and (
+                            self.late_layer_start is None
+                            or l_next < self.late_layer_start
+                        ):
+                            nxt = self.layers[l_next].engram
+                            prefetched = nxt.prefetch_rows(
+                                hash_ids[:, nxt.layer_hash_index], forward_batch
+                            )
+                            break
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

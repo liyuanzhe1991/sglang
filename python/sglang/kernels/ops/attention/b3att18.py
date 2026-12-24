@@ -15,11 +15,16 @@ BS5_ENABLED = ENABLED and os.environ.get("AX41_BS5_ENABLE", "0") == "1" and os.e
 BS4_ENABLED = ENABLED and (os.environ.get("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLED) and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
 BS4_CPB = int(os.environ.get("AX41_BS4_MLA_CPB", "7"))
 BS5_CPB = int(os.environ.get("AX41_BS5_MLA_CPB", "8"))
+MIXED_SUBLOCAL = MIXED_ENABLED and os.environ.get("AX41_MIXED_CPB_SUBLOCAL", "0") == "1"
+SUBLOCAL_CPB_M30 = int(os.environ.get("AX41_SUBLOCAL_CPB_M30", "6"))
+SUBLOCAL_CPB_M24 = int(os.environ.get("AX41_SUBLOCAL_CPB_M24", "5"))
+SUBLOCAL_CPB_M18 = int(os.environ.get("AX41_SUBLOCAL_CPB_M18", "3"))
 ALLOWED_SIZES = (3, 4, 5) if BS5_ENABLED else ((3, 4) if BS4_ENABLED else (3,))
 ALLOWED_ROWS = (18, 24, 30) if BS5_ENABLED else ((18, 24) if BS4_ENABLED else (18,))
 
 # Active only during capture of M18 CPB5 target graph variants.
 capturing_cpb5 = False
+capturing_cpb_override = 0
 
 # Map (base_variant_label, attention_variant) -> cpb5_variant_label for M18 full graphs.
 # Only used when ENABLED=True.
@@ -268,6 +273,36 @@ def eligible(
     )
 
 
+def sublocal_cpb_for(size: int, base_name: str) -> int:
+    """Return optimal chunks_per_block for sub-local mixed target graphs when AX41_MIXED_CPB_SUBLOCAL=1.
+
+    In mixed-load steps (e.g. mix64 size=5, mix48 size=4, mix32 size=3), non-idle ranks with
+    local < size (or head < size) still replay a padded size*6 MLA graph whose padded rows have
+    topk_length=0. FlashInfer's default CPB heuristic keys off padded M (e.g. M=30 -> CPB=10,
+    89 us/L) instead of active rows, causing sub-local ranks to run SLOWER than full ranks!
+    For BS4 (size=4) direct_bs3/bs3 (head=3, local<=3) and BS5 (size=5) direct_bs4/bs4 (head=4,
+    local<=4), or direct_group/group when local < size, using a calibrated CPB cuts MLA latency
+    from ~89 us/L down to ~55-70 us/L (-0.70 to -1.25 ms / 38L) with 0 bit diffs (exact softmax
+    algebra; all valid rows have topk_length=128 + extra_topk_length=512, padded rows have 0).
+    """
+    if not MIXED_SUBLOCAL:
+        return 0
+    if base_name.startswith("idle_"):
+        return 0
+    if size == 5:
+        if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):
+            return SUBLOCAL_CPB_M24  # <=18 active rows -> CPB=5 (~55 us/L vs 88 us/L)
+        if base_name in ("direct_bs4", "bs4", "direct_group", "group"):
+            return SUBLOCAL_CPB_M30  # <=24 active rows -> CPB=6 (~70 us/L vs 89 us/L)
+    elif size == 4:
+        if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1", "direct_group", "group"):
+            return SUBLOCAL_CPB_M24  # <=18 active rows -> CPB=5 (~55 us/L vs 60 us/L)
+    elif size == 3:
+        if base_name in ("direct_bs2", "bs2", "direct_bs1", "bs1", "direct_group", "group"):
+            return SUBLOCAL_CPB_M18  # <=12 active rows -> CPB=3 (~47 us/L vs 80 us/L)
+    return 0
+
+
 def dispatch(
     q,
     cache,
@@ -352,7 +387,9 @@ def dispatch(
         )
     ):
         return original()
-    cpb = BS5_CPB if q.shape[0] == 30 else (BS4_CPB if q.shape[0] == 24 else 5)
+    cpb = capturing_cpb_override if capturing_cpb_override > 0 else (
+        BS5_CPB if q.shape[0] == 30 else (BS4_CPB if q.shape[0] == 24 else 5)
+    )
     fi.sparse_mla_sm120_decode_dsv4(
         q,
         cache,

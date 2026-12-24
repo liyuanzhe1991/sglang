@@ -2259,12 +2259,17 @@ def _maybe_b12x_tile64_mxfp8(
     if m > 32 or (k & 127) != 0 or (n & 63) != 0:
         return None
     tmn = None
-    if n == 5120 and k == 8192:  # wo_b: N=5120 -> 80 CTAs instead of 40
-        tmn = (16, 64) if m <= 16 else (32, 64)
+    if n == 5120 and k == 8192:  # wo_b: N=5120
+        if os.environ.get("AX41_B12X_DECODE_TILES_V6", "0") == "1":
+            tmn = (16, 128) if m <= 16 else (32, 128)
+        else:
+            tmn = (16, 64) if m <= 16 else (32, 64)
     elif mode in ("1", "true", "on", "wob_wqb", "all") and n == 32768 and k == 1280:  # wq_b
         tmn = (16, 64) if m <= 16 else (32, 128)
     elif mode in ("1", "true", "on", "all") and n <= 4096 and k == 5120:  # wqkv_a / narrow
-        if os.environ.get("AX41_WQKV_TILE16", "0") == "1":
+        if os.environ.get("AX41_B12X_DECODE_TILES_V6", "0") == "1":
+            tmn = (16, 64) if m <= 16 else (32, 64)
+        elif os.environ.get("AX41_WQKV_TILE16", "0") == "1":
             tmn = (16, 64)
         else:
             tmn = (16, 64) if m <= 16 else (32, 64)

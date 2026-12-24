@@ -65,6 +65,10 @@ FLAGS = (
     os.getenv("AX41_WOA_V5", "0"),
     os.getenv("SGLANG_SM120_WOA_R_PER_CTA", ""),
     os.getenv("SGLANG_DP_LM_HEAD_LOCAL_TP", "0"),
+    os.getenv("AX41_MHC_BF16_MMA", "0"),
+    os.getenv("AX41_MIXED_CPB_SUBLOCAL", "0"),
+    os.getenv("AX41_B12X_DECODE_TILES_V6", "0"),
+    os.getenv("AX41_SHARED_F3_CLAMP", "0"),
 )
 
 SIZES = (1, 2, 3, 4, 5) if BS5_ENABLE else ((1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3))
@@ -342,6 +346,12 @@ def extra(head, runner, key, run_once, hook, n):
             head.capture_rows = n
             head.called.clear()
             b3att18.capturing_cpb5 = is_cpb5
+            b3att18.capturing_cpb_override = 0
+            if role == "target" and not is_cpb5 and b3att18.MIXED_SUBLOCAL:
+                sub_cpb = b3att18.sublocal_cpb_for(key.size, base_name)
+                if sub_cpb > 0:
+                    b3att18.capturing_cpb5 = True
+                    b3att18.capturing_cpb_override = sub_cpb
             decodeproj.begin("single_swa256" if role == "target" else "head_single")
             scoring._DIRECT_C1 = base_name.startswith("direct_")
             scoring._C1_COMPACT = COMPACT and scoring._DIRECT_C1
@@ -415,6 +425,7 @@ def extra(head, runner, key, run_once, hook, n):
             t11_route_probe.end_capture()
             decodeproj.begin("head_tp4")
             b3att18.capturing_cpb5 = False
+            b3att18.capturing_cpb_override = 0
             scoring._c1_trace = None
             scoring._DIRECT_C1 = False
             scoring._C1_COMPACT = False

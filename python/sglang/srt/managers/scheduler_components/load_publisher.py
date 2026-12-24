@@ -43,6 +43,7 @@ from sglang.srt.disaggregation.kv_events import (
     select_kv_publisher_dp_rank,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.network import NetworkAddress, is_zmq_endpoint_ipv6
 
 if TYPE_CHECKING:
@@ -182,12 +183,16 @@ class SchedulerLoadPublisher:
             # No scheduler shutdown hook to close() from; LINGER=0 keeps a
             # hard exit safe. (The KV-event publisher cleans up the same way.)
             atexit.register(self.close)
+            exclude_evictable = get_bool_env_var(
+                "SGLANG_PREFILL_LOAD_EXCLUDE_EVICTABLE", "false"
+            )
             logger.info(
-                "Enabled SchedulerLoadPublisher (endpoint=%s, topic=%s, rank=%d, interval=%d)",
+                "Enabled SchedulerLoadPublisher (endpoint=%s, topic=%s, rank=%d, interval=%d, exclude_evictable=%s)",
                 endpoint,
                 LOAD_TOPIC,
                 self._rank,
                 self._publish_interval,
+                exclude_evictable,
             )
         except Exception:
             # Best-effort: a bind failure must not take down startup.

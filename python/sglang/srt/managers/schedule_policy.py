@@ -190,6 +190,22 @@ def _parse_spf_deadline_seconds() -> float:
     return val if math.isfinite(val) and val > 0.0 else 0.0
 
 
+def _parse_spf_deadline_token_rate() -> float:
+    raw = os.environ.get("SGLANG_SPF_DEADLINE_TOKEN_RATE")
+    if raw is None or raw.strip() == "":
+        return _SPF_DEADLINE_TOKEN_RATE
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid SGLANG_SPF_DEADLINE_TOKEN_RATE=%r; using default %.1f.",
+            raw,
+            _SPF_DEADLINE_TOKEN_RATE,
+        )
+        return _SPF_DEADLINE_TOKEN_RATE
+    return val if math.isfinite(val) and val > 0.0 else _SPF_DEADLINE_TOKEN_RATE
+
+
 class CacheAwarePolicy(Enum):
     """Scheduling policies that are aware of the tree cache."""
 
@@ -258,6 +274,7 @@ class SchedulePolicy:
                 if math.isfinite(spf_deadline_seconds) and spf_deadline_seconds > 0.0
                 else 0.0
             )
+        self.spf_deadline_token_rate = _parse_spf_deadline_token_rate()
         if (
             self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
             and self.spf_deadline_seconds > 0.0
@@ -279,7 +296,7 @@ class SchedulePolicy:
                     "(deadline_s=%.1f, hard_wait_s=%.1f, rate_tok_s=%.1f)",
                     self.spf_deadline_seconds,
                     _SPF_DEADLINE_HARD_WAIT_SECONDS,
-                    _SPF_DEADLINE_TOKEN_RATE,
+                    self.spf_deadline_token_rate,
                 )
         self._shortest_prefill_calls = 0
         self._spf_pp_send_work: List[object] = []
@@ -705,9 +722,10 @@ class SchedulePolicy:
         if entry_time <= 0.0:
             return False
         waited_s = now - entry_time
+        rate = getattr(self, "spf_deadline_token_rate", _SPF_DEADLINE_TOKEN_RATE)
         return (
             waited_s >= _SPF_DEADLINE_HARD_WAIT_SECONDS
-            or waited_s + remaining_work / _SPF_DEADLINE_TOKEN_RATE >= deadline_s
+            or waited_s + remaining_work / rate >= deadline_s
         )
 
     @staticmethod

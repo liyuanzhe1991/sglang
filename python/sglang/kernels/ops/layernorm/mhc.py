@@ -3546,12 +3546,16 @@ def _hc_mix_deepgemm_slices(m: int) -> int:
     return _HC_MIX_COMPENSATED_SLICES // 2
 
 
+_BF16_PARTS_TO_F32_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
 def split_bf16_hc_weight(weight: torch.Tensor):
     assert weight.dtype == torch.float32 and weight.is_contiguous()
     high = weight.bfloat16()
     residual = weight - high.float()
     middle = residual.bfloat16()
     low = (residual - middle.float()).bfloat16()
+    _BF16_PARTS_TO_F32_CACHE[(high.data_ptr(), middle.data_ptr(), low.data_ptr())] = weight
     return high, middle, low
 
 
@@ -3622,6 +3626,41 @@ def hc_mix_stats_sinkhorn_bf16x3(
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
+    if (
+        decode_grid
+        and os.environ.get("AX41_MHC_BF16_MMA", "0") == "1"
+        and _sm120_fused_mhc_enabled()
+        and x.is_cuda
+        and not _is_hip
+        and m <= 64
+        and hc_mult == 4
+        and mix == 24
+        and k == 20480
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and len(weight_parts) == 3
+    ):
+        w_f32 = _BF16_PARTS_TO_F32_CACHE.get(
+            (weight_parts[0].data_ptr(), weight_parts[1].data_ptr(), weight_parts[2].data_ptr())
+        )
+        if (
+            w_f32 is not None
+            and w_f32.is_cuda
+            and w_f32.device == x.device
+            and w_f32.dtype == torch.float32
+            and w_f32.shape == (mix, k)
+            and w_f32.is_contiguous()
+        ):
+            return hc_mix_stats_sinkhorn(
+                x,
+                w_f32,
+                scale,
+                base,
+                hc_mult,
+                sinkhorn_iters,
+                rms_eps,
+                hc_eps,
+            )
     hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
     if decode_grid:
         slices = 64
