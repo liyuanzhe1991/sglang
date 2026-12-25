@@ -165,10 +165,10 @@ def _trials(m, cpu_group):
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=cpu_group)
         if vote.item():
             return (2, 3)
-    if m == 20:
+    if m in (20, 25, 35, 40):
         return (1, 2, 4)
-    if m in (24, 25, 30):
-        return (1, 2, 4) if m == 25 else (1, 2, 3, 4)
+    if m in (24, 30, 36, 42, 48):
+        return (1, 2, 3, 4)
     return (1, 3) if m in (15, 18) else (1,)
 
 
@@ -177,7 +177,11 @@ def _mm(y, shard, m, parts):
         assert y.shape == (72, H) and shard.shape == (H, N // P)
         # The cut crosses rank 2. Restore all rows before the 4 x 18 exchange.
         return torch.cat([torch.mm(y[:48], shard), torch.mm(y[48:], shard)], dim=0)
-    assert parts == 1 or (parts == 3 and m in (15, 18, 24, 30)) or (parts in (2, 4) and m in (20, 24, 25, 30))
+    assert (
+        parts == 1
+        or (parts == 3 and m in (15, 18, 24, 30, 36, 42, 48))
+        or (parts in (2, 4) and m in (20, 24, 25, 30, 35, 36, 40, 42, 48))
+    )
     assert y.shape == (P * m, H) and y.shape[0] % parts == 0
     if parts == 1:
         return torch.mm(y, shard)
@@ -191,6 +195,14 @@ def _parse_u375_grid(raw: str, name: str) -> int:
     return val
 
 
+def _target_grid_rows() -> tuple[int, ...]:
+    return tuple(6 * s for s in dplocal.FULL_SIZES)
+
+
+def _draft_grid_rows() -> tuple[int, ...]:
+    return tuple(5 * s for s in dplocal.FULL_SIZES)
+
+
 def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) -> tuple[int, bool]:
     """Return (gridcap, use_early_shared) for a captured graph.
 
@@ -198,20 +210,21 @@ def u375_grid_for(role: str, rows: int, variant: str, *, mixed: bool = False) ->
     full M12 single_swa256_32k), and enables B3/mixed/draft generalization only
     when AX41_U375_GRID_B3 or AX41_U375_GRID_DRAFT is explicitly set non-zero.
     """
+    is_idle = str(variant).startswith("idle_")
     if role == "target":
         if not mixed and variant == _C1_NARROW and rows == 12 and _u375_grid:
             return _u375_grid, _early_shared_enabled
-        target_rows = (12, 18, 24, 30) if dplocal.BS5_ENABLE else ((12, 18, 24) if dplocal.BS4_ENABLE else (12, 18))
+        target_rows = _target_grid_rows()
         if _u375_grid_b3 and rows in target_rows:
             if mixed:
-                return _u375_grid_b3, _early_shared_enabled
+                return _u375_grid_b3, (bool(_early_shared_enabled) and not is_idle)
             if variant != _SHADOW:
                 return _u375_grid_b3, _early_shared_enabled
-        if ((dplocal.BS4_ENABLE and rows == 24) or (dplocal.BS5_ENABLE and rows == 30)) and _u375_grid and variant != _SHADOW:
-            return _u375_grid, (bool(_early_shared_enabled) and not str(variant).startswith("idle_"))
+        if rows >= 24 and rows in target_rows and _u375_grid and variant != _SHADOW:
+            return _u375_grid, (bool(_early_shared_enabled) and not is_idle)
         return 0, False
     if role == "draft":
-        draft_rows = (10, 15, 20, 25) if dplocal.BS5_ENABLE else ((10, 15, 20) if dplocal.BS4_ENABLE else (10, 15))
+        draft_rows = _draft_grid_rows()
         if _u375_grid_draft and rows in draft_rows:
             return _u375_grid_draft, _early_shared_enabled
         return 0, False
@@ -229,12 +242,12 @@ def _enter_u375_grid(role: str, rows: int, grid_val: int):
         grid_buf = _state[("buffer", dfmt, 1) if dfmt == "nvfp4" else ("buffer", dfmt)]
     if (not dplocal.ENABLED or _head_exchange is None or
             torch.cuda.get_device_capability() != (12, 0) or
-            grid_buf.transport != "host_p2p" or grid_buf.world != 16 or grid_buf.shared_expert or
+            grid_buf.transport != "host_p2p" or grid_buf.world not in dplocal.allowed_worlds() or grid_buf.shared_expert or
             grid_buf.ext.grid_size(2) != 312 or torch.cuda.get_device_properties(
                 torch.cuda.current_device()).multi_processor_count != 156):
-        raise RuntimeError(f"U375 gridcap={grid_val} requires EP16 host_p2p native grid 312 ({role} M{rows})")
-    target_rows = (12, 18, 24, 30) if dplocal.BS5_ENABLE else ((12, 18, 24) if dplocal.BS4_ENABLE else (12, 18))
-    draft_rows = (10, 15, 20, 25) if dplocal.BS5_ENABLE else ((10, 15, 20) if dplocal.BS4_ENABLE else (10, 15))
+        raise RuntimeError(f"U375 gridcap={grid_val} requires EP{dplocal.allowed_worlds()} host_p2p native grid 312 ({role} M{rows})")
+    target_rows = _target_grid_rows()
+    draft_rows = _draft_grid_rows()
     if role == "target" and rows not in target_rows:
         raise RuntimeError(f"Unsupported target rows {rows} for U375 gridcap")
     if role == "draft" and rows not in draft_rows:
@@ -253,20 +266,24 @@ def init(model):
     p = get_parallel()
     if group is not None:
         return
+    allowed_w = dplocal.allowed_worlds()
     if not enabled:
-        if p.tp_size == 16 and p.pp_size == 1 and p.enable_dp_lm_head:
+        if p.tp_size in allowed_w and p.pp_size == 1 and p.enable_dp_lm_head:
             rank = dist.get_rank()
             with torch.inference_mode(False):
                 dplocal.init(sys.modules[__name__], p, model.lm_head.weight)
         return
-    assert p.attn_tp_size == 1 and p.tp_size == 16 and p.pp_size == 1 and p.enable_dp_lm_head
+    world = p.tp_size
+    assert p.attn_tp_size == 1 and world in allowed_w and p.pp_size == 1 and p.enable_dp_lm_head, (
+        f"head_tp4 requires world in {allowed_w}, got tp_size={world}"
+    )
     rank = dist.get_rank()
-    assert dist.get_world_size() == 16 and rank == p.tp_rank
+    assert dist.get_world_size() == world and rank == p.tp_rank
     with torch.inference_mode(False):
         grid_group = p.tp_group.cpu_group
-        if dist.get_backend(grid_group) != "gloo" or dist.get_process_group_ranks(grid_group) != list(range(16)):
-            raise RuntimeError("U375 grid control requires an EP16 Gloo group")
-        grids = [None] * 16
+        if dist.get_backend(grid_group) != "gloo" or dist.get_process_group_ranks(grid_group) != list(range(world)):
+            raise RuntimeError(f"U375 grid control requires an EP{world} Gloo group")
+        grids = [None] * world
         request = (
             os.getenv("AX41_U375_GRID", "0"),
             os.getenv("AX41_EARLY_SHARED", "0"),
@@ -290,7 +307,7 @@ def init(model):
         if m18_move6.ENABLED:
             from sglang.srt.layers.moe.sm120_fp4_mega import _state as _u375_state
             m18_move6.verify_startup(_u375_state["buffer", "nvfp4"], rank)
-    for start in range(0, 16, P):
+    for start in range(0, world, P):
         ranks = list(range(start, start + P))
         mesh = dist.new_group(ranks=ranks, backend="nccl", timeout=timedelta(seconds=90))
         if rank in ranks:
@@ -308,8 +325,14 @@ def init(model):
     with torch.inference_mode(False):
         gen = torch.Generator(device=w.device).manual_seed(20260707 + rank)
         cpu_group = p.tp_group.cpu_group
-        assert dist.get_backend(cpu_group) == "gloo" and dist.get_world_size(cpu_group) == 16
-        rows_list = (10, 12, 15, 18, 20, 24, 25, 30, 5, 6) if (dplocal.ENABLED and dplocal.BS5_ENABLE) else ((10, 12, 15, 18, 20, 24, 5, 6) if (dplocal.ENABLED and dplocal.BS4_ENABLE) else ((10, 12, 15, 18, 5, 6) if dplocal.ENABLED else (10, 12, 15, 18)))
+        assert dist.get_backend(cpu_group) == "gloo" and dist.get_world_size(cpu_group) == world
+        rows_list = []
+        for s in dplocal.FULL_SIZES:
+            rows_list.append(5 * s)
+            rows_list.append(6 * s)
+        if dplocal.ENABLED:
+            rows_list.extend([5, 6])
+        rows_list = tuple(dict.fromkeys(rows_list))
         for m in rows_list:
             x = torch.randn((m, H), device=w.device, dtype=w.dtype, generator=gen)
             for parts in _trials(m, cpu_group):
@@ -351,7 +374,8 @@ def _head_draft_nvfp4_active_for(role: str) -> bool:
 
 def _prepare_head_draft_nvfp4(w, cpu_group):
     global _head_draft_nvfp4_shard
-    modes = [None] * 16
+    world = dist.get_world_size(cpu_group)
+    modes = [None] * world
     dist.all_gather_object(modes, _HEAD_DRAFT_NVFP4_MODE, group=cpu_group)
     if len(set(modes)) != 1:
         raise RuntimeError(f"Inconsistent AX41_HEAD_TP4_DRAFT_NVFP4 across ranks: {modes!r}")
@@ -375,8 +399,8 @@ def _prepare_head_draft_nvfp4(w, cpu_group):
     else:
         q = orig
     backend = "cute-dsl"
-    # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, 60[, 80])
-    draft_warm_rows = (20, 40, 60, 80, 100) if dplocal.BS5_ENABLE else ((20, 40, 60, 80) if dplocal.BS4_ENABLE else (20, 40, 60))
+    # Warm up FlashInfer cute-dsl kernels for all draft TP4 row counts (20, 40, ..., 20*MAX_BS)
+    draft_warm_rows = tuple(20 * s for s in dplocal.SIZES)
     for rows in draft_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         _ = _mm_draft_nvfp4_with(dummy, q, mode, backend)
@@ -430,7 +454,8 @@ def _head_mxfp8_active_for(role: str) -> bool:
 
 def _prepare_head_mxfp8(w, cpu_group):
     global _head_mxfp8_shard
-    modes = [None] * 16
+    world = dist.get_world_size(cpu_group)
+    modes = [None] * world
     dist.all_gather_object(modes, _HEAD_MXFP8_MODE, group=cpu_group)
     if len(set(modes)) != 1:
         raise RuntimeError(f"Inconsistent AX41_HEAD_TP4_MXFP8 across ranks: {modes!r}")
@@ -450,7 +475,7 @@ def _prepare_head_mxfp8(w, cpu_group):
     ).contiguous()
     backend = "b12x"
     # Warm up FlashInfer b12x 1-shot kernels outside CUDA graph capture for all TP4 row counts
-    mxfp8_warm_rows = (20, 24, 40, 48, 60, 72, 80, 96, 100, 120) if dplocal.BS5_ENABLE else ((20, 24, 40, 48, 60, 72, 80, 96) if dplocal.BS4_ENABLE else (20, 24, 40, 48, 60, 72))
+    mxfp8_warm_rows = tuple(sorted({P * 5 * s for s in dplocal.SIZES} | {P * 6 * s for s in dplocal.SIZES}))
     for rows in mxfp8_warm_rows:
         dummy = torch.randn((rows, k_s), device=w.device, dtype=torch.bfloat16)
         hq, hsf = mxfp8_quantize(dummy, is_sf_swizzled_layout=True, alignment=32)
@@ -479,7 +504,8 @@ def _mm_mxfp8(y):
 def _prepare_head_p2p_local_tp(lm_head_mod, w, cpu_group):
     """Initialize T47 D2 intra-node CE P2P MXFP8 lm_head outside CUDA Graph capture."""
     global _head_p2p_lm_head
-    flags = [None] * 16
+    world = dist.get_world_size(cpu_group)
+    flags = [None] * world
     dist.all_gather_object(flags, _HEAD_P2P_LOCAL_TP, group=cpu_group)
     if len(set(flags)) != 1:
         raise RuntimeError(f"Inconsistent SGLANG_DP_LM_HEAD_LOCAL_TP across ranks: {flags!r}")
@@ -498,9 +524,7 @@ def _prepare_head_p2p_local_tp(lm_head_mod, w, cpu_group):
     ).contiguous()
     cache = (w_q, w_sf, "b12x")
     lm_head_mod._mxfp8_weight_cache = cache
-    warm_ms = (5, 6, 10, 12, 15, 18, 20, 24, 25, 30) if dplocal.BS5_ENABLE else (
-        (5, 6, 10, 12, 15, 18, 20, 24) if dplocal.BS4_ENABLE else (5, 6, 10, 12, 15, 18)
-    )
+    warm_ms = tuple(sorted({5 * s for s in dplocal.SIZES} | {6 * s for s in dplocal.SIZES}))
     ok_all = True
     for m in warm_ms:
         dummy = torch.zeros((m, k_full), device=w.device, dtype=torch.bfloat16)
@@ -510,7 +534,7 @@ def _prepare_head_p2p_local_tp(lm_head_mod, w, cpu_group):
         if m <= 16 and not warmup_intra_node_mxfp8_lm_head(dummy, lm_head_mod, cache, force_4g=True):
             ok_all = False
             break
-    votes = [None] * 16
+    votes = [None] * world
     dist.all_gather_object(votes, ok_all, group=cpu_group)
     if all(votes):
         _head_p2p_lm_head = (lm_head_mod, cache)
@@ -620,15 +644,8 @@ def project(x, w, role):
     if capture != role:
         return None
     m = x.shape[0]
-    allowed_m = (
-        ((5, 10, 15, 20, 25) if role == "draft" else (6, 12, 18, 24, 30))
-        if dplocal.BS5_ENABLE
-        else (
-            ((5, 10, 15, 20) if role == "draft" else (6, 12, 18, 24))
-            if dplocal.BS4_ENABLE
-            else ((5, 10, 15) if role == "draft" else (6, 12, 18))
-        )
-    )
+    w_step = 5 if role == "draft" else 6
+    allowed_m = tuple(w_step * s for s in dplocal.SIZES)
     assert m == capture_rows and m in allowed_m
     assert x.shape == (m, H) and x.dtype == w.dtype == torch.bfloat16 and w.shape == (N, H)
     full = x
@@ -761,9 +778,7 @@ def extra(runner, key, run_once, hook, n):
         variants = (*variants, _C1_NARROW)
         if key.size == (3 if has_bs3 else 2) and os.environ.get("AX41_SKIP_SHADOW", "0") != "1":
             variants = (*variants, _SHADOW)
-    if role == "target" and runner.captured_req_width == 6 and (
-        (dplocal.MLA_CPB5 and key.size == 3) or (dplocal.BS4_CPB5 and key.size == 4) or (dplocal.BS5_CPB5 and key.size == 5)
-    ):
+    if role == "target" and runner.captured_req_width == 6 and dplocal.cpb5_enabled_for_size(key.size):
         variants = (*variants, *b3att18.full_variants(key.attention_variant, _CAPTURE_C1_32K))
     for variant in variants:
         candidate = dataclasses.replace(key, variant_label=variant)
@@ -777,8 +792,9 @@ def extra(runner, key, run_once, hook, n):
             scoring._C1_WIDTH32 = is_narrow
             scoring._C1_COMPACT = dplocal.COMPACT and use_slots and variant != _SHADOW
             scoring._C1_L20_PAGED = dplocal.L20_PAGED and use_slots and variant != _SHADOW
-            scoring._C1_WRITE18 = dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24) or (dplocal.BS5_ENABLE and n == 30)) and is_narrow
-            scoring._c1_write_trace = [] if (dplocal.WRITE18 and (n == 18 or (dplocal.BS4_ENABLE and n == 24) or (dplocal.BS5_ENABLE and n == 30)) and use_slots) else None
+            write18_rows = tuple(6 * s for s in dplocal.FULL_SIZES if s >= 3)
+            scoring._C1_WRITE18 = dplocal.WRITE18 and (n in write18_rows) and is_narrow
+            scoring._c1_write_trace = [] if (dplocal.WRITE18 and (n in write18_rows) and use_slots) else None
             scoring.c1shadow.enabled = variant == _SHADOW
             scoring.c1shadow.same_width = scoring._C1_WRITE18
             b3att18.capturing_cpb5 = is_cpb5
@@ -833,7 +849,7 @@ def extra(runner, key, run_once, hook, n):
                     raise RuntimeError(f"Unexpected C1 writes for {candidate}: {scoring._c1_write_trace}")
                 _emit("c1_write18", key=str(candidate), writes=scoring._c1_write_trace)
             if is_cpb5:
-                assert role == "target" and n in ((18, 24, 30) if dplocal.BS5_CPB5 else ((18, 24) if dplocal.BS4_CPB5 else (18,)))
+                assert role == "target" and n in b3att18.ALLOWED_ROWS
                 assert (key.size, variant) not in b3att18.keys
                 b3att18.keys[(key.size, variant)] = candidate
             else:

@@ -19,7 +19,10 @@ ENABLED = os.getenv("AX41_ROUTE_PROBE") == "1"
 MAX_STEPS = int(os.getenv("AX41_ROUTE_PROBE_STEPS", "64"))
 SKIP_STEPS = int(os.getenv("AX41_ROUTE_PROBE_SKIP", "12"))
 LAYERS = 40
-MAX_ROWS = 30 if os.getenv("AX41_BS5_ENABLE", "0") == "1" else (24 if os.getenv("AX41_BS4_ENABLE", "0") == "1" else 18)
+_RAW_MAX_BS = int(os.getenv("AX41_MAX_BS", "0") or "0")
+_MAX_BS = _RAW_MAX_BS if _RAW_MAX_BS >= 3 else (5 if os.getenv("AX41_BS5_ENABLE", "0") == "1" else (4 if os.getenv("AX41_BS4_ENABLE", "0") == "1" else 3))
+MAX_ROWS = 6 * _MAX_BS
+VALID_ROWS = tuple(6 * i for i in range(1, _MAX_BS + 1))
 TOPK = 6
 
 _rank = -1
@@ -48,7 +51,7 @@ def init(rank: int, device):
 
 def begin_capture(role: str, rows: int):
     global _capturing
-    _capturing = bool(ENABLED and role == "target" and rows in (6, 12, 18, 24, 30))
+    _capturing = bool(ENABLED and role == "target" and rows in VALID_ROWS)
 
 
 def end_capture():
@@ -68,7 +71,7 @@ def record_layer(layer_id: int, topk_ids: torch.Tensor):
 
 def after_replay(role: str, state: dict, rows: int, variant: str, size: int):
     global _seen_steps, _recorded
-    if not (ENABLED and role == "target" and _history is not None and rows in (6, 12, 18, 24, 30)):
+    if not (ENABLED and role == "target" and _history is not None and rows in VALID_ROWS):
         return
     if _recorded >= MAX_STEPS:
         return

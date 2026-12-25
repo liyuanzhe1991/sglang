@@ -480,11 +480,13 @@ def _update_gather_batch(
                 batch.cpb5_ok = b3att18.choose_mixed(p, raw_votes, get_parallel().tp_rank)
     else:
         # Decide from the same all-rank metadata, before local-only count truncation.
+        _w_ok = mlp_sync_info.num_dp_ranks in dplocal.allowed_worlds()
+        _w = mlp_sync_info.num_dp_ranks
         batch.head_tp4 = bool(
-            not skip_global_metadata and mlp_sync_info.num_dp_ranks == 16
+            not skip_global_metadata and _w_ok
             and mlp_sync_info.can_run_decode_cuda_graph and mlp_sync_info.can_run_draft_cuda_graph
             and not mlp_sync_info.is_extend_in_batch and not mlp_sync_info.any_health_check
-            and mlp_sync_info.global_num_tokens in ([2]*16, [3]*16)
+            and mlp_sync_info.global_num_tokens in ([2] * _w, [3] * _w)
             and mlp_sync_info.tp0_info_cpu[:,13].min().item() > 0
             and mlp_sync_info.tp0_info_cpu[:,13].min().item() == mlp_sync_info.tp0_info_cpu[:,13].max().item()
         )

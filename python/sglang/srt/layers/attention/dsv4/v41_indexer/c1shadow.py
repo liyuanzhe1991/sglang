@@ -31,7 +31,9 @@ def score(i, q, w, table, req_to_token, lens, narrow):
     layer = i.layer_id
     assert layer in LAYERS and pending is None
     rows = narrow.shape[0]
-    assert rows in (12, 18, 24, 30)
+    _max_bs = int(os.environ.get("AX41_MAX_BS", "0") or "0")
+    _allowed = tuple(6 * s for s in range(2, (_max_bs if _max_bs >= 6 else 5) + 1))
+    assert rows in _allowed
     if layer == 20:
         data.clear()
         copies.clear()

@@ -336,6 +336,11 @@ def _get_resmx_scratch(device: torch.device, m: int, k: int) -> Tuple[torch.Tens
         return cached
     out_m = 2 * m
     pad_m = ((out_m + 127) // 128) * 128
+    # Never cache a CUDA-graph-pool-private allocation across different graph captures!
+    if torch.cuda.is_current_stream_capturing():
+        payload = torch.empty((out_m, k // 2), dtype=torch.uint8, device=device)
+        scales = torch.zeros((pad_m, k // 16), dtype=torch.float8_e4m3fn, device=device)
+        return payload, scales
     payload = torch.empty((out_m, k // 2), dtype=torch.uint8, device=device)
     # Zeroed once; split_rows_nopad writes only valid [0..2*m-1] rows and never touches padding.
     scales = torch.zeros((pad_m, k // 16), dtype=torch.float8_e4m3fn, device=device)
@@ -504,7 +509,9 @@ def install_target(model, emit_fn=None) -> dict:
         "wo_b": _parse_skip("AX41_D_WOB_SKIP", _DEFAULT_WOB_SKIP, len(model.model.layers)),
     }
     min_r = min_target_rows()
-    all_target_rows = (6, 12, 18, 24, 30) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18))
+    _raw_max_bs = int(os.environ.get("AX41_MAX_BS", "0") or "0")
+    _max_bs = _raw_max_bs if _raw_max_bs >= 3 else (5 if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else (4 if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else 3))
+    all_target_rows = tuple(6 * i for i in range(1, _max_bs + 1))
     valid_rows = tuple(r for r in all_target_rows if r >= min_r)
     assert valid_rows, f"Invalid AX41_D_PROJ_MIN_ROWS={min_r}"
 
@@ -571,7 +578,9 @@ def install_draft(draft_model, emit_fn=None) -> dict:
         return {}
     _installed_draft = True
 
-    valid_rows = (5, 10, 15, 20, 25) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((5, 10, 15, 20) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (5, 10, 15))
+    _raw_max_bs = int(os.environ.get("AX41_MAX_BS", "0") or "0")
+    _max_bs = _raw_max_bs if _raw_max_bs >= 3 else (5 if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else (4 if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else 3))
+    valid_rows = tuple(5 * i for i in range(1, _max_bs + 1))
     # Conservative amax bounds for draft 3-layer activations (no saturation)
     default_amax = {"wq_b": 24.0, "wo_b": 4.0}
     summary = {"mode": mode, "valid_rows": list(valid_rows), "stages": len(draft_model.stages), "backends": {}}
@@ -680,7 +689,9 @@ def install_target_shared(model, emit_fn=None) -> dict:
 
     skip_set = _parse_skip("AX41_D_SHARED_SKIP", "none", len(model.model.layers))
     min_r = int(os.environ.get("AX41_D_SHARED_MIN_ROWS", "6"))
-    all_target_rows = (6, 12, 18, 24, 30) if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else ((6, 12, 18, 24) if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else (6, 12, 18))
+    _raw_max_bs = int(os.environ.get("AX41_MAX_BS", "0") or "0")
+    _max_bs = _raw_max_bs if _raw_max_bs >= 3 else (5 if os.environ.get("AX41_BS5_ENABLE", "0") == "1" else (4 if os.environ.get("AX41_BS4_ENABLE", "0") == "1" else 3))
+    all_target_rows = tuple(6 * i for i in range(1, _max_bs + 1))
     valid_rows = tuple(r for r in all_target_rows if r >= min_r)
     assert valid_rows, f"Invalid AX41_D_SHARED_MIN_ROWS={min_r}"
 

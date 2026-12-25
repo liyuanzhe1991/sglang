@@ -598,6 +598,7 @@ def _apply_wo_a_bf16_matmul(
         if y_mx is not None:
             return y_mx
     use_w8_fused = fuse_mxfp8_quant and _sm120_wo_a_fuse_mxfp8_enabled()
+    _woa_max_m = 48 if int(os.environ.get("AX41_MAX_BS", "0") or "0") >= 6 else 32
     if (
         wo_a_fp8_pack is not None
         and (is_decode or is_target_verify)
@@ -605,7 +606,7 @@ def _apply_wo_a_bf16_matmul(
         and fast_path
         and _is_cuda
         and get_platform().is_blackwell
-        and 1 <= o.shape[0] <= 32
+        and 1 <= o.shape[0] <= _woa_max_m
         and wo_a.ndim == 3
         and wo_a.shape[0] in (1, 2, 4, 8)
         and wo_a.shape[1:] == (1024, 4096)

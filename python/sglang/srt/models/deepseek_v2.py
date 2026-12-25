@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from typing import (
@@ -1886,6 +1887,7 @@ class DeepseekV2MoE(nn.Module):
                 self.alt_stream.wait_stream(torch.cuda.current_stream())
             from sglang.kernels.ops.moe import sm120_router_wave4
 
+            _w4_max_m = 48 if int(os.environ.get("AX41_MAX_BS", "0") or "0") >= 6 else 32
             use_w4_router = (
                 sm120_router_wave4.enabled()
                 and not getattr(self, "is_hash", False)
@@ -1894,7 +1896,7 @@ class DeepseekV2MoE(nn.Module):
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
                 and hidden_states.is_contiguous()
-                and 1 <= hidden_states.shape[0] <= 32
+                and 1 <= hidden_states.shape[0] <= _w4_max_m
                 and hidden_states.shape[1] == 5120
                 and self.gate.weight.shape == (384, 5120)
                 and self.gate.weight.dtype == torch.bfloat16

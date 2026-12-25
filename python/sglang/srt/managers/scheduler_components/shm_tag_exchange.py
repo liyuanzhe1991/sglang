@@ -192,6 +192,84 @@ class _LeaderLink:
         return bytes(buf)
 
 
+class _LeaderMesh:
+    """Persistent full-mesh TCP_NODELAY links among N >= 2 host leaders.
+
+    Each call sends this leader's payload to all N-1 peers first, then receives
+    one exact length-prefixed payload from each peer. Payloads are a few hundred
+    bytes (well below SO_SNDBUF), so concurrent sendall never blocks and latency
+    is ~1 RTT (~0.08-0.12 ms on 400G bond0) instead of Gloo's multi-round tree.
+    """
+
+    def __init__(
+        self,
+        leaders: dist.ProcessGroup,
+        host: int,
+        num_hosts: int,
+        timeout_s: float,
+    ):
+        from sglang.srt.utils.network import get_local_ip_auto
+
+        self.host = host
+        self.num_hosts = num_hosts
+        self.peers: Dict[int, socket.socket] = {}
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("0.0.0.0", 0))
+        server.listen(max(1, num_hosts - 1))
+        my_addr = (get_local_ip_auto(), server.getsockname()[1])
+
+        addrs: List[Optional[tuple]] = [None] * num_hosts
+        dist.all_gather_object(addrs, my_addr, group=leaders)
+
+        # Higher host indices connect to lower host indices; each connector
+        # writes its 4-byte host id so the acceptor identifies the peer cleanly.
+        for peer in range(host):
+            sock = socket.create_connection(addrs[peer], timeout=timeout_s)
+            sock.settimeout(timeout_s)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.sendall(host.to_bytes(4, "little"))
+            self.peers[peer] = sock
+
+        server.settimeout(timeout_s)
+        for _ in range(num_hosts - 1 - host):
+            sock, _ = server.accept()
+            sock.settimeout(timeout_s)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            peer_id = int.from_bytes(self._recv_exact(sock, 4), "little")
+            self.peers[peer_id] = sock
+        server.close()
+
+        assert len(self.peers) == num_hosts - 1
+
+    def allgather_bytes(self, payload: bytes) -> List[bytes]:
+        framed = len(payload).to_bytes(4, "little") + payload
+        for peer in range(self.num_hosts):
+            if peer != self.host:
+                self.peers[peer].sendall(framed)
+        out: List[bytes] = [b""] * self.num_hosts
+        out[self.host] = payload
+        for peer in range(self.num_hosts):
+            if peer != self.host:
+                sock = self.peers[peer]
+                size = int.from_bytes(self._recv_exact(sock, 4), "little")
+                out[peer] = self._recv_exact(sock, size)
+        return out
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise RuntimeError(
+                    "Shared-memory exchange leader mesh closed by a peer leader"
+                )
+            buf += chunk
+        return bytes(buf)
+
+
 class HierTagExchange:
     """ShmTagExchange.allgather for a group that spans hosts: ranks exchange through
     shared memory on their host, and only the host leaders run one gloo all_gather."""
@@ -229,15 +307,21 @@ class HierTagExchange:
         self.full = ShmTagExchange(
             local_groups[host], kind + "f", width, rows=self.world
         )
-        # Two hosts: the leaders swap rows over one TCP connection instead of a gloo all_gather.
+        # Host leaders swap rows over persistent TCP_NODELAY link(s) instead of gloo all_gather.
         self.link = None
+        self.mesh = None
         use_tcp = (
             envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
             if leader_tcp is None
             else bool(leader_tcp)
         )
-        if self.is_leader and len(self.members) == 2 and use_tcp:
-            self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
+        if self.is_leader and use_tcp:
+            if len(self.members) == 2:
+                self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
+            elif len(self.members) > 2 and os.environ.get("AX41_DEP32_ENABLE", "0") == "1":
+                self.mesh = _LeaderMesh(
+                    self.leaders, host, len(self.members), self.local.timeout_s
+                )
 
     def allgather(self, values: Sequence[int]) -> List[List[int]]:
         n = len(values)
@@ -251,6 +335,16 @@ class HierTagExchange:
             per_host = (
                 [mine, peer.tolist()] if self.host == 0 else [peer.tolist(), mine]
             )
+        elif self.mesh is not None:
+            raw_list = self.mesh.allgather_bytes(array("q", mine).tobytes())
+            per_host = []
+            for idx, raw in enumerate(raw_list):
+                if idx == self.host:
+                    per_host.append(mine)
+                else:
+                    arr = array("q")
+                    arr.frombytes(raw)
+                    per_host.append(arr.tolist())
         else:
             flat = torch.zeros(self.local_max * n, dtype=torch.int64)
             flat[: len(mine)] = torch.tensor(mine, dtype=torch.int64)
@@ -330,7 +424,7 @@ def get_shm_exchange(
                     dist.get_world_size(group),
                     len(_EXCHANGES[key].members),
                     width,
-                    _EXCHANGES[key].link is not None,
+                    (_EXCHANGES[key].link is not None or _EXCHANGES[key].mesh is not None),
                 )
             else:
                 _EXCHANGES[key] = None

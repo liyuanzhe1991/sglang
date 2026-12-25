@@ -1,8 +1,14 @@
 """Activate the earlier edge only inside a selected, non-breakable CUDA graph."""
+import os
 from contextvars import ContextVar
 
 enabled = ContextVar("ax41_early_shared", default=False)
 allow_draft = ContextVar("ax41_early_shared_draft", default=False)
+
+_RAW_MAX_BS = int(os.environ.get("AX41_MAX_BS", "0") or "0")
+_MAX_BS = _RAW_MAX_BS if _RAW_MAX_BS >= 6 else 5
+_DRAFT_SHAPES = tuple((5 * s, 5120) for s in range(2, _MAX_BS + 1))
+_TARGET_SHAPES = tuple((6 * s, 5120) for s in range(2, _MAX_BS + 1))
 
 
 def eligible(module, x, batch, cuda, bf16, *, use_mega, external, breakable):
@@ -15,10 +21,10 @@ def eligible(module, x, batch, cuda, bf16, *, use_mega, external, breakable):
             and module.shared_experts is not None and cuda.is_current_stream_capturing()):
         return False
     if module.is_nextn:
-        if not (allow_draft.get() and x.shape in ((10, 5120), (15, 5120), (20, 5120), (25, 5120))):
+        if not (allow_draft.get() and x.shape in _DRAFT_SHAPES):
             return False
     else:
-        if x.shape not in ((12, 5120), (18, 5120), (24, 5120), (30, 5120)):
+        if x.shape not in _TARGET_SHAPES:
             return False
         if x.shape[0] == 12 and module.gate.tiny_router_gemm_max_tokens < 12:
             return False

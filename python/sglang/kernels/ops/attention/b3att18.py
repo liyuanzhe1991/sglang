@@ -9,18 +9,41 @@ import os
 
 import torch
 
+DEP32_ENABLED = os.environ.get("AX41_DEP32_ENABLE", "0") == "1"
+_RAW_MAX_BS = int(os.environ.get("AX41_MAX_BS", "0") or "0")
 ENABLED = os.environ.get("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_ENABLED = ENABLED and os.environ.get("AX41_B3_MIXED_CPB5", "0") == "1"
-BS5_ENABLED = ENABLED and os.environ.get("AX41_BS5_ENABLE", "0") == "1" and os.environ.get("AX41_BS5_MLA_CPB5", "1") == "1"
-BS4_ENABLED = ENABLED and (os.environ.get("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLED) and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
+BS5_ENABLED = ENABLED and (os.environ.get("AX41_BS5_ENABLE", "0") == "1" or _RAW_MAX_BS >= 5) and os.environ.get("AX41_BS5_MLA_CPB5", "1") == "1"
+BS4_ENABLED = ENABLED and (os.environ.get("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLED or _RAW_MAX_BS >= 4) and os.environ.get("AX41_BS4_MLA_CPB5", "1") == "1"
+BS6_ENABLED = ENABLED and _RAW_MAX_BS >= 6 and os.environ.get("AX41_BS6_MLA_CPB5", "1") == "1"
+BS7_ENABLED = ENABLED and _RAW_MAX_BS >= 7 and os.environ.get("AX41_BS7_MLA_CPB5", "1") == "1"
+BS8_ENABLED = ENABLED and _RAW_MAX_BS >= 8 and os.environ.get("AX41_BS8_MLA_CPB5", "1") == "1"
 BS4_CPB = int(os.environ.get("AX41_BS4_MLA_CPB", "7"))
 BS5_CPB = int(os.environ.get("AX41_BS5_MLA_CPB", "8"))
+BS6_CPB = int(os.environ.get("AX41_BS6_MLA_CPB", "8"))
+BS7_CPB = int(os.environ.get("AX41_BS7_MLA_CPB", "8"))
+BS8_CPB = int(os.environ.get("AX41_BS8_MLA_CPB", "8"))
 MIXED_SUBLOCAL = MIXED_ENABLED and os.environ.get("AX41_MIXED_CPB_SUBLOCAL", "0") == "1"
+SUBLOCAL_CPB_M48 = int(os.environ.get("AX41_SUBLOCAL_CPB_M48", "8"))
+SUBLOCAL_CPB_M42 = int(os.environ.get("AX41_SUBLOCAL_CPB_M42", "8"))
+SUBLOCAL_CPB_M36 = int(os.environ.get("AX41_SUBLOCAL_CPB_M36", "7"))
 SUBLOCAL_CPB_M30 = int(os.environ.get("AX41_SUBLOCAL_CPB_M30", "6"))
 SUBLOCAL_CPB_M24 = int(os.environ.get("AX41_SUBLOCAL_CPB_M24", "5"))
 SUBLOCAL_CPB_M18 = int(os.environ.get("AX41_SUBLOCAL_CPB_M18", "3"))
-ALLOWED_SIZES = (3, 4, 5) if BS5_ENABLED else ((3, 4) if BS4_ENABLED else (3,))
-ALLOWED_ROWS = (18, 24, 30) if BS5_ENABLED else ((18, 24) if BS4_ENABLED else (18,))
+ALLOWED_SIZES = tuple(
+    s
+    for s, on in (
+        (3, True),
+        (4, BS4_ENABLED),
+        (5, BS5_ENABLED),
+        (6, BS6_ENABLED),
+        (7, BS7_ENABLED),
+        (8, BS8_ENABLED),
+    )
+    if on
+)
+ALLOWED_ROWS = tuple(6 * s for s in ALLOWED_SIZES)
+ALLOWED_WORLDS = (16, 32) if DEP32_ENABLED else (16,)
 
 # Active only during capture of M18 CPB5 target graph variants.
 capturing_cpb5 = False
@@ -115,12 +138,12 @@ def vote_bit(batch, n, target_runner):
 
 
 def choose(plan_dict, raw_votes):
-    """All 16 ranks must be full BS=3/BS=4 and vote VOTE_BIT to permit CPB5."""
+    """All ranks (16, or 16/32 when AX41_DEP32_ENABLE=1) must be full BS>=3 and vote VOTE_BIT to permit CPB5."""
     if not ENABLED or not plan_dict:
         return False
     if not (plan_dict["full"] and plan_dict["size"] in ALLOWED_SIZES):
         return False
-    if len(raw_votes) != 16:
+    if len(raw_votes) not in ALLOWED_WORLDS:
         return False
     return all((v & VOTE_BIT) != 0 and ((v & ~VOTE_BIT) % 4) == 2 for v in raw_votes)
 
@@ -133,10 +156,10 @@ def mixed_variant_for(name, attention_variant):
 
 
 def choose_mixed(plan_dict, raw_votes, rank):
-    """In a size=3/4 mixed step, allow CPB5 locally on ranks with local==size that voted VOTE_BIT.
+    """In a mixed step (size in ALLOWED_SIZES), allow CPB5 locally on ranks with local==size that voted VOTE_BIT.
 
     MLA is strictly DP-local (no cross-rank communication). The TP4 LM-head and
-    EP16 U375 collectives are identical between direct_group and cpb5_direct_group.
+    EP U375 collectives are identical between direct_group and cpb5_direct_group.
     Ranks with local < size never take CPB5.
     """
     if not MIXED_ENABLED or not plan_dict:
@@ -144,7 +167,8 @@ def choose_mixed(plan_dict, raw_votes, rank):
     sz = plan_dict["size"]
     if plan_dict["full"] or sz not in ALLOWED_SIZES or plan_dict["local"] != sz:
         return False
-    if len(raw_votes) != 16 or not (0 <= rank < 16):
+    world = len(raw_votes)
+    if world not in ALLOWED_WORLDS or not (0 <= rank < world):
         return False
     v = raw_votes[rank]
     return (v & VOTE_BIT) != 0 and ((v & ~VOTE_BIT) % 4) == 2
@@ -289,7 +313,34 @@ def sublocal_cpb_for(size: int, base_name: str) -> int:
         return 0
     if base_name.startswith("idle_"):
         return 0
-    if size == 5:
+    if size == 8:
+        if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):
+            return SUBLOCAL_CPB_M24
+        if base_name in ("direct_bs4", "bs4"):
+            return SUBLOCAL_CPB_M30
+        if base_name in ("direct_bs5", "bs5"):
+            return SUBLOCAL_CPB_M36
+        if base_name in ("direct_bs6", "bs6"):
+            return SUBLOCAL_CPB_M42
+        if base_name in ("direct_bs7", "bs7", "direct_group", "group"):
+            return SUBLOCAL_CPB_M48
+    elif size == 7:
+        if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):
+            return SUBLOCAL_CPB_M24
+        if base_name in ("direct_bs4", "bs4"):
+            return SUBLOCAL_CPB_M30
+        if base_name in ("direct_bs5", "bs5"):
+            return SUBLOCAL_CPB_M36
+        if base_name in ("direct_bs6", "bs6", "direct_group", "group"):
+            return SUBLOCAL_CPB_M42
+    elif size == 6:
+        if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):
+            return SUBLOCAL_CPB_M24
+        if base_name in ("direct_bs4", "bs4"):
+            return SUBLOCAL_CPB_M30
+        if base_name in ("direct_bs5", "bs5", "direct_group", "group"):
+            return SUBLOCAL_CPB_M36
+    elif size == 5:
         if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):
             return SUBLOCAL_CPB_M24  # <=18 active rows -> CPB=5 (~55 us/L vs 88 us/L)
         if base_name in ("direct_bs4", "bs4", "direct_group", "group"):
@@ -387,9 +438,15 @@ def dispatch(
         )
     ):
         return original()
-    cpb = capturing_cpb_override if capturing_cpb_override > 0 else (
-        BS5_CPB if q.shape[0] == 30 else (BS4_CPB if q.shape[0] == 24 else 5)
-    )
+    _cpb_by_rows = {
+        18: 5,
+        24: BS4_CPB,
+        30: BS5_CPB,
+        36: BS6_CPB,
+        42: BS7_CPB,
+        48: BS8_CPB,
+    }
+    cpb = capturing_cpb_override if capturing_cpb_override > 0 else _cpb_by_rows.get(q.shape[0], 5)
     fi.sparse_mla_sm120_decode_dsv4(
         q,
         cache,

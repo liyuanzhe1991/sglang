@@ -217,6 +217,12 @@ class FullCudaGraphBackend(BaseGraphBackend):
 
         if profiler is not None:
             profiler.step()
+        if post_warmup_hook is not None:
+            # Capture upgraded self.forward_metadata (e.g. DSV4RawVerifyMetadata ->
+            # DSV4Metadata) to graph-pool-private tensors inside capture; restore raw
+            # so any subsequent variant capture (head_tp4/dplocal) re-upgrades cleanly
+            # during eager warmup instead of dereferencing graph-pool tensors!
+            post_warmup_hook()
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out

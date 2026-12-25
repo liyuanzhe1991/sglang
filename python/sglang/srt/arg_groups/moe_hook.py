@@ -890,7 +890,14 @@ def handle_flashinfer_rdma(server_args: Any) -> None:
             )
     # A static permutation of the experts keeps slot p on rank p // local experts,
     # which is all the dispatcher relies on, so --init-expert-location is allowed.
-    if cfg.ep_num_redundant_experts or cfg.ep_dispatch_algorithm not in (
+    # When SM120 FP4 MegaMoE (U375) and AX41_DEP32_ENABLE=1 are both enabled,
+    # static redundant experts (e.g. +32 -> 416 physical experts / EL=13 on EP32)
+    # are supported natively with --ep-dispatch-algorithm static.
+    _allow_u375_redundant = (
+        __import__("os").getenv("AX41_DEP32_ENABLE", "0") == "1"
+        and bool(__import__("os").getenv("SGLANG_SM120_FP4_MEGA_MOE"))
+    )
+    if (cfg.ep_num_redundant_experts and not _allow_u375_redundant) or cfg.ep_dispatch_algorithm not in (
         None,
         "static",
     ):

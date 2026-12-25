@@ -12,14 +12,50 @@ HEAD_48_24 = os.getenv("AX41_B3_HEAD_48_24", "1" if ENABLED else "0") == "1"
 MLA_CPB5 = os.getenv("AX41_B3_MLA_CPB5", "0") == "1"
 MIXED_CPB5 = MLA_CPB5 and os.getenv("AX41_B3_MIXED_CPB5", "0") == "1"
 # Static serving (real PD / non-simulated decode) uses the existing bounded 32K
-# full graphs on full BS2/BS3(/BS4) steps even without a prior EXTEND step.
+# full graphs on full BS2/BS3(/BS4..BS8) steps even without a prior EXTEND step.
 STATIC_C1 = os.getenv("AX41_B3_STATIC_C1", "1" if (ENABLED and NARROW) else "0") == "1"
-BS5_ENABLE = os.getenv("AX41_BS5_ENABLE", "0") == "1"
-BS4_ENABLE = os.getenv("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLE
+DEP32_ENABLE = os.getenv("AX41_DEP32_ENABLE", "0") == "1"
+_RAW_MAX_BS = int(os.getenv("AX41_MAX_BS", "0") or "0")
+if _RAW_MAX_BS != 0 and not (3 <= _RAW_MAX_BS <= 8):
+    raise ValueError(f"Invalid AX41_MAX_BS={_RAW_MAX_BS}; expected 0 or 3..8")
+BS5_ENABLE = os.getenv("AX41_BS5_ENABLE", "0") == "1" or _RAW_MAX_BS >= 5
+BS4_ENABLE = os.getenv("AX41_BS4_ENABLE", "0") == "1" or BS5_ENABLE or _RAW_MAX_BS >= 4
+MAX_BS = _RAW_MAX_BS if _RAW_MAX_BS >= 3 else (5 if BS5_ENABLE else (4 if BS4_ENABLE else 3))
 BS4_CPB5 = MLA_CPB5 and BS4_ENABLE and os.getenv("AX41_BS4_MLA_CPB5", "1") == "1"
 BS4_MIXED_CPB5 = MIXED_CPB5 and BS4_CPB5
 BS5_CPB5 = MLA_CPB5 and BS5_ENABLE and os.getenv("AX41_BS5_MLA_CPB5", "1") == "1"
 BS5_MIXED_CPB5 = MIXED_CPB5 and BS5_CPB5
+BS6_CPB5 = MLA_CPB5 and MAX_BS >= 6 and os.getenv("AX41_BS6_MLA_CPB5", "1") == "1"
+BS6_MIXED_CPB5 = MIXED_CPB5 and BS6_CPB5
+BS7_CPB5 = MLA_CPB5 and MAX_BS >= 7 and os.getenv("AX41_BS7_MLA_CPB5", "1") == "1"
+BS7_MIXED_CPB5 = MIXED_CPB5 and BS7_CPB5
+BS8_CPB5 = MLA_CPB5 and MAX_BS >= 8 and os.getenv("AX41_BS8_MLA_CPB5", "1") == "1"
+BS8_MIXED_CPB5 = MIXED_CPB5 and BS8_CPB5
+
+
+def cpb5_enabled_for_size(size: int) -> bool:
+    if size == 3:
+        return MLA_CPB5
+    if size == 4:
+        return BS4_CPB5
+    if size == 5:
+        return BS5_CPB5
+    if size == 6:
+        return BS6_CPB5
+    if size == 7:
+        return BS7_CPB5
+    if size == 8:
+        return BS8_CPB5
+    return False
+
+
+def mixed_cpb5_enabled_for_size(size: int) -> bool:
+    return MIXED_CPB5 and cpb5_enabled_for_size(size)
+
+
+def allowed_worlds() -> tuple[int, ...]:
+    return (16, 32) if DEP32_ENABLE else (16,)
+
 
 FLAGS = (
     ENABLED,
@@ -32,10 +68,15 @@ FLAGS = (
     MLA_CPB5,
     MIXED_CPB5,
     STATIC_C1,
+    DEP32_ENABLE,
+    MAX_BS,
     BS4_ENABLE,
     BS4_CPB5,
     BS5_ENABLE,
     BS5_CPB5,
+    BS6_CPB5,
+    BS7_CPB5,
+    BS8_CPB5,
     os.getenv("AX41_HEAD_TP4") == "1",
     os.getenv("SGLANG_OPT_SM120_C1_DIRECT_SLOTS") == "1",
     os.getenv("SGLANG_RAGGED_VERIFY_MODE"),
@@ -61,6 +102,9 @@ FLAGS = (
     os.getenv("AX41_WAVE4_MHC_BF16", "0"),
     os.getenv("AX41_WAVE4_ROUTER", "0"),
     os.getenv("AX41_BS5_MLA_CPB", "8"),
+    os.getenv("AX41_BS6_MLA_CPB", "8"),
+    os.getenv("AX41_BS7_MLA_CPB", "8"),
+    os.getenv("AX41_BS8_MLA_CPB", "8"),
     os.getenv("SGLANG_OPT_FUSED_MHC", "0"),
     os.getenv("AX41_WOA_V5", "0"),
     os.getenv("SGLANG_SM120_WOA_R_PER_CTA", ""),
@@ -71,8 +115,8 @@ FLAGS = (
     os.getenv("AX41_SHARED_F3_CLAMP", "0"),
 )
 
-SIZES = (1, 2, 3, 4, 5) if BS5_ENABLE else ((1, 2, 3, 4) if BS4_ENABLE else (1, 2, 3))
-FULL_SIZES = (2, 3, 4, 5) if BS5_ENABLE else ((2, 3, 4) if BS4_ENABLE else (2, 3))
+SIZES = tuple(range(1, MAX_BS + 1))
+FULL_SIZES = tuple(range(2, MAX_BS + 1))
 WIDTH = {"draft": 5, "target": 6}
 ATTENTION = {"draft": (None,), "target": ("candidate_filtered", "candidate_unfiltered")}
 runners, keys, parent = {}, {}, set()
@@ -81,34 +125,32 @@ capturing = None
 
 
 def _active_sizes():
-    """Return captured batch sizes supported by both runners (1,2; +3; +4 when AX41_BS4_ENABLE=1)."""
+    """Return captured batch sizes supported by both runners up to MAX_BS."""
     if len(runners) != 2:
         return ()
-    if BS5_ENABLE and all({1, 2, 3, 4, 5}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
-        return (1, 2, 3, 4, 5)
-    if BS4_ENABLE and all({1, 2, 3, 4}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
-        return (1, 2, 3, 4)
-    if all(3 in runners[r].capture_bs for r in ("draft", "target")):
-        return (1, 2, 3)
-    if all({1, 2}.issubset(runners[r].capture_bs) for r in ("draft", "target")):
-        return (1, 2)
+    for top in range(MAX_BS, 1, -1):
+        req = set(range(1, top + 1))
+        if all(req.issubset(runners[r].capture_bs) for r in ("draft", "target")):
+            return tuple(range(1, top + 1))
     return ()
 
 
 def validate_topology(rows):
-    if len(rows) != 16 or [row[0] for row in rows] != list(range(16)):
+    world = len(rows)
+    if world not in allowed_worlds() or [row[0] for row in rows] != list(range(world)):
         return False
     if any(flags != FLAGS for _, _, _, _, flags in rows):
         return False
-    if len({row[3] for row in rows}) != 16 or len({row[1] for row in rows}) != 2:
+    num_hosts = world // 8
+    if len({row[3] for row in rows}) != world or len({row[1] for row in rows}) != num_hosts:
         return False
     groups = set()
-    for b in range(0, 16, 4):
+    for b in range(0, world, 4):
         places = {(host, numa) for _, host, numa, _, _ in rows[b : b + 4]}
         if len(places) != 1 or rows[b][2] < 0 or rows[b][1] != rows[b // 8 * 8][1]:
             return False
         groups.update(places)
-    return len(groups) == 4
+    return len(groups) == world // 4
 
 
 def init(head, parallel, weight):
@@ -123,10 +165,12 @@ def init(head, parallel, weight):
 
     group = parallel.tp_group.cpu_group
     assert dist.get_backend(group) == "gloo"
-    assert dist.get_process_group_ranks(group) == list(range(16))
+    world = parallel.tp_size
+    assert world in allowed_worlds(), f"Unsupported world={world} for DEP32_ENABLE={DEP32_ENABLE}"
+    assert dist.get_process_group_ranks(group) == list(range(world))
     flags = FLAGS
     # Single CPU agreement across all ranks before any conditional NCCL captures.
-    modes = [None] * 16
+    modes = [None] * world
     dist.all_gather_object(modes, flags, group=group)
     if any(m != flags for m in modes):
         raise RuntimeError(f"Inconsistent decode graph flags: {modes}")
@@ -140,7 +184,7 @@ def init(head, parallel, weight):
               if g.lower().replace("gpu-", "").replace("-", "") == uid]
     numa = int((Path("/sys/bus/pci/devices") / pci[-12:] / "numa_node").read_text())
     local = (head.rank, socket.gethostname(), numa, uid, flags)
-    gathered = [None] * 16
+    gathered = [None] * world
     dist.all_gather_object(gathered, local, group=group)
     if not validate_topology(gathered):
         raise RuntimeError(f"TP4 groups or graph flags disagree: {gathered}")
@@ -148,10 +192,10 @@ def init(head, parallel, weight):
         NARROW and decodeproj.SETTING == "ab" and not decodeproj.installed
         and os.getenv("AX41_U375_STAMPS") == "0"
         and os.getenv("SGLANG_RAGGED_VERIFY_MODE") == "static"
-        and parallel.moe_ep_size == parallel.attn_dp_size == 16
+        and parallel.moe_ep_size == parallel.attn_dp_size == world
         and parallel.attn_cp_size == 1 and parallel.attn_dp_rank == head.rank
     ):
-        raise RuntimeError("Unified decode needs static DP16/EP16 and original MXFP8 projections")
+        raise RuntimeError(f"Unified decode needs static DP{world}/EP{world} and original MXFP8 projections")
     topology_ok = True
     parent = head.graph_keys
     head._emit("topology", members=gathered)
@@ -229,7 +273,7 @@ def vote(batch, n, eligible):
         return int(n == 0)
     if not batch.forward_mode.is_decode() or n not in sizes:
         return 0
-    if (MLA_CPB5 and n == 3) or (BS4_CPB5 and n == 4) or (BS5_CPB5 and n == 5):
+    if cpb5_enabled_for_size(n):
         from sglang.kernels.ops.attention import b3att18
         return 2 | b3att18.vote_bit(batch, n, runners.get("target"))
     return 2
@@ -237,17 +281,18 @@ def vote(batch, n, eligible):
 
 def plan(info, rank):
     """The existing CPU metadata packet also carries TP0's service switch, including on IDLE."""
-    if (info.num_dp_ranks != 16 or info.tp_size != 1 or info.cp_size != 1
+    world = info.num_dp_ranks
+    if (world not in allowed_worlds() or info.tp_size != 1 or info.cp_size != 1
             or not info.can_run_decode_cuda_graph or not info.can_run_draft_cuda_graph
             or info.is_extend_in_batch or info.any_health_check or info.any_shutting_down
             or info.tp0_info_cpu is None):
         return None
     sizes = _active_sizes() or SIZES
     counts = info.global_num_tokens
-    if len(counts) != 16 or max(counts) not in sizes or min(counts) < 0:
+    if len(counts) != world or max(counts) not in sizes or min(counts) < 0:
         return None
     raw = info.tp0_info_cpu[:, 13].tolist()
-    if len(raw) != 16:
+    if len(raw) != world:
         return None
     cpb_mask = 1 << 30
     votes = [v & ~cpb_mask for v in raw]
@@ -286,11 +331,13 @@ def head_rows(name, rows, role):
     name = name.removeprefix("idle_").removeprefix("direct_")
     if name == "empty":
         return 0
-    if name in ("bs1", "bs2", "bs3", "bs4"):
-        count = int(name[-1]) * WIDTH[role]
-        assert 0 < count < rows
-        return count
-    assert name == "group"
+    if name.startswith("bs") and name[2:].isdigit():
+        bs_val = int(name[2:])
+        if 1 <= bs_val < MAX_BS:
+            count = bs_val * WIDTH[role]
+            assert 0 < count < rows
+            return count
+    assert name == "group", f"Unexpected dplocal head_rows name={name!r} rows={rows} MAX_BS={MAX_BS}"
     return rows
 
 
@@ -333,7 +380,7 @@ def extra(head, runner, key, run_once, hook, n):
     if existing is not runner:
         raise RuntimeError(f"Mismatched runner for role {role}")
     capture_items = [(name, name, False) for name in labels(role, key.size, attn)]
-    if role == "target" and ((MIXED_CPB5 and key.size == 3) or (BS4_MIXED_CPB5 and key.size == 4) or (BS5_MIXED_CPB5 and key.size == 5)):
+    if role == "target" and mixed_cpb5_enabled_for_size(key.size):
         for base_name in labels(role, key.size, attn):
             cpb_name = b3att18.mixed_variant_for(base_name, attn)
             if cpb_name is not None:

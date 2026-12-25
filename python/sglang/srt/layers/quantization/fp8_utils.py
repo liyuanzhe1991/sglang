@@ -2256,7 +2256,8 @@ def _maybe_b12x_tile64_mxfp8(
         return None
     m, k = q_input.shape
     n = weight.shape[0]
-    if m > 32 or (k & 127) != 0 or (n & 63) != 0:
+    _b12x_max_m = 48 if int(os.environ.get("AX41_MAX_BS", "0") or "0") >= 6 else 32
+    if m > _b12x_max_m or (k & 127) != 0 or (n & 63) != 0:
         return None
     tmn = None
     if n == 5120 and k == 8192:  # wo_b: N=5120
@@ -2289,7 +2290,8 @@ def _maybe_b12x_tile64_mxfp8(
             torch.empty((0,), dtype=torch.float32, device=dev),
             torch.empty((0,), dtype=torch.uint8, device=dev),
         )
-        _B12X_TILE64_EMPTY_CACHE[dev_idx] = empties
+        if not torch.cuda.is_current_stream_capturing():
+            _B12X_TILE64_EMPTY_CACHE[dev_idx] = empties
     out = torch.empty((m, n), dtype=output_dtype, device=dev)
     tactic = (tmn, (1, 1), False, False, "sm120", None)
     runner.forward(

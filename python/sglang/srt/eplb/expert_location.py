@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,9 +53,58 @@ def get_eplb_group() -> torch.distributed.ProcessGroup | None:
 def _prefer_same_node_experts() -> bool:
     from sglang.srt.elastic_ep.elastic_ep import elastic_expanded_world_enabled
 
+    override = os.environ.get("AX41_EPLB_PREFER_SAME_NODE")
+    if override is None:
+        override = os.environ.get("SGLANG_EPLB_PREFER_SAME_NODE")
+    if override == "0":
+        return False
+    if override == "1":
+        return True
     return (
         get_exec().moe.ep_join_mode != "scale" and not elastic_expanded_world_enabled()
     )
+
+
+def _fair_eplb_dispatch_enabled() -> bool:
+    return os.environ.get("AX41_EPLB_FAIR_DISPATCH", "0") == "1"
+
+
+def _fair_same_node_rank_map(
+    same_node_physical_ids: List[int],
+    num_local_gpu_physical_experts: int,
+    node_rank: int,
+    num_gpus_per_node: int,
+    rotate_seed: int = 0,
+) -> dict[int, int]:
+    """Assign all ranks on ``node_rank`` evenly across ``same_node_physical_ids``.
+
+    Owner ranks always keep their local same-GPU replica (0 P2P cost). Remaining
+    non-owner ranks on the node are balanced across all same-node replicas so
+    every replica receives ``floor(G/k)`` or ``ceil(G/k)`` ranks instead of
+    piling all non-owner ranks onto ``same_node[0]``.
+    """
+    node_ranks = [node_rank * num_gpus_per_node + i for i in range(num_gpus_per_node)]
+    assignment: dict[int, int] = {}
+    counts: dict[int, int] = {p: 0 for p in same_node_physical_ids}
+    for p in same_node_physical_ids:
+        owner = p // num_local_gpu_physical_experts
+        if owner not in assignment:
+            assignment[owner] = p
+            counts[p] += 1
+    k = len(same_node_physical_ids)
+    rot = rotate_seed % k
+    ordered = same_node_physical_ids[rot:] + same_node_physical_ids[:rot]
+    for r in node_ranks:
+        if r in assignment:
+            continue
+        best_p = min(ordered, key=lambda p: counts[p])
+        assignment[r] = best_p
+        counts[best_p] += 1
+    # Also check when ALL replicas happen to live on one node vs spread across nodes:
+    # _find_nearest_expert narrows only when 0 < len(same_node) < len(candidates).
+    # For global static dispatch when prefer_same_node=True and fair dispatch is enabled,
+    # also handle the case where a node has 0 local replicas (resolved via _fair_choices).
+    return assignment
 
 
 def _compute_elastic_expert_layout(
@@ -629,6 +679,7 @@ def _compute_logical_to_all_physical_map(
                     moe_ep_rank=moe_ep_rank,
                     num_gpus_per_node=num_gpus_per_node,
                     num_local_node_physical_experts=num_local_node_physical_experts,
+                    rotate_seed=layer_id * 131 + logical_expert_id,
                 )
 
                 # Replace by the nearest physical expert
@@ -758,11 +809,50 @@ def _nearest_expert_dispatch(
 
     _, result = first_match(candidates // num_local_gpu_physical_experts, ranks)
     if num_gpus_per_node is not None and num_local_node_physical_experts is not None:
-        node_count, node_pick = first_match(
-            candidates // num_local_node_physical_experts, ranks // num_gpus_per_node
-        )
-        narrows = (node_count > 0) & (node_count < num_valid[..., None])
-        result = torch.where((result == -1) & narrows, node_pick, result)
+        if _fair_eplb_dispatch_enabled():
+            # Fair per-node spread: avoid piling all non-owner ranks onto same_node[0].
+            num_layers, num_logical = candidates.shape[0], candidates.shape[1]
+            num_nodes = ep_size // num_gpus_per_node
+            cand_list = candidates.tolist()
+            nval_list = num_valid.tolist()
+            res_list = result.tolist()
+            for l_id in range(num_layers):
+                for e_id in range(num_logical):
+                    nv = nval_list[l_id][e_id]
+                    if nv <= 1:
+                        continue
+                    cands = cand_list[l_id][e_id][:nv]
+                    for nr in range(num_nodes):
+                        sn = [
+                            p
+                            for p in cands
+                            if p // num_local_node_physical_experts == nr
+                        ]
+                        if 0 < len(sn) < nv:
+                            if len(sn) == 1:
+                                p0 = sn[0]
+                                base_r = nr * num_gpus_per_node
+                                for off in range(num_gpus_per_node):
+                                    if res_list[l_id][e_id][base_r + off] == -1:
+                                        res_list[l_id][e_id][base_r + off] = p0
+                            else:
+                                assign = _fair_same_node_rank_map(
+                                    sn,
+                                    num_local_gpu_physical_experts,
+                                    nr,
+                                    num_gpus_per_node,
+                                    rotate_seed=l_id * 131 + e_id,
+                                )
+                                for rk, p_pick in assign.items():
+                                    if res_list[l_id][e_id][rk] == -1:
+                                        res_list[l_id][e_id][rk] = p_pick
+            result = torch.tensor(res_list, dtype=result.dtype, device=device)
+        else:
+            node_count, node_pick = first_match(
+                candidates // num_local_node_physical_experts, ranks // num_gpus_per_node
+            )
+            narrows = (node_count > 0) & (node_count < num_valid[..., None])
+            result = torch.where((result == -1) & narrows, node_pick, result)
     single = (num_valid == 1)[..., None]
     return torch.where(single, candidates[..., :1].expand_as(result), result)
 
@@ -785,6 +875,7 @@ def _find_nearest_expert(
     moe_ep_rank: int,
     num_gpus_per_node: Optional[int],
     num_local_node_physical_experts: Optional[int],
+    rotate_seed: int = 0,
 ) -> int:
     # 1. If only one candidate, return it directly
     if len(candidate_physical_expert_ids) == 1:
@@ -814,6 +905,14 @@ def _find_nearest_expert(
             == node_rank
         ]
         if 0 < len(same_node_physical_expert_ids) < len(candidate_physical_expert_ids):
+            if _fair_eplb_dispatch_enabled() and len(same_node_physical_expert_ids) >= 2:
+                return _fair_same_node_rank_map(
+                    same_node_physical_expert_ids,
+                    num_local_gpu_physical_experts,
+                    node_rank,
+                    num_gpus_per_node,
+                    rotate_seed=rotate_seed,
+                )[moe_ep_rank]
             return same_node_physical_expert_ids[0]
 
     # 4. At last, leave it as -1 to indicate not found.

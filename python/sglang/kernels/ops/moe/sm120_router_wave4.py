@@ -157,7 +157,9 @@ def _get_part_buf(device: torch.device, max_m: int) -> torch.Tensor:
     key = (dev_idx, stream_id)
     buf = _PART_SCRATCH.get(key)
     if buf is None or buf.shape[1] < max_m:
-        cap = max(32, max_m)
+        cap = max(48, max_m)
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty((10, cap, 384), dtype=torch.float32, device=device)
         buf = torch.empty((10, cap, 384), dtype=torch.float32, device=device)
         _PART_SCRATCH[key] = buf
     return buf
