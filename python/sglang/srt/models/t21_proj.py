@@ -59,6 +59,50 @@ def wave4_mhc_resmx_enabled() -> bool:
     return os.environ.get("AX41_WAVE4_MHC_RESMX", "0") == "1"
 
 
+def d_proj_v8_enabled() -> bool:
+    return os.environ.get("AX41_D_PROJ_V8", "0") == "1"
+
+
+def shared_v8_enabled() -> bool:
+    return os.environ.get("AX41_SHARED_V8", "0") == "1"
+
+
+def select_d_proj_backend_v8(q, m_2x: int) -> str | None:
+    """T64 v8 M-aware NVFP4 backend selector for dense projections (wo_b / wq_b).
+
+    When AX41_D_PROJ_V8=1:
+      - At 2*M > 64 (resmx M >= 36, BS6/BS7/BS8), FlashInfer sm12x cute-dsl falls back to
+        independent_tma (tm=128, tk=256: 43.7-43.9us on wo_b vs b12x 33.9-34.3us, -9.8us/L!).
+        Switching to b12x saves -0.31ms/step across 32 wo_b NVFP4 layers with cos >= 0.999999.
+      - At 2*M <= 64 (M <= 30), keeps default q.select_backend() (cute-dsl 28.9-29.7us on wo_b,
+        b12x 29.8us on wq_b).
+    """
+    if not d_proj_v8_enabled():
+        return None
+    if m_2x > 64:
+        return "b12x"
+    return None
+
+
+def select_shared_backend_v8(base_backend: str, m: int, m_2x: int) -> str:
+    """T64 v8 M-aware NVFP4 backend selector for SharedExpert (gate_up + down).
+
+    When AX41_SHARED_V8=1:
+      - Under 4-SM concurrency (with U375 MegaMoE grid=304) and on 156 SMs at M>=36:
+        b12x beats cute-dsl for M >= 24 (-44us/L at M=24, -87us/L at M=30, -115us/L at M=36,
+        -120us/L at M=42 on 4 SMs; -11us/L at M>=36 on 156 SMs), while cute-dsl wins at M <= 18
+        on 4 SMs (231.6us vs 298.7us).
+      - Optional AX41_SHARED_V8_B12X_MIN_M (default 24) controls the M threshold (set 36 for
+        8-SM / unconstrained-SM preference where b12x wins strictly at 2*M > 64).
+    """
+    if not shared_v8_enabled():
+        return base_backend
+    min_m = int(os.environ.get("AX41_SHARED_V8_B12X_MIN_M", "24"))
+    if m >= min_m or m_2x > 64:
+        return "b12x"
+    return base_backend
+
+
 class Resmx2MOutput:
     """Deferred 2M resmx GEMM output [2*M, N] bf16 awaiting fused downstream consumer (0 bit diffs)."""
 
@@ -288,11 +332,12 @@ def fused_shared_resmx_forward(
     defer_down_add: bool = False,
     swiglu_limit: float | None = None,
 ):
-    """Wave 4 F3 (+ T54 clamp): gate_up(resmx 2M) -> fused(resmx_add + silu_and_mul[_clamp] + resmx_pack 2304) -> down_proj(resmx 2M)."""
+    """Wave 4 F3 (+ T54 clamp + T64 v8 M-aware backend): gate_up(resmx 2M) -> fused(resmx_add + silu_and_mul[_clamp] + resmx_pack 2304) -> down_proj(resmx 2M)."""
     lib = _load_lib()
     m = x.shape[0]
+    eff_backend = select_shared_backend_v8(backend, m, 2 * m)
     a_gu, s_gu = _pack_flex(x.contiguous(), q_gu.a_mul, 2)
-    y_gu_2m = q_gu._gemm(a_gu, s_gu, q_gu.weight, q_gu.scales, backend=backend)
+    y_gu_2m = q_gu._gemm(a_gu, s_gu, q_gu.weight, q_gu.scales, backend=eff_backend)
     a_dn, s_dn = _get_resmx_scratch(x.device, m, 2304)
     if swiglu_limit is not None:
         rc = lib.proj_fused_shared_resmx_swiglu_clamp_pack_2304(
@@ -317,7 +362,7 @@ def fused_shared_resmx_forward(
         )
         if rc:
             raise RuntimeError(f"proj_fused_shared_resmx_swiglu_pack_2304 failed with CUDA error {rc}")
-    y_dn_2m = q_dn._gemm(a_dn, s_dn, q_dn.weight, q_dn.scales, backend=backend)
+    y_dn_2m = q_dn._gemm(a_dn, s_dn, q_dn.weight, q_dn.scales, backend=eff_backend)
     if defer_down_add:
         return Resmx2MOutput(y_dn_2m, m)
     return _resmx_add(y_dn_2m, m)
@@ -404,7 +449,8 @@ def _apply_nvfp4(x: torch.Tensor, q, method: str) -> torch.Tensor:
     mode = 2 if method == "resmx" else 1
     m = x.shape[0]
     a, s = _pack_flex(x, q.a_mul, mode)
-    y = q._gemm(a, s, q.weight, q.scales)
+    bk = select_d_proj_backend_v8(q, a.shape[0])
+    y = q._gemm(a, s, q.weight, q.scales, backend=bk)
     return _resmx_add(y, m) if mode == 2 else y
 
 
@@ -647,11 +693,13 @@ def _apply_nvfp4_backend(x: torch.Tensor, q, method: str, backend: str) -> torch
     if method == "w":
         from sglang.srt.models import dp4linear
         a, s = dp4linear.pack(x, q.a_mul)
-        return q._gemm(a, s, q.weight, q.scales, backend=backend)
+        eff_bk = select_shared_backend_v8(backend, x.shape[0], a.shape[0])
+        return q._gemm(a, s, q.weight, q.scales, backend=eff_bk)
     mode = 2 if method == "resmx" else 1
     m = x.shape[0]
     a, s = _pack_flex(x, q.a_mul, mode)
-    y = q._gemm(a, s, q.weight, q.scales, backend=backend)
+    eff_bk = select_shared_backend_v8(backend, m, a.shape[0])
+    y = q._gemm(a, s, q.weight, q.scales, backend=eff_bk)
     return _resmx_add(y, m) if mode == 2 else y
 
 

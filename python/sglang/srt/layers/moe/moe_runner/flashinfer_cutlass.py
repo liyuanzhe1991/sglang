@@ -525,8 +525,10 @@ def _run_flashinfer_cutlass(
             and runner_config.moe_tp_size == 1
             and runner_config.is_gated
             and not enable_alltoall
-            and quant_info.w13_weight.shape == (96, 4608, 2560)
-            and quant_info.w2_weight.shape == (96, 5120, 1152)
+            and quant_info.w13_weight.shape[0] >= 96
+            and quant_info.w13_weight.shape[1:] == (4608, 2560)
+            and quant_info.w2_weight.shape[0] == quant_info.w13_weight.shape[0]
+            and quant_info.w2_weight.shape[1:] == (5120, 1152)
             and get_disagg().disaggregation_mode == "prefill"
             and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
             and is_sm120()

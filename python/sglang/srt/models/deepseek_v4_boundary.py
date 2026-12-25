@@ -85,6 +85,13 @@ class HcUpdate:
         if not self.layer.boundary_pre_from_prev:
             return self.layer.hc_post(output, state.streams, state.post, state.comb)
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
+        precomputed = state.stats
+        if not self.attention and precomputed is None:
+            from sglang.srt.models.deepseek_v4_prefill_opt import (
+                pop_pending_ffn_stats_result,
+            )
+
+            precomputed = pop_pending_ffn_stats_result(state.streams)
         if self.attention:
             return mhc.run_attn_post(
                 hc,
@@ -93,7 +100,7 @@ class HcUpdate:
                 stats_stream=state.stats_stream,
                 next=next,
                 world_size=self.layer.self_attn.attn_tp_size,
-                precomputed=state.stats,
+                precomputed=precomputed,
             )
         return mhc.run_moe_post(
             hc,
@@ -102,7 +109,7 @@ class HcUpdate:
             stats_stream=state.stats_stream,
             next=next if state.call.allow_cross_layer_fusion else None,
             world_size=self.layer.mlp.tp_size,
-            precomputed=state.stats,
+            precomputed=precomputed,
         )
 
     def update(self, output, state):
@@ -237,6 +244,36 @@ class HcReadCall(HcRead):
             hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
             stats = residual.stats
+            if (
+                not self.attention
+                and stats is None
+                and streams.shape[0] >= 512
+                and layer.hc_cfg.cp_prefill
+            ):
+                from sglang.srt.models.deepseek_v4_prefill_opt import (
+                    cp_mhc_stats_overlap_enabled,
+                    set_pending_ffn_stats_spec,
+                )
+
+                if cp_mhc_stats_overlap_enabled():
+                    set_pending_ffn_stats_spec(hc, streams)
+            elif (
+                self.attention
+                and stats is None
+                and stream is None
+                and streams.shape[0] >= 512
+                and layer.hc_cfg.cp_prefill
+                and layer.hc_stats_stream is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.srt.models.deepseek_v4_prefill_opt import (
+                    cp_mhc_attn_stats_overlap_enabled,
+                )
+
+                if cp_mhc_attn_stats_overlap_enabled():
+                    stream = layer.hc_stats_stream
+                    mhc.fork_stats_stream(stream)
+                    stats = mhc.mix_stats(hc, streams, stream)
             residual.release()
             return x, ReadState(
                 streams,

@@ -3034,10 +3034,15 @@ class DeepseekV4AttnBackend(
                 forward_batch, real_num_tokens=real_num_tokens
             )
             self.init_forward_metadata_in_graph(forward_batch)
+            from sglang.srt.models.deepseek_v4_prefill_opt import (
+                should_skip_unused_tail_metadata,
+            )
+
             self.tail_forward_metadata = (
                 self._build_late_layer_tail_metadata(forward_batch)
                 if self.enable_decoder_swa_bounded_replay
                 and forward_batch.forward_mode.is_extend_without_speculative()
+                and not should_skip_unused_tail_metadata(self)
                 else None
             )
 
@@ -3726,10 +3731,28 @@ class DeepseekV4AttnBackend(
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+            from sglang.srt.models.deepseek_v4_prefill_opt import (
+                cp_compressor_local_proj_enabled,
+                run_cp_low_ratio_compress_local_proj,
+            )
+
+            handled = False
+            if cp_compressor_local_proj_enabled():
+                handled = run_cp_low_ratio_compress_local_proj(
+                    self,
+                    layer,
+                    x,
+                    req_global,
+                    pos_global,
+                    forward_batch,
+                    total,
+                    tail=tail,
+                )
+            if not handled:
+                x_global = cp_materialize_global_token_order(
+                    x.contiguous(), forward_batch, torch.cuda.current_stream()
+                )[:total]
+                self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(

@@ -18,18 +18,20 @@ BS4_ENABLED = ENABLED and (os.environ.get("AX41_BS4_ENABLE", "0") == "1" or BS5_
 BS6_ENABLED = ENABLED and _RAW_MAX_BS >= 6 and os.environ.get("AX41_BS6_MLA_CPB5", "1") == "1"
 BS7_ENABLED = ENABLED and _RAW_MAX_BS >= 7 and os.environ.get("AX41_BS7_MLA_CPB5", "1") == "1"
 BS8_ENABLED = ENABLED and _RAW_MAX_BS >= 8 and os.environ.get("AX41_BS8_MLA_CPB5", "1") == "1"
+CPB_V8_ENABLED = os.environ.get("AX41_MLA_CPB_V8", "0") == "1"
 BS4_CPB = int(os.environ.get("AX41_BS4_MLA_CPB", "7"))
-BS5_CPB = int(os.environ.get("AX41_BS5_MLA_CPB", "8"))
-BS6_CPB = int(os.environ.get("AX41_BS6_MLA_CPB", "8"))
-BS7_CPB = int(os.environ.get("AX41_BS7_MLA_CPB", "8"))
-BS8_CPB = int(os.environ.get("AX41_BS8_MLA_CPB", "8"))
+BS5_CPB = int(os.environ.get("AX41_BS5_MLA_CPB", "9" if CPB_V8_ENABLED else "8"))
+BS6_CPB = int(os.environ.get("AX41_BS6_MLA_CPB", "10" if CPB_V8_ENABLED else "8"))
+BS7_CPB = int(os.environ.get("AX41_BS7_MLA_CPB", "7" if CPB_V8_ENABLED else "8"))
+BS8_CPB = int(os.environ.get("AX41_BS8_MLA_CPB", "7" if CPB_V8_ENABLED else "8"))
 MIXED_SUBLOCAL = MIXED_ENABLED and os.environ.get("AX41_MIXED_CPB_SUBLOCAL", "0") == "1"
-SUBLOCAL_CPB_M48 = int(os.environ.get("AX41_SUBLOCAL_CPB_M48", "8"))
-SUBLOCAL_CPB_M42 = int(os.environ.get("AX41_SUBLOCAL_CPB_M42", "8"))
-SUBLOCAL_CPB_M36 = int(os.environ.get("AX41_SUBLOCAL_CPB_M36", "7"))
-SUBLOCAL_CPB_M30 = int(os.environ.get("AX41_SUBLOCAL_CPB_M30", "6"))
+SUBLOCAL_CPB_M48 = int(os.environ.get("AX41_SUBLOCAL_CPB_M48", "7" if CPB_V8_ENABLED else "8"))
+SUBLOCAL_CPB_M42 = int(os.environ.get("AX41_SUBLOCAL_CPB_M42", "10" if CPB_V8_ENABLED else "8"))
+SUBLOCAL_CPB_M36 = int(os.environ.get("AX41_SUBLOCAL_CPB_M36", "9" if CPB_V8_ENABLED else "7"))
+SUBLOCAL_CPB_M30 = int(os.environ.get("AX41_SUBLOCAL_CPB_M30", "7" if CPB_V8_ENABLED else "6"))
 SUBLOCAL_CPB_M24 = int(os.environ.get("AX41_SUBLOCAL_CPB_M24", "5"))
-SUBLOCAL_CPB_M18 = int(os.environ.get("AX41_SUBLOCAL_CPB_M18", "3"))
+SUBLOCAL_CPB_M18 = int(os.environ.get("AX41_SUBLOCAL_CPB_M18", "4" if CPB_V8_ENABLED else "3"))
+SUBLOCAL_CPB_ACT6 = int(os.environ.get("AX41_SUBLOCAL_CPB_ACT6", "2"))
 ALLOWED_SIZES = tuple(
     s
     for s, on in (
@@ -312,6 +314,36 @@ def sublocal_cpb_for(size: int, base_name: str) -> int:
     if not MIXED_SUBLOCAL:
         return 0
     if base_name.startswith("idle_"):
+        return 0
+    if CPB_V8_ENABLED:
+        # T64 v8 calibrated active-row CPB law on RTX 6000D (156 SMs, 0 bit diffs):
+        # act=6 (bs1)->2, act=12 (bs2)->4, act=18 (bs3)->5, act=24 (bs4)->7,
+        # act=30 (bs5)->9, act=36 (bs6)->10, act=42 (bs7)->7.
+        if base_name in ("direct_bs1", "bs1"):
+            return SUBLOCAL_CPB_ACT6
+        if base_name in ("direct_bs2", "bs2"):
+            return SUBLOCAL_CPB_M18
+        if base_name in ("direct_bs3", "bs3"):
+            return SUBLOCAL_CPB_M24
+        if base_name in ("direct_bs4", "bs4"):
+            return SUBLOCAL_CPB_M30
+        if base_name in ("direct_bs5", "bs5"):
+            return SUBLOCAL_CPB_M36
+        if base_name in ("direct_bs6", "bs6"):
+            return SUBLOCAL_CPB_M42
+        if base_name in ("direct_bs7", "bs7"):
+            return SUBLOCAL_CPB_M48
+        # Fallback for direct_group / group (local <= size - 1)
+        _group_map = {
+            3: SUBLOCAL_CPB_M18,
+            4: SUBLOCAL_CPB_M24,
+            5: SUBLOCAL_CPB_M30,
+            6: SUBLOCAL_CPB_M36,
+            7: SUBLOCAL_CPB_M42,
+            8: SUBLOCAL_CPB_M48,
+        }
+        if base_name in ("direct_group", "group"):
+            return _group_map.get(size, 0)
         return 0
     if size == 8:
         if base_name in ("direct_bs3", "bs3", "direct_bs2", "bs2", "direct_bs1", "bs1"):

@@ -721,6 +721,8 @@ def _compute_triplet(
     the post reads it."""
     run_deferred_attn_stats_fork()
     if precomputed is not None:
+        if stats_stream is not None:
+            torch.cuda.current_stream().wait_stream(stats_stream)
         return precomputed
     coefficients = mix_stats(hc, residual, stats_stream)
     if stats_stream is not None:
@@ -856,6 +858,10 @@ def _post_fusion(
         if moe_input is not None:
             moe_input.mark(normalized)
         return HcState(updated, pre, HcNormed(normalized))
+    from sglang.srt.models.deepseek_v4_prefill_opt import (
+        cp_mhc_fused_post_combine_enabled,
+    )
+
     if (
         next is not None
         and next.norm_fusable
@@ -865,18 +871,18 @@ def _post_fusion(
         and cfg.hidden == 5120
         and cfg.mult == 4
         and get_parallel().attn_dp_size == 1
-        and not cfg.cp_prefill
+        and (not cfg.cp_prefill or cp_mhc_fused_post_combine_enabled())
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (
             mhc_post_combine_norm_prefill,
         )
 
         updated, normalized = mhc_post_combine_norm_prefill(
-            y,
-            residual,
-            post_mix,
-            comb,
-            pre,
+            y.contiguous(),
+            residual.contiguous(),
+            post_mix.contiguous(),
+            comb.contiguous(),
+            pre.contiguous(),
             next.norm.weight,
             next.norm.variance_epsilon,
         )

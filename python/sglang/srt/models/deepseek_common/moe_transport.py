@@ -201,10 +201,26 @@ class MoeRowTransport(ComputeTransport):
             raise RuntimeError("unexpected CP shared-expert stream")
         side.wait_stream(main)
         x.record_stream(side)
+        from sglang.srt.models.deepseek_v4_prefill_opt import (
+            store_pending_ffn_stats_result,
+            take_pending_ffn_stats_spec,
+        )
+
+        ffn_stats_spec = take_pending_ffn_stats_spec()
+        if ffn_stats_spec is not None:
+            ffn_stats_spec[1].record_stream(side)
         try:
             with torch.cuda.stream(side):
                 shared = shared_fn(x)
                 shared.record_stream(main)
+                if ffn_stats_spec is not None:
+                    from sglang.srt.models import deepseek_v4_mhc as _dsv4_mhc
+
+                    _hc, _res = ffn_stats_spec
+                    _coeffs = _dsv4_mhc._mix_stats_impl(_hc, _res)
+                    for _c in _coeffs:
+                        _c.record_stream(main)
+                    store_pending_ffn_stats_result(_res, _coeffs)
             # This path only exchanges bytes and performs the original BF16 sum.
             # Keep every IPC event and slot on the same stream as the prior AG.
             group.reduce_scatter_tensor(local, routed.contiguous())

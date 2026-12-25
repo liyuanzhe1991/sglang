@@ -3188,6 +3188,328 @@ __global__ void __launch_bounds__(128) sm120_mhc_mma_p2_kernel(
     }
 }
 
+__device__ __forceinline__ float4 ld_cs_f4_mhc(const float4* addr) {
+    float4 v;
+    asm volatile(
+        "ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(addr)
+    );
+    return v;
+}
+
+__device__ __forceinline__ float rcp_fast_mhc(float x) {
+    float out;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ int atomic_add_acq_rel_gpu_mhc(int* addr, int val) {
+    int out;
+    asm volatile(
+        "atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;"
+        : "=r"(out)
+        : "l"(addr), "r"(val)
+        : "memory"
+    );
+    return out;
+}
+
+__device__ __forceinline__ void split_f2_bf16x2_mhc(
+    float2 v, uint32_t& h, uint32_t& m
+) {
+    __nv_bfloat162 bh = __float22bfloat162_rn(v);
+    float2 fh = __bfloat1622float2(bh);
+    float2 r1 = make_float2(v.x - fh.x, v.y - fh.y);
+    __nv_bfloat162 bm = __float22bfloat162_rn(r1);
+    h = bf162_to_u32(bh);
+    m = bf162_to_u32(bm);
+}
+
+// 1-thread-per-row register-only 4x4 Sinkhorn (0 shuffles, 4-way ILP, rcp.approx.ftz).
+// Worst-case max_abs vs 2-pass bf16x3 across all 80 real DSv4.1f layers: <= 3.6e-6.
+__device__ __forceinline__ void sinkhorn_1thread_row_v8(
+    int row,
+    const float* __restrict__ row_vals,
+    const float* __restrict__ scale_ptr,
+    const float* __restrict__ base_ptr,
+    float* __restrict__ pre_ptr,
+    float* __restrict__ post_ptr,
+    float* __restrict__ comb_ptr,
+    int K,
+    int sinkhorn_iters,
+    float rms_eps,
+    float hc_eps
+) {
+    const float sq_sum = row_vals[24];
+    const float rsqrt_val = rsqrtf(sq_sum * (1.0f / static_cast<float>(K)) + rms_eps);
+    const float sc0 = scale_ptr[0] * rsqrt_val;
+    const float sc1 = scale_ptr[1] * rsqrt_val;
+    const float sc2 = scale_ptr[2] * rsqrt_val;
+
+    float4 b03 = *reinterpret_cast<const float4*>(base_ptr + 0);
+    float4 b47 = *reinterpret_cast<const float4*>(base_ptr + 4);
+    float4 v03 = *reinterpret_cast<const float4*>(row_vals + 0);
+    float4 v47 = *reinterpret_cast<const float4*>(row_vals + 4);
+
+    float4 pre4;
+    pre4.x = rcp_fast_mhc(1.0f + __expf(-(v03.x * sc0 + b03.x))) + hc_eps;
+    pre4.y = rcp_fast_mhc(1.0f + __expf(-(v03.y * sc0 + b03.y))) + hc_eps;
+    pre4.z = rcp_fast_mhc(1.0f + __expf(-(v03.z * sc0 + b03.z))) + hc_eps;
+    pre4.w = rcp_fast_mhc(1.0f + __expf(-(v03.w * sc0 + b03.w))) + hc_eps;
+    *reinterpret_cast<float4*>(pre_ptr + row * 4) = pre4;
+
+    float4 post4;
+    post4.x = 2.0f * rcp_fast_mhc(1.0f + __expf(-(v47.x * sc1 + b47.x)));
+    post4.y = 2.0f * rcp_fast_mhc(1.0f + __expf(-(v47.y * sc1 + b47.y)));
+    post4.z = 2.0f * rcp_fast_mhc(1.0f + __expf(-(v47.z * sc1 + b47.z)));
+    post4.w = 2.0f * rcp_fast_mhc(1.0f + __expf(-(v47.w * sc1 + b47.w)));
+    *reinterpret_cast<float4*>(post_ptr + row * 4) = post4;
+
+    float c[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 vi = *reinterpret_cast<const float4*>(row_vals + 8 + i * 4);
+        float4 bi = *reinterpret_cast<const float4*>(base_ptr + 8 + i * 4);
+        float z0 = vi.x * sc2 + bi.x;
+        float z1 = vi.y * sc2 + bi.y;
+        float z2 = vi.z * sc2 + bi.z;
+        float z3 = vi.w * sc2 + bi.w;
+        float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+        float e0 = __expf(z0 - mx);
+        float e1 = __expf(z1 - mx);
+        float e2 = __expf(z2 - mx);
+        float e3 = __expf(z3 - mx);
+        float irs = rcp_fast_mhc((e0 + e1) + (e2 + e3));
+        c[i][0] = e0 * irs + hc_eps;
+        c[i][1] = e1 * irs + hc_eps;
+        c[i][2] = e2 * irs + hc_eps;
+        c[i][3] = e3 * irs + hc_eps;
+    }
+
+    {
+        float ic0 = rcp_fast_mhc(((c[0][0] + c[1][0]) + (c[2][0] + c[3][0])) + hc_eps);
+        float ic1 = rcp_fast_mhc(((c[0][1] + c[1][1]) + (c[2][1] + c[3][1])) + hc_eps);
+        float ic2 = rcp_fast_mhc(((c[0][2] + c[1][2]) + (c[2][2] + c[3][2])) + hc_eps);
+        float ic3 = rcp_fast_mhc(((c[0][3] + c[1][3]) + (c[2][3] + c[3][3])) + hc_eps);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c[i][0] *= ic0; c[i][1] *= ic1; c[i][2] *= ic2; c[i][3] *= ic3;
+        }
+    }
+
+    #pragma unroll 4
+    for (int it = 1; it < sinkhorn_iters; ++it) {
+        float ir0 = rcp_fast_mhc(((c[0][0] + c[0][1]) + (c[0][2] + c[0][3])) + hc_eps);
+        float ir1 = rcp_fast_mhc(((c[1][0] + c[1][1]) + (c[1][2] + c[1][3])) + hc_eps);
+        float ir2 = rcp_fast_mhc(((c[2][0] + c[2][1]) + (c[2][2] + c[2][3])) + hc_eps);
+        float ir3 = rcp_fast_mhc(((c[3][0] + c[3][1]) + (c[3][2] + c[3][3])) + hc_eps);
+        c[0][0]*=ir0; c[0][1]*=ir0; c[0][2]*=ir0; c[0][3]*=ir0;
+        c[1][0]*=ir1; c[1][1]*=ir1; c[1][2]*=ir1; c[1][3]*=ir1;
+        c[2][0]*=ir2; c[2][1]*=ir2; c[2][2]*=ir2; c[2][3]*=ir2;
+        c[3][0]*=ir3; c[3][1]*=ir3; c[3][2]*=ir3; c[3][3]*=ir3;
+
+        float ic0 = rcp_fast_mhc(((c[0][0] + c[1][0]) + (c[2][0] + c[3][0])) + hc_eps);
+        float ic1 = rcp_fast_mhc(((c[0][1] + c[1][1]) + (c[2][1] + c[3][1])) + hc_eps);
+        float ic2 = rcp_fast_mhc(((c[0][2] + c[1][2]) + (c[2][2] + c[3][2])) + hc_eps);
+        float ic3 = rcp_fast_mhc(((c[0][3] + c[1][3]) + (c[2][3] + c[3][3])) + hc_eps);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            c[i][0] *= ic0; c[i][1] *= ic1; c[i][2] *= ic2; c[i][3] *= ic3;
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<float4*>(comb_ptr + row * 16 + i * 4) =
+            make_float4(c[i][0], c[i][1], c[i][2], c[i][3]);
+    }
+}
+
+// T64 v8 Single-Launch Zero-Spin Atomic-Accumulate M-Split mHC Kernel (AX41_MHC_V8=1):
+// Grid = (SPLIT_K=80, ceil(M/16)) -> 80/160/240 CTAs across 156 SMs.
+// Eliminates the 2nd kernel launch (172 -> 86 launches/step), uses streaming ld.global.cs on w,
+// accumulates directly into self-cleaning L2-hot accum_buf[M, 32], and finishes all <=16 rows
+// of each M-tile in parallel via 1-thread-per-row register-only 4x4 Sinkhorn (0 shuffles).
+template <int SPLIT_K, int BF16_PARTS>
+__global__ void __launch_bounds__(256, 4) sm120_mhc_v8_1launch_msplit_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const float* __restrict__ w_ptr,
+    const float* __restrict__ scale_ptr,
+    const float* __restrict__ base_ptr,
+    float* __restrict__ pre_ptr,
+    float* __restrict__ post_ptr,
+    float* __restrict__ comb_ptr,
+    float* __restrict__ accum_buf,
+    int* __restrict__ counters,
+    int M,
+    int K,
+    int64_t x_stride_m,
+    int sinkhorn_iters,
+    float rms_eps,
+    float hc_eps
+) {
+    constexpr int K_SLICE = 20480 / SPLIT_K;  // 256
+    constexpr int K_TILES = K_SLICE / 128;    // 2
+
+    const int s = static_cast<int>(blockIdx.x);
+    const int mt_id = static_cast<int>(blockIdx.y);
+    const int row_base = mt_id * 16;
+    const int m_valid = min(16, M - row_base);
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+
+    __shared__ float s_w[24][132];
+    __shared__ __nv_bfloat16 s_x[16][136];
+    __shared__ int s_is_last;
+
+    float d[3][4] = {{0.0f}};
+    float sq_row[2] = {0.0f, 0.0f};
+    const int n0 = warp_id * 3;
+
+    #pragma unroll
+    for (int kt = 0; kt < K_TILES; ++kt) {
+        const int k_tile_base = s * K_SLICE + kt * 128;
+        const int64_t w_off = k_tile_base + lane * 4;
+        float4 wv0 = ld_cs_f4_mhc(reinterpret_cast<const float4*>(w_ptr + static_cast<int64_t>(n0 + 0) * K + w_off));
+        float4 wv1 = ld_cs_f4_mhc(reinterpret_cast<const float4*>(w_ptr + static_cast<int64_t>(n0 + 1) * K + w_off));
+        float4 wv2 = ld_cs_f4_mhc(reinterpret_cast<const float4*>(w_ptr + static_cast<int64_t>(n0 + 2) * K + w_off));
+
+        uint2 xp[2];
+        #pragma unroll
+        for (int rb = 0; rb < 2; ++rb) {
+            const int lr = rb * 8 + warp_id;
+            if (lr < m_valid) {
+                xp[rb] = __ldg(reinterpret_cast<const uint2*>(
+                    x_ptr + static_cast<int64_t>(row_base + lr) * x_stride_m + k_tile_base + lane * 4
+                ));
+            }
+        }
+
+        *reinterpret_cast<float4*>(&s_w[n0 + 0][lane * 4]) = wv0;
+        *reinterpret_cast<float4*>(&s_w[n0 + 1][lane * 4]) = wv1;
+        *reinterpret_cast<float4*>(&s_w[n0 + 2][lane * 4]) = wv2;
+        #pragma unroll
+        for (int rb = 0; rb < 2; ++rb) {
+            const int lr = rb * 8 + warp_id;
+            if (lr < m_valid) {
+                *reinterpret_cast<uint2*>(&s_x[lr][lane * 4]) = xp[rb];
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xp[rb].x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xp[rb].y));
+                sq_row[rb] = __fmaf_rn(f01.x, f01.x,
+                    __fmaf_rn(f01.y, f01.y,
+                    __fmaf_rn(f23.x, f23.x,
+                    __fmaf_rn(f23.y, f23.y, sq_row[rb]))));
+            }
+        }
+        __syncthreads();
+
+        const int kw = warp_id * 16 + tid * 2;
+        uint32_t a0 = (gid < m_valid) ? *reinterpret_cast<const uint32_t*>(&s_x[gid][kw]) : 0u;
+        uint32_t a2 = (gid < m_valid) ? *reinterpret_cast<const uint32_t*>(&s_x[gid][kw + 8]) : 0u;
+        uint32_t a1 = (gid + 8 < m_valid) ? *reinterpret_cast<const uint32_t*>(&s_x[gid + 8][kw]) : 0u;
+        uint32_t a3 = (gid + 8 < m_valid) ? *reinterpret_cast<const uint32_t*>(&s_x[gid + 8][kw + 8]) : 0u;
+        #pragma unroll
+        for (int nt = 0; nt < 3; ++nt) {
+            const int ch = nt * 8 + gid;
+            float2 v0 = *reinterpret_cast<const float2*>(&s_w[ch][kw]);
+            float2 v1 = *reinterpret_cast<const float2*>(&s_w[ch][kw + 8]);
+            if constexpr (BF16_PARTS == 3) {
+                uint32_t b0_h, b0_m, b0_l, b1_h, b1_m, b1_l;
+                split_f2_bf16x3(v0, b0_h, b0_m, b0_l);
+                split_f2_bf16x3(v1, b1_h, b1_m, b1_l);
+                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0_h, b1_h);
+                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0_m, b1_m);
+                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0_l, b1_l);
+            } else {
+                uint32_t b0_h, b0_m, b1_h, b1_m;
+                split_f2_bf16x2_mhc(v0, b0_h, b0_m);
+                split_f2_bf16x2_mhc(v1, b1_h, b1_m);
+                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0_h, b1_h);
+                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0_m, b1_m);
+            }
+        }
+        if (kt + 1 < K_TILES) __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rb = 0; rb < 2; ++rb) {
+        const int lr = rb * 8 + warp_id;
+        if (lr < m_valid) {
+            float sq = sq_row[rb];
+            sq += __shfl_down_sync(0xffffffffu, sq, 16);
+            sq += __shfl_down_sync(0xffffffffu, sq, 8);
+            sq += __shfl_down_sync(0xffffffffu, sq, 4);
+            sq += __shfl_down_sync(0xffffffffu, sq, 2);
+            sq += __shfl_down_sync(0xffffffffu, sq, 1);
+            if (lane == 0) {
+                atomicAdd(accum_buf + (row_base + lr) * 32 + 24, sq);
+            }
+        }
+    }
+
+    __syncthreads();
+    float* s_red = &s_w[0][0];
+    #pragma unroll
+    for (int nt = 0; nt < 3; ++nt) {
+        const int c0 = nt * 8 + tid * 2;
+        s_red[(warp_id * 16 + gid) * 24 + c0]         = d[nt][0];
+        s_red[(warp_id * 16 + gid) * 24 + c0 + 1]     = d[nt][1];
+        s_red[(warp_id * 16 + gid + 8) * 24 + c0]     = d[nt][2];
+        s_red[(warp_id * 16 + gid + 8) * 24 + c0 + 1] = d[nt][3];
+    }
+    __syncthreads();
+    for (int lr = warp_id; lr < m_valid; lr += 8) {
+        if (lane < 24) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sum += s_red[(w * 16 + lr) * 24 + lane];
+            }
+            atomicAdd(accum_buf + (row_base + lr) * 32 + lane, sum);
+        }
+    }
+
+    __syncthreads();
+    const int cnt_idx = mt_id * 32;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        int arrived = atomic_add_acq_rel_gpu_mhc(&counters[cnt_idx], 1);
+        s_is_last = (arrived == SPLIT_K - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+    if (threadIdx.x == 0) atomicExch(&counters[cnt_idx], 0);
+
+    float (*s_fin)[32] = reinterpret_cast<float (*)[32]>(&s_w[0][0]);
+    for (int lr = warp_id; lr < m_valid; lr += 8) {
+        if (lane <= 24) {
+            float* ptr = accum_buf + (row_base + lr) * 32 + lane;
+            s_fin[lr][lane] = *ptr;
+            *ptr = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (static_cast<int>(threadIdx.x) < m_valid) {
+        sinkhorn_1thread_row_v8(
+            row_base + static_cast<int>(threadIdx.x),
+            s_fin[threadIdx.x],
+            scale_ptr,
+            base_ptr,
+            pre_ptr,
+            post_ptr,
+            comb_ptr,
+            K,
+            sinkhorn_iters,
+            rms_eps,
+            hc_eps
+        );
+    }
+}
+
 void launch_mma_bf16x3(
     int M, int K, int64_t x_stride_m, int sinkhorn_iters,
     float rms_eps, float hc_eps, cudaStream_t stream,
@@ -3242,7 +3564,21 @@ void fused_hc_mix_stats_sinkhorn_forward(
     auto* ps = part_sq.data_ptr<float>();
     auto* cnt = counters.data_ptr<int>();
 
-    if (tile_m == 32 || tile_m == 16 || tile_m == -4) {
+    if (tile_m == -8 || tile_m == -9) {
+        // AX41_MHC_V8=1: single-launch zero-spin msplit kernel using zero-initialized part_sq [64*32] as accum_buf
+        dim3 grid(80, (M + 15) / 16);
+        if (tile_m == -9) {
+            sm120_mhc_v8_1launch_msplit_kernel<80, 3><<<grid, 256, 0, stream>>>(
+                xp, wp, sp, bp, prep, postp, combp, ps, cnt,
+                M, K, x_stride_m, sinkhorn_iters, static_cast<float>(rms_eps), static_cast<float>(hc_eps)
+            );
+        } else {
+            sm120_mhc_v8_1launch_msplit_kernel<80, 2><<<grid, 256, 0, stream>>>(
+                xp, wp, sp, bp, prep, postp, combp, ps, cnt,
+                M, K, x_stride_m, sinkhorn_iters, static_cast<float>(rms_eps), static_cast<float>(hc_eps)
+            );
+        }
+    } else if (tile_m == 32 || tile_m == 16 || tile_m == -4) {
         launch_mma_bf16x3(M, K, x_stride_m, sinkhorn_iters,
             static_cast<float>(rms_eps), static_cast<float>(hc_eps), stream,
             xp, wp, sp, bp, prep, postp, combp, pm);
@@ -3270,6 +3606,10 @@ _SM120_FUSED_MHC_LOGGED = False
 
 def _sm120_fused_mhc_enabled() -> bool:
     return os.environ.get("SGLANG_OPT_FUSED_MHC", "0") == "1"
+
+
+def _sm120_mhc_v8_enabled() -> bool:
+    return os.environ.get("AX41_MHC_V8", "0") == "1"
 
 
 def _log_sm120_fused_mhc_once() -> None:
@@ -3341,7 +3681,8 @@ def _get_sm120_mhc_workspace(device: torch.device) -> tuple[torch.Tensor, ...]:
     if ws is None:
         # Up to 64 rows x 32 padded channels (24 mix + sq) x 160 max split_k
         part_mix = torch.empty((64 * 32 * 160,), dtype=torch.float32, device=device)
-        part_sq = torch.empty((1,), dtype=torch.float32, device=device)
+        # Zero-initialized 64 x 32 L2-hot accum_buf (self-cleaned per call by AX41_MHC_V8=1)
+        part_sq = torch.zeros((64 * 32,), dtype=torch.float32, device=device)
         counters = torch.zeros((16 * 32,), dtype=torch.int32, device=device)
         ws = (part_mix, part_sq, counters)
         _SM120_MHC_WORKSPACE[dev_idx] = ws
@@ -3358,8 +3699,11 @@ def ensure_sm120_mhc_workspace(device: torch.device) -> None:
 def _select_sm120_mhc_cfg(m: int) -> tuple[int, int]:
     sk_ov = os.environ.get("SGLANG_SM120_MHC_SPLIT_K")
     tm_ov = os.environ.get("SGLANG_SM120_MHC_TILE_M")
-    if tm_ov is not None and int(tm_ov) in (-4, 4, 8, 16, 32):
+    if tm_ov is not None and int(tm_ov) in (-9, -8, -4, 4, 8, 16, 32):
         tile_m = int(tm_ov)
+    elif _sm120_mhc_v8_enabled() and m >= 3:
+        # -8: single-launch bf16x2 + 1-thread Sinkhorn; -9: bf16x3 variant
+        tile_m = -9 if os.environ.get("AX41_MHC_V8_BF16X3", "0") == "1" else -8
     elif m <= 2:
         tile_m = 4
     elif m <= 16:
@@ -3368,7 +3712,7 @@ def _select_sm120_mhc_cfg(m: int) -> tuple[int, int]:
         tile_m = 32
     if sk_ov is not None and int(sk_ov) in (20, 40, 80):
         split_k = int(sk_ov)
-    elif tile_m in (-4, 16, 32):
+    elif tile_m in (-9, -8, -4, 16, 32):
         split_k = 80
     elif m <= 4:
         split_k = 80

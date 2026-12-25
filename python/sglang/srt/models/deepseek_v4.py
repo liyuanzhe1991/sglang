@@ -2731,6 +2731,14 @@ class MQALayer(MqaAttentionBase):
                     comm_stream,
                 )
                 kv.record_stream(main_stream)
+                if self.compress_ratio == 2 and self.compressor is not None:
+                    from sglang.srt.models.deepseek_v4_prefill_opt import (
+                        maybe_launch_overlapped_compressor_ag,
+                    )
+
+                    maybe_launch_overlapped_compressor_ag(
+                        self, x, forward_batch, comm_stream
+                    )
                 try:
                     q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
                     q = self._compute_q_b(q_for_wqb, positions, q_out)
